@@ -389,3 +389,33 @@ class TestConcurrentRequests:
             assert len(results) == 2
 
         assert decorator.deep_crawl_active.get() == False
+
+
+@pytest.mark.asyncio
+async def test_streaming_strategy_accepts_async_iterator_without_aclose():
+    page = create_mock_result()
+
+    class PageIterator:
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if hasattr(self, "returned"):
+                raise StopAsyncIteration
+            self.returned = True
+            return page
+
+    async def traverse(start_url, crawler, config):
+        return PageIterator()
+
+    strategy = MagicMock()
+    strategy.arun = traverse
+    config = create_config(stream=True, strategy=strategy)
+    decorator = DeepCrawlDecorator(MagicMock())
+
+    async def original_arun(url, config=None, **kwargs):
+        return create_mock_result(url)
+
+    stream = await decorator(original_arun)("https://example.com", config=config)
+    assert [result async for result in stream] == [page]
+    assert not decorator.deep_crawl_active.get()

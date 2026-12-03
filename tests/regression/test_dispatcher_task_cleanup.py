@@ -115,3 +115,70 @@ async def test_closing_crawler_stream_waits_for_sibling_before_proxy_release(mon
     closing.result()
     assert cleaned.is_set()
     assert released.is_set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("per_seed", [False, True])
+async def test_cancelled_stream_close_waits_for_sibling_and_proxy_release(monkeypatch, per_seed):
+    sibling_started = asyncio.Event()
+    cleanup_started = asyncio.Event()
+    allow_cleanup = asyncio.Event()
+    cleaned = asyncio.Event()
+    released = asyncio.Event()
+    dispatcher = MemoryAdaptiveDispatcher(max_session_permit=2, check_interval=0.01)
+    monkeypatch.setattr(dispatcher, "_memory_monitor_task", lambda: asyncio.Event().wait())
+
+    async def crawl_url(url, config, task_id, *args):
+        if url == URLS[1]:
+            sibling_started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleanup_started.set()
+                await allow_cleanup.wait()
+                cleaned.set()
+        await sibling_started.wait()
+        return SimpleNamespace(
+            result=SimpleNamespace(metadata={}), task_id=task_id,
+            memory_usage=0, peak_memory=0, start_time=0, end_time=0,
+            error_message="",
+        )
+
+    async def release_session(session_id):
+        assert cleaned.is_set()
+        released.set()
+
+    dispatcher.crawl_url = crawl_url
+    config = SimpleNamespace(
+        deep_crawl_strategy=None, stream=True, proxy_session_id="session",
+        proxy_session_auto_release=True,
+        proxy_rotation_strategy=SimpleNamespace(release_session=release_session),
+    )
+    crawler = SimpleNamespace(logger=SimpleNamespace(info=lambda **kwargs: None))
+    if per_seed:
+        async def arun(url, config):
+            return await AsyncWebCrawler.arun_many(crawler, URLS, config=config.inner, dispatcher=dispatcher)
+        crawler.arun = arun
+        outer_config = SimpleNamespace(deep_crawl_strategy=True, stream=True, inner=config)
+        stream = await AsyncWebCrawler.arun_many(crawler, [URLS[0]], config=outer_config)
+    else:
+        stream = await AsyncWebCrawler.arun_many(crawler, URLS, config=config, dispatcher=dispatcher)
+
+    await anext(stream)
+    closing = asyncio.create_task(stream.aclose())
+    try:
+        await asyncio.wait_for(cleanup_started.wait(), timeout=1)
+        for _ in range(2):
+            closing.cancel()
+            turn = asyncio.Event()
+            asyncio.get_running_loop().call_soon(turn.set)
+            await turn.wait()
+            assert not closing.done()
+            assert not cleaned.is_set()
+            assert not released.is_set()
+    finally:
+        allow_cleanup.set()
+        outcome = await asyncio.wait_for(asyncio.gather(closing, return_exceptions=True), timeout=2)
+    assert isinstance(outcome[0], asyncio.CancelledError)
+    assert cleaned.is_set()
+    assert released.is_set()

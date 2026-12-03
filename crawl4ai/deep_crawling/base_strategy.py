@@ -47,7 +47,9 @@ class DeepCrawlDecorator:
                     finally:
                         token = self.deep_crawl_active.set(True)
                         try:
-                            await result_obj.aclose()
+                            close = getattr(result_obj, "aclose", None)
+                            if close is not None:
+                                await close()
                         finally:
                             self.deep_crawl_active.reset(token)
 

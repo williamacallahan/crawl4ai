@@ -426,8 +426,6 @@ class MemoryAdaptiveDispatcher(BaseDispatcher):
                 if memory_monitor.done():
                     exc = memory_monitor.exception()
                     if exc:
-                        for t in active_tasks:
-                            t.cancel()
                         raise exc
 
                 # If memory pressure is low, greedily fill all available slots
@@ -486,23 +484,7 @@ class MemoryAdaptiveDispatcher(BaseDispatcher):
             raise       
         
         finally:
-            # Cancel and await every task owned by this batch before returning.
-            # A caller that cancels us (wall-clock deadline, client disconnect)
-            # otherwise leaves these crawls running detached, each still holding
-            # a browser page and context that can never be reclaimed.
-            for task in active_tasks:
-                if not task.done():
-                    task.cancel()
-            if active_tasks:
-                await asyncio.gather(*active_tasks, return_exceptions=True)
-
-            # A reused dispatcher must not carry this batch into the next one.
-            self._clear_task_queue()
-
-            memory_monitor.cancel()
-            await asyncio.gather(memory_monitor, return_exceptions=True)
-            if self.monitor:
-                self.monitor.stop()
+            await self._finish_dispatch(active_tasks, memory_monitor)
         return results
                 
     async def _update_queue_priorities(self):
@@ -603,8 +585,6 @@ class MemoryAdaptiveDispatcher(BaseDispatcher):
                 if memory_monitor.done():
                     exc = memory_monitor.exception()
                     if exc:
-                        for t in active_tasks:
-                            t.cancel()
                         raise exc
                 # If memory pressure is low, greedily fill all available slots
                 if not self.memory_pressure_mode:
@@ -660,21 +640,34 @@ class MemoryAdaptiveDispatcher(BaseDispatcher):
                 await self._update_queue_priorities()
                 
         finally:
-            # Cancel and await every task owned by this stream before returning
-            # control to the caller. Otherwise a closed stream can leave crawls
-            # using browser pages and contexts in the background.
+            await self._finish_dispatch(active_tasks, memory_monitor)
+
+    async def _finish_dispatch(
+        self, active_tasks: List[asyncio.Task], memory_monitor: asyncio.Task,
+    ) -> None:
+        async def cleanup() -> None:
             for task in active_tasks:
                 if not task.done():
                     task.cancel()
             if active_tasks:
                 await asyncio.gather(*active_tasks, return_exceptions=True)
-
             self._clear_task_queue()
-
             memory_monitor.cancel()
             await asyncio.gather(memory_monitor, return_exceptions=True)
             if self.monitor:
                 self.monitor.stop()
+
+        # Do not return a page or proxy to its owner while a child still uses it.
+        cleanup_task = asyncio.create_task(cleanup())
+        cancellation = None
+        while not cleanup_task.done():
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        cleanup_task.result()
+        if cancellation is not None:
+            raise cancellation
                 
 
 class SemaphoreDispatcher(BaseDispatcher):
