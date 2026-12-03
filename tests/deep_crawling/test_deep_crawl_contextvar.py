@@ -153,6 +153,31 @@ class TestContextVarState:
         assert decorator.deep_crawl_active.get() == False
 
     @pytest.mark.asyncio
+    async def test_next_crawl_traverses_after_an_early_stream_break(self):
+        first_page = create_mock_result("https://example.com/first/page")
+        next_pages = [
+            create_mock_result("https://example.com/next/one"),
+            create_mock_result("https://example.com/next/two"),
+        ]
+        stream_config = create_config(
+            stream=True, strategy=create_streaming_strategy([first_page])
+        )
+        next_config = create_config(strategy=create_batch_strategy(next_pages))
+
+        async def single_page(url, config=None):
+            return [create_mock_result(url)]
+
+        crawl = DeepCrawlDecorator(MagicMock())(single_page)
+        stream = await crawl("https://example.com/first", config=stream_config)
+        try:
+            async for page in stream:
+                assert page == first_page
+                break
+            assert await crawl("https://example.com/next", config=next_config) == next_pages
+        finally:
+            await stream.aclose()
+
+    @pytest.mark.asyncio
     async def test_flag_is_false_after_batch_completes(self):
         """deep_crawl_active should be False after batch mode completes."""
         strategy = create_batch_strategy([create_mock_result()])

@@ -3,6 +3,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import AsyncGenerator, Optional, Set, List, Dict
 from functools import wraps
+from contextlib import aclosing
 from contextvars import ContextVar
 from ..types import AsyncWebCrawler, CrawlerRunConfig, CrawlResult, RunManyReturn
 
@@ -20,25 +21,32 @@ class DeepCrawlDecorator:
             # If deep crawling is already active, call the original method to avoid recursion.
             if config and config.deep_crawl_strategy and not self.deep_crawl_active.get():
                 token = self.deep_crawl_active.set(True)
-                # Await the arun call to get the actual result object.
-                result_obj = await config.deep_crawl_strategy.arun(
-                    crawler=self.crawler,
-                    start_url=url,
-                    config=config
-                )
-                if config.stream:
-                    async def result_wrapper():
-                        try:
-                            async for result in result_obj:
-                                yield result
-                        finally:
-                            self.deep_crawl_active.set(False)
-                    return result_wrapper()
-                else:
-                    try:
-                        return result_obj
-                    finally:
-                        self.deep_crawl_active.set(False)
+                try:
+                    result_obj = await config.deep_crawl_strategy.arun(
+                        crawler=self.crawler,
+                        start_url=url,
+                        config=config,
+                    )
+                finally:
+                    self.deep_crawl_active.reset(token)
+                if not config.stream:
+                    return result_obj
+
+                async def result_wrapper():
+                    async with aclosing(result_obj):
+                        while True:
+                            # Nested page reads need the guard; the consumer must
+                            # not inherit it while the generator is suspended.
+                            token = self.deep_crawl_active.set(True)
+                            try:
+                                result = await anext(result_obj)
+                            except StopAsyncIteration:
+                                return
+                            finally:
+                                self.deep_crawl_active.reset(token)
+                            yield result
+
+                return result_wrapper()
             return await original_arun(url, config=config, **kwargs)
         return wrapped_arun
 
