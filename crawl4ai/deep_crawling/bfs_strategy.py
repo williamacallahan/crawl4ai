@@ -1,7 +1,9 @@
 # bfs_deep_crawl_strategy.py
 import asyncio
 import logging
+from collections import deque
 from datetime import datetime
+from itertools import chain
 from typing import AsyncGenerator, Optional, Set, Dict, List, Tuple, Any, Callable, Awaitable, Union
 from urllib.parse import urlparse, urljoin, urldefrag
 
@@ -203,6 +205,58 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
             next_level.append((url, source_url))
             depths[url] = next_depth
 
+    def _start_traversal(
+        self, start_url: str,
+    ) -> Tuple[deque[Tuple[str, Optional[str]]], Set[str], Dict[str, int]]:
+        self._cancel_event = asyncio.Event()
+        if not self._resume_state:
+            self._pages_crawled = 0
+            start_key = normalize_url_for_deep_crawl(start_url, start_url)
+            return deque([(start_url, None)]), {start_key} if start_key else set(), {start_url: 0}
+
+        pending = deque(
+            (entry["url"], entry["parent_url"])
+            for entry in self._resume_state.get("pending", [])
+        )
+        # BFS uses visited to deduplicate scheduled links, including the restored frontier.
+        visited = {
+            key
+            for url in chain(self._resume_state.get("visited", []), (url for url, _ in pending))
+            if (key := normalize_url_for_deep_crawl(url, url))
+        }
+        self._pages_crawled = self._resume_state.get("pages_crawled", 0)
+        return pending, visited, dict(self._resume_state.get("depths", {}))
+
+    def _take_level_batch(
+        self, pending: deque[Tuple[str, Optional[str]]], depths: Dict[str, int],
+    ) -> Dict[str, Optional[str]]:
+        remaining = self.max_pages - self._pages_crawled
+        depth = depths.get(pending[0][0], 0)
+        batch: Dict[str, Optional[str]] = {}
+        # Checkpoints can contain deferred siblings followed by newly discovered children.
+        while pending and len(batch) < remaining and depths.get(pending[0][0], 0) == depth:
+            url, parent = pending.popleft()
+            batch[url] = parent
+        return batch
+
+    async def _save_checkpoint(
+        self, pending: deque[Tuple[str, Optional[str]]], visited: Set[str],
+        depths: Dict[str, int], *, dispatched: Optional[Dict[str, Optional[str]]] = None,
+    ) -> None:
+        if self._on_state_change:
+            # A dispatched page with no recorded result still belongs to the frontier.
+            frontier = chain(dispatched.items(), pending) if dispatched else pending
+            state = {
+                "strategy_type": "bfs",
+                "visited": list(visited),
+                "pending": [{"url": url, "parent_url": parent} for url, parent in frontier],
+                "depths": depths.copy(),
+                "pages_crawled": self._pages_crawled,
+                "cancelled": self._cancel_event.is_set(),
+            }
+            self._last_state = state
+            await self._on_state_change(state)
+
     async def _arun_batch(
         self,
         start_url: str,
@@ -213,29 +267,11 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
         Batch (non-streaming) mode:
         Processes one BFS level at a time, then yields all the results.
         """
-        # Reset cancel event for strategy reuse
-        self._cancel_event = asyncio.Event()
-
-        # Conditional state initialization for resume support
-        if self._resume_state:
-            visited = {normalize_url_for_deep_crawl(u, u) for u in self._resume_state.get("visited", [])}
-            current_level = [
-                (item["url"], item["parent_url"])
-                for item in self._resume_state.get("pending", [])
-            ]
-            depths = dict(self._resume_state.get("depths", {}))
-            self._pages_crawled = self._resume_state.get("pages_crawled", 0)
-        else:
-            # Original initialization
-            visited: Set[str] = set()
-            # current_level holds tuples: (url, parent_url)
-            current_level: List[Tuple[str, Optional[str]]] = [(start_url, None)]
-            depths: Dict[str, int] = {start_url: 0}
-            self._pages_crawled = 0
+        pending, visited, depths = self._start_traversal(start_url)
 
         results: List[CrawlResult] = []
 
-        while current_level and not self._cancel_event.is_set():
+        while pending and not self._cancel_event.is_set():
             # Check if we've already reached max_pages before starting a new level
             if self._pages_crawled >= self.max_pages:
                 self.logger.info(f"Max pages limit ({self.max_pages}) reached, stopping crawl")
@@ -246,9 +282,8 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
                 self.logger.info("Crawl cancelled by user")
                 break
 
-            next_level: List[Tuple[str, Optional[str]]] = []
-            urls = [url for url, _ in current_level]
-            visited.update(normalize_url_for_deep_crawl(u, u) for u in urls)
+            batch = self._take_level_batch(pending, depths)
+            urls = list(batch)
 
             # Clone the config to disable deep crawling recursion and enforce batch mode.
             batch_config = config.clone(deep_crawl_strategy=None, stream=False)
@@ -259,8 +294,7 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
                 depth = depths.get(url, 0)
                 result.metadata = result.metadata or {}
                 result.metadata["depth"] = depth
-                parent_url = next((parent for (u, parent) in current_level if u == url), None)
-                result.metadata["parent_url"] = parent_url
+                result.metadata["parent_url"] = batch.pop(url, None)
                 if self.url_scorer:
                     result.metadata["score"] = self.url_scorer.score(url)
                 results.append(result)
@@ -270,44 +304,13 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
                     # Increment pages crawled per URL for accurate state tracking
                     self._pages_crawled += 1
 
-                    # Link discovery will handle the max pages limit internally
+                    next_level: List[Tuple[str, Optional[str]]] = []
                     await self.link_discovery(result, url, depth, visited, next_level, depths)
+                    pending.extend(next_level)
+                    await self._save_checkpoint(pending, visited, depths, dispatched=batch)
 
-                    # Capture state after EACH URL processed (if callback set).
-                    # Must run before the max_pages break so the boundary page
-                    # is in the checkpoint and resume does not re-fetch it.
-                    if self._on_state_change:
-                        state = {
-                            "strategy_type": "bfs",
-                            "visited": list(visited),
-                            "pending": [{"url": u, "parent_url": p} for u, p in next_level],
-                            "depths": depths,
-                            "pages_crawled": self._pages_crawled,
-                            "cancelled": self._cancel_event.is_set(),
-                        }
-                        self._last_state = state
-                        await self._on_state_change(state)
-
-                    # Stop once the boundary page has been appended so the crawl
-                    # does not overshoot the max_pages limit mid-level.
-                    if self._pages_crawled >= self.max_pages:
-                        self.logger.info(f"Max pages limit ({self.max_pages}) reached during batch, stopping crawl")
-                        break
-
-            current_level = next_level
-
-        # Final state update if cancelled
-        if self._cancel_event.is_set() and self._on_state_change:
-            state = {
-                "strategy_type": "bfs",
-                "visited": list(visited),
-                "pending": [{"url": u, "parent_url": p} for u, p in current_level],
-                "depths": depths,
-                "pages_crawled": self._pages_crawled,
-                "cancelled": True,
-            }
-            self._last_state = state
-            await self._on_state_change(state)
+        if self._cancel_event.is_set():
+            await self._save_checkpoint(pending, visited, depths)
 
         return results
 
@@ -321,26 +324,9 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
         Streaming mode:
         Processes one BFS level at a time and yields results immediately as they arrive.
         """
-        # Reset cancel event for strategy reuse
-        self._cancel_event = asyncio.Event()
+        pending, visited, depths = self._start_traversal(start_url)
 
-        # Conditional state initialization for resume support
-        if self._resume_state:
-            visited = {normalize_url_for_deep_crawl(u, u) for u in self._resume_state.get("visited", [])}
-            current_level = [
-                (item["url"], item["parent_url"])
-                for item in self._resume_state.get("pending", [])
-            ]
-            depths = dict(self._resume_state.get("depths", {}))
-            self._pages_crawled = self._resume_state.get("pages_crawled", 0)
-        else:
-            # Original initialization
-            visited: Set[str] = set()
-            current_level: List[Tuple[str, Optional[str]]] = [(start_url, None)]
-            depths: Dict[str, int] = {start_url: 0}
-            self._pages_crawled = 0
-
-        while current_level and not self._cancel_event.is_set():
+        while pending and not self._cancel_event.is_set():
             # Check if we've already reached max_pages before starting a new level
             if self._pages_crawled >= self.max_pages:
                 self.logger.info(f"Max pages limit ({self.max_pages}) reached, stopping crawl")
@@ -351,9 +337,8 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
                 self.logger.info("Crawl cancelled by user")
                 break
 
-            next_level: List[Tuple[str, Optional[str]]] = []
-            urls = [url for url, _ in current_level]
-            visited.update(normalize_url_for_deep_crawl(u, u) for u in urls)
+            batch = self._take_level_batch(pending, depths)
+            urls = list(batch)
 
             stream_config = config.clone(deep_crawl_strategy=None, stream=True)
             stream_gen = await crawler.arun_many(urls=urls, config=stream_config)
@@ -365,8 +350,7 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
                 depth = depths.get(url, 0)
                 result.metadata = result.metadata or {}
                 result.metadata["depth"] = depth
-                parent_url = next((parent for (u, parent) in current_level if u == url), None)
-                result.metadata["parent_url"] = parent_url
+                result.metadata["parent_url"] = batch.pop(url, None)
                 if self.url_scorer:
                     result.metadata["score"] = self.url_scorer.score(url)
 
@@ -375,52 +359,20 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
                 if result.success:
                     self._pages_crawled += 1
 
-                    # Link discovery will handle the max pages limit internally
+                    next_level: List[Tuple[str, Optional[str]]] = []
                     await self.link_discovery(result, url, depth, visited, next_level, depths)
-
-                    # Capture state after EACH URL processed (if callback set).
-                    # Must run before the max_pages break so the boundary page
-                    # is in the checkpoint and resume does not re-fetch it.
-                    if self._on_state_change:
-                        state = {
-                            "strategy_type": "bfs",
-                            "visited": list(visited),
-                            "pending": [{"url": u, "parent_url": p} for u, p in next_level],
-                            "depths": depths,
-                            "pages_crawled": self._pages_crawled,
-                            "cancelled": self._cancel_event.is_set(),
-                        }
-                        self._last_state = state
-                        await self._on_state_change(state)
+                    pending.extend(next_level)
+                    await self._save_checkpoint(pending, visited, depths, dispatched=batch)
 
                 yield result
-
-                if result.success:
-                    # Stop once the boundary page has been yielded so the crawl
-                    # does not overshoot the max_pages limit on the next level.
-                    if self._pages_crawled >= self.max_pages:
-                        self.logger.info(f"Max pages limit ({self.max_pages}) reached during batch, stopping crawl")
-                        break  # Exit the generator
 
             # If we didn't get results back (e.g. due to errors), avoid getting stuck in an infinite loop
             # by considering these URLs as visited but not counting them toward the max_pages limit
             if results_count == 0 and urls:
                 self.logger.warning(f"No results returned for {len(urls)} URLs, marking as visited")
 
-            current_level = next_level
-
-        # Final state update if cancelled
-        if self._cancel_event.is_set() and self._on_state_change:
-            state = {
-                "strategy_type": "bfs",
-                "visited": list(visited),
-                "pending": [{"url": u, "parent_url": p} for u, p in current_level],
-                "depths": depths,
-                "pages_crawled": self._pages_crawled,
-                "cancelled": True,
-            }
-            self._last_state = state
-            await self._on_state_change(state)
+        if self._cancel_event.is_set():
+            await self._save_checkpoint(pending, visited, depths)
 
     async def shutdown(self) -> None:
         """Signal cancellation and record the end of the crawl."""

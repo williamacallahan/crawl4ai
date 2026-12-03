@@ -95,7 +95,7 @@ async def test_reuse_page_budget_and_checkpoint(strategy_type, stream, saved_cou
         return [result.url for result in results]
 
     if saved_count is None:
-        strategy = strategy_type(max_depth=1, max_pages=3)
+        strategy = strategy_type(max_depth=1, max_pages=2)
         assert await run(strategy, start) == [start, child]
         second = "https://example.com/second"
         assert await run(strategy, second) == [second, second + "/child"]
@@ -112,6 +112,67 @@ async def test_reuse_page_budget_and_checkpoint(strategy_type, stream, saved_cou
     }
     strategy = strategy_type(max_depth=2, max_pages=2, resume_state=checkpoint)
     assert await run(strategy, start) == ([child] if saved_count == 1 else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["batch", "stream"])
+@pytest.mark.parametrize("first_fails", [False, True], ids=["success", "failed-first"])
+async def test_bfs_resumed_level_dispatches_only_remaining_slots(stream, first_fails):
+    start = "https://example.com/"
+    first, second, third = [start + name for name in ("first", "second", "third")]
+    frontier = [(first, start), (second, start), (third, start)]
+    checkpoint = {
+        "strategy_type": "bfs",
+        "visited": [start],
+        "pending": [{"url": url, "parent_url": parent} for url, parent in frontier],
+        "depths": {start: 0, first: 1, second: 1, third: 1},
+        "pages_crawled": 1,
+    }
+    requests = []
+    captured = []
+
+    async def capture(state):
+        captured.append(state)
+
+    async def arun_many(urls, config):
+        requests.append(tuple(urls))
+        results = [
+            CrawlResult(url=url, html="", success=not (first_fails and url == first))
+            for url in urls
+        ]
+        if config.stream:
+            async def results_stream():
+                for result in results:
+                    yield result
+            return results_stream()
+        return results
+
+    async def crawl(strategy):
+        results = await strategy.arun(
+            start, SimpleNamespace(arun_many=arun_many), CrawlerRunConfig(stream=stream),
+        )
+        if stream:
+            async with aclosing(results):
+                return [result async for result in results]
+        return list(results)
+
+    results = await crawl(BFSDeepCrawlStrategy(
+        max_depth=1, max_pages=2, resume_state=checkpoint, on_state_change=capture,
+    ))
+    expected = [(first, False), (second, True)] if first_fails else [(first, True)]
+    assert requests == [(url,) for url, _ in expected]
+    assert [(result.url, result.success) for result in results] == expected
+    boundary = captured[-1]
+    assert boundary["pages_crawled"] == 2
+    deferred = frontier[len(expected):]
+    assert boundary["pending"] == [
+        {"url": url, "parent_url": parent} for url, parent in deferred
+    ]
+
+    requests.clear()
+    resumed = await crawl(BFSDeepCrawlStrategy(max_depth=1, max_pages=4, resume_state=boundary))
+    assert requests == [tuple(url for url, _ in deferred)]
+    assert [(result.url, result.metadata["parent_url"]) for result in resumed] == deferred
 
 
 @pytest.mark.asyncio

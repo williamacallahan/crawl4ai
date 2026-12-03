@@ -12,6 +12,7 @@ Tests that verify:
 import pytest
 import asyncio
 import json
+from contextlib import aclosing
 from typing import Dict, Any, List
 from unittest.mock import AsyncMock, MagicMock
 
@@ -294,6 +295,7 @@ class TestBFSResume:
 
         # Calculate which URLs were already crawled vs pending
         pending_urls = {item["url"] for item in last_state["pending"]}
+        assert {f"https://example.com/child1_{index}" for index in range(2, 5)} <= pending_urls
         visited_urls = set(last_state["visited"])
         already_crawled_urls = visited_urls - pending_urls
 
@@ -302,7 +304,7 @@ class TestBFSResume:
 
         strategy2 = BFSDeepCrawlStrategy(
             max_depth=2,
-            max_pages=10,
+            max_pages=last_state["pages_crawled"] + len(pending_urls),
             resume_state=last_state,
         )
 
@@ -1370,28 +1372,13 @@ class TestBestFirstMaxPagesOverFetch:
     @pytest.mark.asyncio
     @pytest.mark.parametrize("stream", [False, True], ids=["batch", "stream"])
     async def test_uncrawled_urls_remain_resumable(self, stream):
-        """Un-crawled URLs must NOT be in visited and MUST remain in the
-        queue, so a resume with a larger budget can re-discover them — no
-        permanent data loss across resume.
-
-        Tree: root -> [child0..child4]; ``max_pages=3`` so 3 of the 5
-        children are beyond the budget. Before the fix the boundary batch
-        dequeued all 6 URLs (root + 5 children) because the loop ran
-        ``range(BATCH_SIZE)`` and the queue held fewer than BATCH_SIZE items,
-        marking all 6 visited and fetching all 6 via arun_many; only 3 were
-        yielded and the 3 surplus URLs were dropped from the checkpoint
-        queue, making them permanently missing on resume. The fix only
-        dequeues ``remaining`` URLs (root + 2 children), leaving child2/3/4
-        in the queue and out of ``visited``, so resuming with a larger
-        budget crawls them.
-        """
+        """Persist the final page and unsubmitted queue even if the consumer closes."""
         tree = {
             "https://a.example.com": [
                 f"https://a.example.com/child{i}" for i in range(5)
             ],
+            "https://a.example.com/child1": ["https://a.example.com/beyond-boundary"],
         }
-        for i in range(5):
-            tree[f"https://a.example.com/child{i}"] = []
 
         captured: List[Dict[str, Any]] = []
 
@@ -1407,12 +1394,12 @@ class TestBestFirstMaxPagesOverFetch:
             max_depth=10, max_pages=3, on_state_change=capture
         )
         crawler1 = _make_tree_crawler(tree, phase1_fetches)
-        phase1_results: List[str] = []
         if stream:
-            async for r in strategy1._arun_stream(
+            async with aclosing(strategy1._arun_stream(
                 "https://a.example.com", crawler1, config
-            ):
-                phase1_results.append(r.url)
+            )) as results:
+                phase1_results = [(await anext(results)).url for _ in range(3)]
+                assert captured[-1]["pages_crawled"] == 3
         else:
             res = await strategy1._arun_batch("https://a.example.com", crawler1, config)
             phase1_results = [r.url for r in res]
@@ -1426,6 +1413,7 @@ class TestBestFirstMaxPagesOverFetch:
         assert strategy1._pages_crawled == 3
 
         last = captured[-1]
+        assert last["pages_crawled"] == 3
         un_crawled = all_children - set(phase1_results)
         assert un_crawled == {
             "https://a.example.com/child2",
@@ -1442,10 +1430,14 @@ class TestBestFirstMaxPagesOverFetch:
         )
         # Un-crawled URLs MUST remain in the queue snapshot for resume.
         last_queue = {item["url"] for item in last["queue_items"]}
-        assert un_crawled.issubset(last_queue), (
-            f"Un-crawled URLs must remain in the queue for resume: "
-            f"queue={sorted(last_queue)}, missing={sorted(un_crawled - last_queue)}"
-        )
+        assert last_queue == un_crawled
+
+        same_budget_fetches: List[str] = []
+        exhausted = BestFirstCrawlingStrategy(max_depth=10, max_pages=3, resume_state=last)
+        assert await exhausted._arun_batch(
+            "https://a.example.com", _make_tree_crawler(tree, same_budget_fetches), config,
+        ) == []
+        assert same_budget_fetches == []
 
         # Phase 2: resume with a LARGER budget so the frontier drains. The
         # previously-skipped URLs must be re-discoverable (no permanent

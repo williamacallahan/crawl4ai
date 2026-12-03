@@ -191,6 +191,22 @@ class BestFirstCrawlingStrategy(DeepCrawlStrategy):
             depths[url] = new_depth
             next_links.append((url, source_url))
 
+    async def _save_checkpoint(self, visited: Set[str], depths: Dict[str, int]) -> None:
+        if self._on_state_change and self._queue_shadow is not None:
+            state = {
+                "strategy_type": "best_first",
+                "visited": list(visited),
+                "queue_items": [
+                    {"score": score, "depth": depth, "url": url, "parent_url": parent}
+                    for score, depth, url, parent in self._queue_shadow
+                ],
+                "depths": depths.copy(),
+                "pages_crawled": self._pages_crawled,
+                "cancelled": self._cancel_event.is_set(),
+            }
+            self._last_state = state
+            await self._on_state_change(state)
+
     async def _arun_best_first(
         self,
         start_url: str,
@@ -299,15 +315,14 @@ class BestFirstCrawlingStrategy(DeepCrawlStrategy):
                 if result.success:
                     self._pages_crawled += 1
 
-                # Yield the result before any limit check so the boundary page is
-                # kept (mirrors BFS/DFS, which append the result before breaking).
-                yield result
-
-                # Stop once the limit is reached, but only after yielding the
-                # successful boundary page above.
                 if result.success and self._pages_crawled >= self.max_pages:
+                    # The consumer can close the generator as soon as this page is delivered.
+                    await self._save_checkpoint(visited, depths)
+                    yield result
                     self.logger.info(f"Max pages limit ({self.max_pages}) reached during batch, stopping crawl")
-                    break  # Exit the generator
+                    break
+
+                yield result
 
                 # Only discover links from successful crawls
                 if result.success:
@@ -331,37 +346,10 @@ class BestFirstCrawlingStrategy(DeepCrawlStrategy):
                         if self._on_state_change and self._queue_shadow is not None:
                             self._queue_shadow.append(queue_item)
 
-                    # Capture state after EACH URL processed (if callback set)
-                    if self._on_state_change and self._queue_shadow is not None:
-                        state = {
-                            "strategy_type": "best_first",
-                            "visited": list(visited),
-                            "queue_items": [
-                                {"score": s, "depth": d, "url": u, "parent_url": p}
-                                for s, d, u, p in self._queue_shadow
-                            ],
-                            "depths": depths,
-                            "pages_crawled": self._pages_crawled,
-                            "cancelled": self._cancel_event.is_set(),
-                        }
-                        self._last_state = state
-                        await self._on_state_change(state)
+                    await self._save_checkpoint(visited, depths)
 
-        # Final state update if cancelled
-        if self._cancel_event.is_set() and self._on_state_change and self._queue_shadow is not None:
-            state = {
-                "strategy_type": "best_first",
-                "visited": list(visited),
-                "queue_items": [
-                    {"score": s, "depth": d, "url": u, "parent_url": p}
-                    for s, d, u, p in self._queue_shadow
-                ],
-                "depths": depths,
-                "pages_crawled": self._pages_crawled,
-                "cancelled": True,
-            }
-            self._last_state = state
-            await self._on_state_change(state)
+        if self._cancel_event.is_set():
+            await self._save_checkpoint(visited, depths)
 
     async def _arun_batch(
         self,
