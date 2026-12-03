@@ -3,7 +3,6 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from typing import AsyncGenerator, Optional, Set, List, Dict
 from functools import wraps
-from contextlib import aclosing
 from contextvars import ContextVar
 from ..types import AsyncWebCrawler, CrawlerRunConfig, CrawlResult, RunManyReturn
 
@@ -33,7 +32,7 @@ class DeepCrawlDecorator:
                     return result_obj
 
                 async def result_wrapper():
-                    async with aclosing(result_obj):
+                    try:
                         while True:
                             # Nested page reads need the guard; the consumer must
                             # not inherit it while the generator is suspended.
@@ -45,6 +44,12 @@ class DeepCrawlDecorator:
                             finally:
                                 self.deep_crawl_active.reset(token)
                             yield result
+                    finally:
+                        token = self.deep_crawl_active.set(True)
+                        try:
+                            await result_obj.aclose()
+                        finally:
+                            self.deep_crawl_active.reset(token)
 
                 return result_wrapper()
             return await original_arun(url, config=config, **kwargs)

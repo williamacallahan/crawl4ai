@@ -5,12 +5,9 @@ Tests that DeepCrawlDecorator's ContextVar (deep_crawl_active) works correctly
 when the async generator is consumed in a different asyncio context, as happens
 with Starlette's StreamingResponse in the Docker API.
 
-The bug: base_strategy.py used ContextVar.reset(token) in the generator's finally
-block, but reset() requires the same Context that created the token. When Starlette
-consumes the generator in a different Task, the Context changes -> ValueError.
-
-The fix: use ContextVar.set(False) instead of reset(token), which works across
-context boundaries.
+A ContextVar token must be restored in the context that set it. The crawl
+installs the guard separately while entering the strategy, requesting a page,
+and closing the stream, so another task can consume or close the generator.
 """
 
 import pytest
@@ -176,6 +173,35 @@ class TestContextVarState:
             assert await crawl("https://example.com/next", config=next_config) == next_pages
         finally:
             await stream.aclose()
+
+    @pytest.mark.asyncio
+    async def test_stream_closure_can_read_one_page_without_starting_another_traversal(self):
+        probe_url = "https://example.com/cleanup"
+        cleanup_pages = []
+        crawler = MagicMock()
+
+        async def single_page(url, config=None):
+            return create_mock_result(url)
+
+        crawler.arun = DeepCrawlDecorator(crawler)(single_page)
+
+        async def traverse(start_url, crawler, config):
+            async def stream():
+                try:
+                    yield create_mock_result(start_url)
+                finally:
+                    cleanup_pages.append(await crawler.arun(probe_url, config=config))
+
+            return stream()
+
+        strategy = MagicMock()
+        strategy.arun = traverse
+        config = create_config(stream=True, strategy=strategy)
+        stream = await crawler.arun("https://example.com", config=config)
+        await anext(stream)
+        await asyncio.create_task(stream.aclose())
+
+        assert [page.url for page in cleanup_pages] == [probe_url]
 
     @pytest.mark.asyncio
     async def test_flag_is_false_after_batch_completes(self):
