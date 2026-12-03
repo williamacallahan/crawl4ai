@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import socket
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -22,6 +23,8 @@ from egress_broker import TargetResolutionUnavailable
 from egress_proxy import start_pinning_proxy, stop_pinning_proxy
 from fastapi import HTTPException, status
 from redis import asyncio as aioredis
+from redis.exceptions import AuthenticationError as RedisAuthenticationError
+from redis.exceptions import AuthorizationError as RedisAuthorizationError
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 from redis_config import RESILIENT_CLIENT_KWARGS, build_redis_url
@@ -55,12 +58,12 @@ class CrawlJobWorker:
         self._next_consumer_reap = 0.0
 
     async def _sleep_after_redis_error(self, phase: str, error: Exception, delay: float) -> float:
-        """Back off transient Redis socket/timeout errors; escalate only past the cap."""
+        """Back off transient Redis socket/timeout errors; escalate at the cap."""
         if delay >= _REDIS_BACKOFF_CAP_SECONDS:
             logger.error("Crawl worker Redis %s failed after backoff: %r", phase, error, exc_info=error)
         else:
             logger.warning("Crawl job worker waiting for Redis during %s: %r", phase, error)
-        await asyncio.sleep(delay)
+        await asyncio.sleep(random.uniform(delay / 2, delay))
         return min(delay * 2, _REDIS_BACKOFF_CAP_SECONDS)
 
     async def run(self) -> None:
@@ -72,6 +75,8 @@ class CrawlJobWorker:
             try:
                 await self.queue.ensure_group()
                 break
+            except (RedisAuthenticationError, RedisAuthorizationError):
+                raise
             except (RedisConnectionError, RedisTimeoutError) as error:
                 delay = await self._sleep_after_redis_error("startup", error, delay)
         crawl_loop = asyncio.create_task(self._crawl_loop())
@@ -96,6 +101,8 @@ class CrawlJobWorker:
                 for entry in entries:
                     await self.process(entry)
             except asyncio.CancelledError:
+                raise
+            except (RedisAuthenticationError, RedisAuthorizationError):
                 raise
             except (RedisConnectionError, RedisTimeoutError) as error:
                 redis_delay = await self._sleep_after_redis_error("crawl_loop", error, redis_delay)
@@ -122,6 +129,8 @@ class CrawlJobWorker:
                 if not entries:
                     await asyncio.sleep(max(self.queue.settings.read_block_ms / 1000, 0.01))
             except asyncio.CancelledError:
+                raise
+            except (RedisAuthenticationError, RedisAuthorizationError):
                 raise
             except (RedisConnectionError, RedisTimeoutError) as error:
                 redis_delay = await self._sleep_after_redis_error("outbox_loop", error, redis_delay)
