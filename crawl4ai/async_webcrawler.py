@@ -40,7 +40,7 @@ from .async_logger import AsyncLogger, AsyncLoggerBase
 from .async_configs import BrowserConfig, CrawlerRunConfig, ProxyConfig, SeedingConfig, DomainMapperConfig
 from .browser_manager import configured_user_agent
 from .async_dispatcher import *  # noqa: F403
-from .async_dispatcher import BaseDispatcher, MemoryAdaptiveDispatcher, RateLimiter
+from .async_dispatcher import BaseDispatcher, MemoryAdaptiveDispatcher, RateLimiter, _join_cleanup
 from .async_url_seeder import AsyncUrlSeeder
 from .domain_mapper import DomainMapper
 
@@ -1223,8 +1223,10 @@ class AsyncWebCrawler:
                 primary_config.proxy_session_id and
                 primary_config.proxy_session_auto_release and
                 primary_config.proxy_rotation_strategy):
-                await primary_config.proxy_rotation_strategy.release_session(
-                    primary_config.proxy_session_id
+                await _join_cleanup(
+                    primary_config.proxy_rotation_strategy.release_session(
+                        primary_config.proxy_session_id
+                    )
                 )
                 self.logger.info(
                     message="Auto-released proxy session: {session_id}",

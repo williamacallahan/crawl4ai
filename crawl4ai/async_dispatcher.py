@@ -11,7 +11,7 @@ from .components.crawler_monitor import CrawlerMonitor
 
 from .types import AsyncWebCrawler
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Coroutine
 
 import time
 import psutil
@@ -22,7 +22,27 @@ from urllib.parse import urlparse
 import random
 from abc import ABC, abstractmethod
 
+from anyio import CancelScope
+from anyio.lowlevel import checkpoint_if_cancelled
+
 from .utils import get_true_memory_usage_percent
+
+
+async def _join_cleanup(cleanup: Coroutine[object, object, None]) -> None:
+    # The scope blocks repeated AnyIO cancellation; asyncio.wait leaves the
+    # cleanup task running even when Task.cancel() interrupts this waiter.
+    cancellation: asyncio.CancelledError | None = None
+    with CancelScope(shield=True):
+        task = asyncio.create_task(cleanup)
+        while not task.done():
+            try:
+                await asyncio.wait((task,))
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+    task.result()
+    if cancellation is not None:
+        raise cancellation
+    await checkpoint_if_cancelled()
 
 
 class RateLimiter:
@@ -398,21 +418,13 @@ class MemoryAdaptiveDispatcher(BaseDispatcher):
         config: Union[CrawlerRunConfig, List[CrawlerRunConfig]],
     ) -> List[CrawlerTaskResult]:
         self.crawler = crawler
-        
-        # Start the memory monitor task
-        memory_monitor = asyncio.create_task(self._memory_monitor_task())
-        
-        if self.monitor:
-            self.monitor.start()
-            
         results = []
-        # Bound before the try: the queue-fill loop below can raise, and the
-        # finally cancels these. run_urls_stream binds it here for the same
-        # reason. Leaving it unbound turns any such error into an
-        # UnboundLocalError that replaces the real exception.
-        active_tasks = []
+        active_tasks: List[asyncio.Task[CrawlerTaskResult]] = []
+        memory_monitor = asyncio.create_task(self._memory_monitor_task())
 
         try:
+            if self.monitor:
+                self.monitor.start()
             # Initialize task queue
             for url in urls:
                 task_id = str(uuid.uuid4())
@@ -561,15 +573,12 @@ class MemoryAdaptiveDispatcher(BaseDispatcher):
         config: Union[CrawlerRunConfig, List[CrawlerRunConfig]],
     ) -> AsyncGenerator[CrawlerTaskResult, None]:
         self.crawler = crawler
-        active_tasks = []
-        
-        # Start the memory monitor task
+        active_tasks: List[asyncio.Task[CrawlerTaskResult]] = []
         memory_monitor = asyncio.create_task(self._memory_monitor_task())
-        
-        if self.monitor:
-            self.monitor.start()
-            
+
         try:
+            if self.monitor:
+                self.monitor.start()
             # Initialize task queue
             for url in urls:
                 task_id = str(uuid.uuid4())
@@ -643,31 +652,23 @@ class MemoryAdaptiveDispatcher(BaseDispatcher):
             await self._finish_dispatch(active_tasks, memory_monitor)
 
     async def _finish_dispatch(
-        self, active_tasks: List[asyncio.Task], memory_monitor: asyncio.Task,
+        self,
+        active_tasks: List[asyncio.Task[CrawlerTaskResult]],
+        memory_monitor: asyncio.Task[None],
     ) -> None:
+        for task in active_tasks:
+            if not task.done():
+                task.cancel()
+        memory_monitor.cancel()
+
         async def cleanup() -> None:
-            for task in active_tasks:
-                if not task.done():
-                    task.cancel()
-            if active_tasks:
-                await asyncio.gather(*active_tasks, return_exceptions=True)
-            self._clear_task_queue()
-            memory_monitor.cancel()
+            await asyncio.gather(*active_tasks, return_exceptions=True)
             await asyncio.gather(memory_monitor, return_exceptions=True)
+            self._clear_task_queue()
             if self.monitor:
                 self.monitor.stop()
 
-        # Do not return a page or proxy to its owner while a child still uses it.
-        cleanup_task = asyncio.create_task(cleanup())
-        cancellation = None
-        while not cleanup_task.done():
-            try:
-                await asyncio.shield(cleanup_task)
-            except asyncio.CancelledError as exc:
-                cancellation = exc
-        cleanup_task.result()
-        if cancellation is not None:
-            raise cancellation
+        await _join_cleanup(cleanup())
                 
 
 class SemaphoreDispatcher(BaseDispatcher):

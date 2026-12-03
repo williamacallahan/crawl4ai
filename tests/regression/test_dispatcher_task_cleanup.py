@@ -10,15 +10,21 @@ cancellations, so the leak compounds under the load that causes it.
 """
 
 import asyncio
+from collections.abc import AsyncGenerator
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from anyio import CancelScope
 
-from crawl4ai.async_webcrawler import AsyncWebCrawler
+from crawl4ai.async_configs import BrowserConfig, CrawlerRunConfig
 from crawl4ai.async_dispatcher import MemoryAdaptiveDispatcher
+from crawl4ai.async_webcrawler import AsyncWebCrawler
+from crawl4ai.components.crawler_monitor import CrawlerMonitor
 from crawl4ai.deep_crawling.base_strategy import DeepCrawlDecorator
 from crawl4ai.deep_crawling.bfs_strategy import BFSDeepCrawlStrategy
 from crawl4ai.deep_crawling.dfs_strategy import DFSDeepCrawlStrategy
+from crawl4ai.proxy_strategy import ProxyConfig, RoundRobinProxyStrategy
 
 URLS = ["https://a.test", "https://b.test"]
 
@@ -136,7 +142,8 @@ async def test_closing_crawler_stream_waits_for_sibling_before_proxy_release(mon
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("per_seed", [False, True])
-async def test_cancelled_stream_close_waits_for_sibling_and_proxy_release(monkeypatch, per_seed):
+@pytest.mark.parametrize("level_cancel", [False, True], ids=["task-cancel", "cancel-scope"])
+async def test_cancelled_stream_close_waits_for_sibling_and_proxy_release(monkeypatch, per_seed, level_cancel):
     sibling_started = asyncio.Event()
     cleanup_started = asyncio.Event()
     allow_cleanup = asyncio.Event()
@@ -181,21 +188,111 @@ async def test_cancelled_stream_close_waits_for_sibling_and_proxy_release(monkey
     else:
         stream = await AsyncWebCrawler.arun_many(crawler, URLS, config=config, dispatcher=dispatcher)
 
+    assert isinstance(stream, AsyncGenerator)
+    scope = CancelScope()
+
+    async def close_stream() -> None:
+        with scope:
+            await stream.aclose()
+
     await anext(stream)
-    closing = asyncio.create_task(stream.aclose())
+    closing = asyncio.create_task(close_stream())
     try:
         await asyncio.wait_for(cleanup_started.wait(), timeout=1)
+        if level_cancel:
+            scope.cancel()
         for _ in range(2):
-            closing.cancel()
+            if not level_cancel:
+                closing.cancel()
             turn = asyncio.Event()
             asyncio.get_running_loop().call_soon(turn.set)
             await turn.wait()
             assert not closing.done()
             assert not cleaned.is_set()
             assert not released.is_set()
+        if level_cancel:
+            assert closing.cancelling() <= 1, "cancel scope kept waking the blocked cleanup join"
     finally:
         allow_cleanup.set()
         outcome = await asyncio.wait_for(asyncio.gather(closing, return_exceptions=True), timeout=2)
-    assert isinstance(outcome[0], asyncio.CancelledError)
+    if level_cancel:
+        assert outcome == [None]
+        assert scope.cancelled_caught
+    else:
+        assert isinstance(outcome[0], asyncio.CancelledError)
     assert cleaned.is_set()
     assert released.is_set()
+
+
+@pytest.fixture
+def unstarted_crawler(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> AsyncWebCrawler:
+    monkeypatch.setenv("CRAWL4_AI_BASE_DIRECTORY", str(tmp_path))
+    return AsyncWebCrawler(config=BrowserConfig(verbose=False), base_directory=str(tmp_path))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["batch", "stream"])
+async def test_cancel_during_sticky_proxy_release_returns_ownership(
+    unstarted_crawler: AsyncWebCrawler, stream: bool,
+) -> None:
+    release_started = asyncio.Event()
+    allow_release = asyncio.Event()
+
+    class PausedRelease(RoundRobinProxyStrategy):
+        async def release_session(self, session_id: str) -> None:
+            release_started.set()
+            await allow_release.wait()
+            await super().release_session(session_id)
+
+    proxy = ProxyConfig(server="http://proxy.test:8080")
+    strategy = PausedRelease(proxies=[proxy])
+    session_id = "sticky-session"
+    assert await strategy.get_proxy_for_session(session_id) is proxy
+    config = CrawlerRunConfig(
+        stream=stream,
+        proxy_session_id=session_id,
+        proxy_session_auto_release=True,
+        proxy_rotation_strategy=strategy,
+    )
+
+    async def crawl() -> None:
+        results = await unstarted_crawler.arun_many([], config=config)
+        if stream:
+            assert isinstance(results, AsyncGenerator)
+            await anext(results, None)
+
+    crawling = asyncio.create_task(crawl())
+    try:
+        await asyncio.wait_for(release_started.wait(), timeout=1)
+        crawling.cancel()
+    finally:
+        allow_release.set()
+        outcome = await asyncio.wait_for(asyncio.gather(crawling, return_exceptions=True), timeout=2)
+    assert isinstance(outcome[0], asyncio.CancelledError)
+    assert strategy.get_session_proxy(session_id) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["batch", "stream"])
+async def test_partial_monitor_start_is_stopped(
+    monkeypatch: pytest.MonkeyPatch, unstarted_crawler: AsyncWebCrawler, stream: bool,
+) -> None:
+    class PartiallyStartedMonitor(CrawlerMonitor):
+        def start(self) -> None:
+            super().start()
+            raise RuntimeError("monitor failed to start")
+
+    monitor = PartiallyStartedMonitor(enable_ui=False)
+    dispatcher = MemoryAdaptiveDispatcher(monitor=monitor)
+    finish_monitor = asyncio.Event()
+    monkeypatch.setattr(dispatcher, "_memory_monitor_task", finish_monitor.wait)
+    config = CrawlerRunConfig(stream=stream)
+    try:
+        with pytest.raises(RuntimeError, match="monitor failed to start"):
+            if stream:
+                await anext(dispatcher.run_urls_stream([], unstarted_crawler, config))
+            else:
+                await dispatcher.run_urls([], unstarted_crawler, config)
+        assert not monitor.is_running
+    finally:
+        finish_monitor.set()
