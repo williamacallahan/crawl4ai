@@ -3,6 +3,7 @@
 from types import SimpleNamespace
 
 import pytest
+from contextlib import aclosing
 
 from crawl4ai import CrawlResult, CrawlerRunConfig
 from crawl4ai.deep_crawling import (
@@ -59,6 +60,58 @@ async def test_query_dedup_preserves_discovered_request(strategy_type, stream, p
     assert [result.url for result in results] == [start, target]
     assert results[1].metadata["depth"] == 1
     assert results[1].metadata["parent_url"] == start
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy_type", [
+    BFSDeepCrawlStrategy, DFSDeepCrawlStrategy, BestFirstCrawlingStrategy,
+])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("saved_count", [None, 1, 2], ids=["fresh", "partial", "exhausted"])
+async def test_reuse_page_budget_and_checkpoint(strategy_type, stream, saved_count):
+    start = "https://example.com/start"
+    child = start + "/child"
+
+    async def arun_many(urls, config):
+        results = [CrawlResult(
+            url=url, html="", success=True,
+            links={"internal": [{"href": url + "/child"}], "external": []},
+        ) for url in urls]
+        if config.stream:
+            async def results_stream():
+                for result in results:
+                    yield result
+            return results_stream()
+        return results
+
+    crawler = SimpleNamespace(arun_many=arun_many)
+    config = CrawlerRunConfig(stream=stream)
+
+    async def run(strategy, url):
+        results = await strategy.arun(url, crawler, config)
+        if stream:
+            async with aclosing(results):
+                return [result.url async for result in results]
+        return [result.url for result in results]
+
+    if saved_count is None:
+        strategy = strategy_type(max_depth=1, max_pages=3)
+        assert await run(strategy, start) == [start, child]
+        second = "https://example.com/second"
+        assert await run(strategy, second) == [second, second + "/child"]
+        return
+
+    checkpoint = {
+        "visited": [start],
+        "depths": {start: 0, child: 1},
+        "pages_crawled": saved_count,
+        "pending": [{"url": child, "parent_url": start}],
+        "stack": [{"url": child, "parent_url": start, "depth": 1}],
+        "dfs_seen": [start, child],
+        "queue_items": [{"score": 0, "depth": 1, "url": child, "parent_url": start}],
+    }
+    strategy = strategy_type(max_depth=2, max_pages=2, resume_state=checkpoint)
+    assert await run(strategy, start) == ([child] if saved_count == 1 else [])
 
 
 @pytest.mark.asyncio
