@@ -1157,8 +1157,13 @@ class AsyncWebCrawler:
                             for r in result:
                                 yield r
                         else:
-                            async for r in result:
-                                yield r
+                            try:
+                                async for r in result:
+                                    yield r
+                            finally:
+                                close = getattr(result, "aclose", None)
+                                if close is not None:
+                                    await close()
                 return _deep_crawl_stream()
             else:
                 all_results = []
@@ -1227,12 +1232,17 @@ class AsyncWebCrawler:
         if stream:
             async def result_transformer():
                 try:
-                    async for task_result in dispatcher.run_urls_stream(
+                    results = dispatcher.run_urls_stream(
                         crawler=self, urls=urls, config=config
-                    ):
-                        yield transform_result(task_result)
+                    )
+                    try:
+                        async for task_result in results:
+                            yield transform_result(task_result)
+                    finally:
+                        close = getattr(results, "aclose", None)
+                        if close is not None:
+                            await close()
                 finally:
-                    # Auto-release session after streaming completes
                     await maybe_release_session()
 
             return result_transformer()
