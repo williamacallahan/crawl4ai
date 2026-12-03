@@ -202,49 +202,55 @@ class DFSDeepCrawlStrategy(BFSDeepCrawlStrategy):
 
             stream_config = config.clone(deep_crawl_strategy=None, stream=True)
             stream_gen = await crawler.arun_many(urls=[url], config=stream_config)
-            async for result in stream_gen:
-                result.metadata = result.metadata or {}
-                result.metadata["depth"] = depth
-                result.metadata["parent_url"] = parent
-                if self.url_scorer:
-                    result.metadata["score"] = self.url_scorer.score(url)
-                # Only count successful crawls toward max_pages limit
-                # and only discover links from successful crawls
-                if result.success:
-                    self._pages_crawled += 1
+            try:
+                async for result in stream_gen:
+                    result.metadata = result.metadata or {}
+                    result.metadata["depth"] = depth
+                    result.metadata["parent_url"] = parent
+                    if self.url_scorer:
+                        result.metadata["score"] = self.url_scorer.score(url)
+                    # Only count successful crawls toward max_pages limit
+                    # and only discover links from successful crawls
+                    if result.success:
+                        self._pages_crawled += 1
 
-                    new_links: List[Tuple[str, Optional[str]]] = []
-                    await self.link_discovery(result, url, depth, visited, new_links, depths)
-                    for new_url, new_parent in reversed(new_links):
-                        new_depth = depths.get(new_url, depth + 1)
-                        stack.append((new_url, new_parent, new_depth))
+                        new_links: List[Tuple[str, Optional[str]]] = []
+                        await self.link_discovery(result, url, depth, visited, new_links, depths)
+                        for new_url, new_parent in reversed(new_links):
+                            new_depth = depths.get(new_url, depth + 1)
+                            stack.append((new_url, new_parent, new_depth))
 
-                    # Capture state after each URL processed (if callback set).
-                    # Must run before the max_pages break so the boundary page
-                    # is in the checkpoint and resume does not re-fetch it.
-                    if self._on_state_change:
-                        state = {
-                            "strategy_type": "dfs",
-                            "visited": list(visited),
-                            "stack": [
-                                {"url": u, "parent_url": p, "depth": d}
-                                for u, p, d in stack
-                            ],
-                            "depths": depths,
-                            "pages_crawled": self._pages_crawled,
-                            "dfs_seen": list(self._dfs_seen),
-                            "cancelled": self._cancel_event.is_set(),
-                        }
-                        self._last_state = state
-                        await self._on_state_change(state)
+                        # Capture state after each URL processed (if callback set).
+                        # Must run before the max_pages break so the boundary page
+                        # is in the checkpoint and resume does not re-fetch it.
+                        if self._on_state_change:
+                            state = {
+                                "strategy_type": "dfs",
+                                "visited": list(visited),
+                                "stack": [
+                                    {"url": u, "parent_url": p, "depth": d}
+                                    for u, p, d in stack
+                                ],
+                                "depths": depths,
+                                "pages_crawled": self._pages_crawled,
+                                "dfs_seen": list(self._dfs_seen),
+                                "cancelled": self._cancel_event.is_set(),
+                            }
+                            self._last_state = state
+                            await self._on_state_change(state)
 
-                yield result
+                    yield result
 
-                if result.success:
-                    # Check if we've reached the limit during batch processing
-                    if self._pages_crawled >= self.max_pages:
-                        self.logger.info(f"Max pages limit ({self.max_pages}) reached during batch, stopping crawl")
-                        break  # Exit the generator
+                    if result.success:
+                        # Check if we've reached the limit during batch processing
+                        if self._pages_crawled >= self.max_pages:
+                            self.logger.info(f"Max pages limit ({self.max_pages}) reached during batch, stopping crawl")
+                            break  # Exit the generator
+
+            finally:
+                close = getattr(stream_gen, "aclose", None)
+                if close is not None:
+                    await close()
 
         # Final state update if cancelled
         if self._cancel_event.is_set() and self._on_state_change:

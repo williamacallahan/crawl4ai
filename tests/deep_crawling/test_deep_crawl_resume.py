@@ -43,7 +43,7 @@ def create_mock_crawler_with_links(num_links: int = 3, include_keyword: bool = F
     """Create mock crawler that returns results with links."""
     call_count = 0
 
-    async def mock_arun_many(urls, config):
+    async def mock_arun_many(urls, config, dispatcher=None):
         nonlocal call_count
         results = []
         for url in urls:
@@ -108,7 +108,7 @@ def create_simple_mock_crawler():
     """Basic mock crawler returning 1 result with 2 child links."""
     call_count = 0
 
-    async def mock_arun_many(urls, config):
+    async def mock_arun_many(urls, config, dispatcher=None):
         nonlocal call_count
         results = []
         for url in urls:
@@ -140,7 +140,7 @@ def create_simple_mock_crawler():
 
 def create_mock_crawler_unlimited_links():
     """Mock crawler that always returns links (for testing limits)."""
-    async def mock_arun_many(urls, config):
+    async def mock_arun_many(urls, config, dispatcher=None):
         results = []
         for url in urls:
             result = MagicMock()
@@ -931,22 +931,16 @@ class TestAPICompatibility:
 # TEST SUITE 3: max_pages boundary resume (stale-checkpoint regression)
 # ============================================================================
 
-def _make_tree_crawler(tree: Dict[str, List[str]], fetch_log: List[str]):
-    """Mock crawler where each URL's children come from ``tree``; records fetches.
+def _make_tree_crawler(tree: Dict[str, List[str]], fetch_log: List[str], failed=()):
+    """Record each requested URL and return its links and fixture verdict."""
 
-    Each call records the requested URLs into ``fetch_log`` (in order) and
-    returns one successful result per URL whose ``links`` are the children
-    listed in ``tree`` for that URL. Honours both batch (``stream=False``)
-    and streaming (``stream=True``) configs.
-    """
-
-    async def mock_arun_many(urls, config):
+    async def mock_arun_many(urls, config, dispatcher=None):
         fetch_log.extend(urls)
         results = []
         for url in urls:
             result = MagicMock()
             result.url = url
-            result.success = True
+            result.success = url not in failed
             result.metadata = {}
             result.links = {
                 "internal": [{"href": child} for child in tree.get(url, [])],
@@ -1474,3 +1468,76 @@ class TestBestFirstMaxPagesOverFetch:
             f"Resume re-fetched a phase-1 URL (duplicate): "
             f"phase1={sorted(phase1_fetches)} phase2={sorted(phase2_fetches)}"
         )
+
+
+@pytest.mark.asyncio
+async def test_best_first_resume_after_closing_partway_through_batch():
+    root = "https://example.com"
+    leaves = [f"{root}/leaf{i}" for i in range(4)]
+    checkpoints = []
+
+    async def save(state):
+        checkpoints.append(state)
+
+    async def arun_many(urls, config):
+        async def results():
+            for url in urls:
+                result = MagicMock()
+                result.url = url
+                result.success = True
+                result.metadata = {}
+                result.links = {"internal": [{"href": leaf} for leaf in leaves] if url == root else [], "external": []}
+                yield result
+        return results()
+
+    crawler = MagicMock()
+    crawler.arun_many = arun_many
+    config = create_mock_config(stream=True)
+    strategy = BestFirstCrawlingStrategy(max_depth=1, max_pages=5, on_state_change=save)
+    stream = await strategy.arun(root, crawler, config)
+    async with aclosing(stream):
+        delivered = [(await anext(stream)).url for _ in range(3)]
+
+    state = checkpoints[-1]
+    assert delivered == [root, *leaves[:2]]
+    assert {item["url"] for item in state["queue_items"]} == set(leaves[2:])
+    assert not set(leaves[2:]) & set(state["visited"])
+    assert state["pages_crawled"] == 3
+
+    resumed = BestFirstCrawlingStrategy(max_depth=1, max_pages=5, resume_state=state)
+    resumed_stream = await resumed.arun(root, crawler, config)
+    async with aclosing(resumed_stream):
+        remaining = [result.url async for result in resumed_stream]
+    assert remaining == leaves[2:]
+    assert delivered + remaining == [root, *leaves]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["batch", "stream"])
+@pytest.mark.parametrize("siblings", [False, True], ids=["failed-final", "deferred-sibling"])
+async def test_bfs_checkpoints_failed_pages_without_losing_siblings(stream, siblings):
+    root = "https://example.com"
+    first, second, deferred = [f"{root}/{name}" for name in ("first", "second", "deferred")]
+    tree = {root: [first, second, deferred] if siblings else [first]}
+    checkpoints = []
+
+    async def save(state):
+        checkpoints.append(state)
+
+    async def crawl(strategy, crawler):
+        results = await strategy.arun(root, crawler, create_mock_config(stream=stream))
+        if stream:
+            async with aclosing(results):
+                return [result.url async for result in results]
+        return [result.url for result in results]
+
+    fetches = []
+    strategy = BFSDeepCrawlStrategy(max_depth=1, max_pages=2, on_state_change=save)
+    expected = [root, first, second] if siblings else [root, first]
+    assert await crawl(strategy, _make_tree_crawler(tree, fetches, failed={first})) == expected
+    assert fetches == expected
+
+    resumed = BFSDeepCrawlStrategy(max_depth=1, max_pages=3, resume_state=checkpoints[-1])
+    resumed_fetches = []
+    assert await crawl(resumed, _make_tree_crawler(tree, resumed_fetches)) == ([deferred] if siblings else [])
+    assert resumed_fetches == ([deferred] if siblings else [])

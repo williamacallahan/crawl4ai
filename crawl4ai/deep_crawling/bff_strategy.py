@@ -275,15 +275,11 @@ class BestFirstCrawlingStrategy(DeepCrawlStrategy):
                 if queue.empty():
                     break
                 item = await queue.get()
-                # Remove from shadow list if tracking
-                if self._on_state_change and self._queue_shadow is not None:
-                    try:
-                        self._queue_shadow.remove(item)
-                    except ValueError:
-                        pass  # Item may have been removed already
                 score, depth, url, parent_url = item
                 url_key = normalize_url_for_deep_crawl(url, url)
                 if url_key in visited:
+                    if self._queue_shadow is not None:
+                        self._queue_shadow.remove(item)
                     continue
                 visited.add(url_key)
                 batch.append(item)
@@ -302,7 +298,11 @@ class BestFirstCrawlingStrategy(DeepCrawlStrategy):
             async for result in stream_gen:
                 results_by_url[result.url] = result
 
+            pending = {normalize_url_for_deep_crawl(item[2], item[2]) for item in batch}
             for score, depth, url, parent_url in batch:
+                if self._queue_shadow is not None:
+                    self._queue_shadow.remove((score, depth, url, parent_url))
+                pending.remove(normalize_url_for_deep_crawl(url, url))
                 result = results_by_url.get(url)
                 if result is None:
                     continue
@@ -315,17 +315,8 @@ class BestFirstCrawlingStrategy(DeepCrawlStrategy):
                 if result.success:
                     self._pages_crawled += 1
 
-                if result.success and self._pages_crawled >= self.max_pages:
-                    # The consumer can close the generator as soon as this page is delivered.
-                    await self._save_checkpoint(visited, depths)
-                    yield result
-                    self.logger.info(f"Max pages limit ({self.max_pages}) reached during batch, stopping crawl")
-                    break
-
-                yield result
-
-                # Only discover links from successful crawls
-                if result.success:
+                # Only discover links from successful crawls below the page limit.
+                if result.success and self._pages_crawled < self.max_pages:
                     # Discover new links from this result
                     new_links: List[Tuple[str, Optional[str]]] = []
                     await self.link_discovery(result, url, depth, visited, new_links, depths)
@@ -346,7 +337,11 @@ class BestFirstCrawlingStrategy(DeepCrawlStrategy):
                         if self._on_state_change and self._queue_shadow is not None:
                             self._queue_shadow.append(queue_item)
 
-                    await self._save_checkpoint(visited, depths)
+                await self._save_checkpoint(visited - pending, depths)
+                yield result
+                if result.success and self._pages_crawled >= self.max_pages:
+                    self.logger.info(f"Max pages limit ({self.max_pages}) reached during batch, stopping crawl")
+                    break
 
         if self._cancel_event.is_set():
             await self._save_checkpoint(visited, depths)

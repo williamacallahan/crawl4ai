@@ -69,7 +69,7 @@ def _make_tree_crawler(tree: Dict[str, List[str]]):
     from ``tree``. Honours both batch and streaming configs.
     """
 
-    async def mock_arun_many(urls, config):
+    async def mock_arun_many(urls, config, dispatcher=None):
         results = []
         for url in urls:
             result = MagicMock()

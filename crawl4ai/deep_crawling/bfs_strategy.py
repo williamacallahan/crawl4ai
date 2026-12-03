@@ -11,7 +11,7 @@ from ..models import TraversalStats
 from .filters import FilterChain
 from .scorers import URLScorer
 from . import DeepCrawlStrategy  
-from ..types import AsyncWebCrawler, CrawlerRunConfig, CrawlResult
+from ..types import AsyncWebCrawler, CrawlerRunConfig, CrawlResult, RunManyReturn
 from ..utils import normalize_url_for_deep_crawl, efficient_normalize_url_for_deep_crawl
 from math import inf as infinity
 
@@ -194,9 +194,6 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
             if self.url_scorer:
                 # Sort by score in descending order
                 valid_links.sort(key=lambda x: x[1], reverse=True)
-            # Take only as many as we have capacity for
-            valid_links = valid_links[:remaining_capacity]
-            self.logger.info(f"Limiting to {remaining_capacity} URLs due to max_pages limit")
             
         # Process the final selected links. Child scores are used only for
         # filtering/sorting above; each page's own score is attached to its own
@@ -257,6 +254,35 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
             self._last_state = state
             await self._on_state_change(state)
 
+    async def _run_level_slices(
+        self, pending: deque[Tuple[str, Optional[str]]], depths: Dict[str, int],
+        crawler: AsyncWebCrawler, config: CrawlerRunConfig, *, stream: bool,
+    ) -> AsyncGenerator[Tuple[Dict[str, Optional[str]], RunManyReturn], None]:
+        from ..async_webcrawler import _default_dispatcher
+
+        dispatcher = None
+        while pending and not self._cancel_event.is_set():
+            if self._pages_crawled >= self.max_pages:
+                self.logger.info(f"Max pages limit ({self.max_pages}) reached, stopping crawl")
+                break
+
+            if await self._check_cancellation():
+                self.logger.info("Crawl cancelled by user")
+                break
+
+            depth = depths.get(pending[0][0], 0)
+            batch = self._take_level_batch(pending, depths)
+            batch_config = config.clone(deep_crawl_strategy=None, stream=stream)
+            # A failed slice can leave capacity for same-depth siblings. Keep its backoff.
+            if dispatcher is None and pending and depths.get(pending[0][0], 0) == depth:
+                dispatcher = _default_dispatcher(batch_config)
+            dispatch_options = {"dispatcher": dispatcher} if dispatcher is not None else {}
+            yield batch, await crawler.arun_many(
+                urls=list(batch), config=batch_config, **dispatch_options,
+            )
+            if pending and depths.get(pending[0][0], 0) != depth:
+                dispatcher = None
+
     async def _arun_batch(
         self,
         start_url: str,
@@ -271,24 +297,7 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
 
         results: List[CrawlResult] = []
 
-        while pending and not self._cancel_event.is_set():
-            # Check if we've already reached max_pages before starting a new level
-            if self._pages_crawled >= self.max_pages:
-                self.logger.info(f"Max pages limit ({self.max_pages}) reached, stopping crawl")
-                break
-
-            # Check external cancellation callback before processing this level
-            if await self._check_cancellation():
-                self.logger.info("Crawl cancelled by user")
-                break
-
-            batch = self._take_level_batch(pending, depths)
-            urls = list(batch)
-
-            # Clone the config to disable deep crawling recursion and enforce batch mode.
-            batch_config = config.clone(deep_crawl_strategy=None, stream=False)
-            batch_results = await crawler.arun_many(urls=urls, config=batch_config)
-
+        async for batch, batch_results in self._run_level_slices(pending, depths, crawler, config, stream=False):
             for result in batch_results:
                 url = result.url
                 depth = depths.get(url, 0)
@@ -307,7 +316,7 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
                     next_level: List[Tuple[str, Optional[str]]] = []
                     await self.link_discovery(result, url, depth, visited, next_level, depths)
                     pending.extend(next_level)
-                    await self._save_checkpoint(pending, visited, depths, dispatched=batch)
+                await self._save_checkpoint(pending, visited, depths, dispatched=batch)
 
         if self._cancel_event.is_set():
             await self._save_checkpoint(pending, visited, depths)
@@ -326,50 +335,36 @@ class BFSDeepCrawlStrategy(DeepCrawlStrategy):
         """
         pending, visited, depths = self._start_traversal(start_url)
 
-        while pending and not self._cancel_event.is_set():
-            # Check if we've already reached max_pages before starting a new level
-            if self._pages_crawled >= self.max_pages:
-                self.logger.info(f"Max pages limit ({self.max_pages}) reached, stopping crawl")
-                break
-
-            # Check external cancellation callback before processing this level
-            if await self._check_cancellation():
-                self.logger.info("Crawl cancelled by user")
-                break
-
-            batch = self._take_level_batch(pending, depths)
-            urls = list(batch)
-
-            stream_config = config.clone(deep_crawl_strategy=None, stream=True)
-            stream_gen = await crawler.arun_many(urls=urls, config=stream_config)
-            
+        async for batch, stream_gen in self._run_level_slices(pending, depths, crawler, config, stream=True):
             # Keep track of processed results for this batch
             results_count = 0
-            async for result in stream_gen:
-                url = result.url
-                depth = depths.get(url, 0)
-                result.metadata = result.metadata or {}
-                result.metadata["depth"] = depth
-                result.metadata["parent_url"] = batch.pop(url, None)
-                if self.url_scorer:
-                    result.metadata["score"] = self.url_scorer.score(url)
+            try:
+                async for result in stream_gen:
+                    url = result.url
+                    depth = depths.get(url, 0)
+                    result.metadata = result.metadata or {}
+                    result.metadata["depth"] = depth
+                    result.metadata["parent_url"] = batch.pop(url, None)
+                    if self.url_scorer:
+                        result.metadata["score"] = self.url_scorer.score(url)
 
-                results_count += 1
-                # Only count successful crawls toward max_pages limit
-                if result.success:
-                    self._pages_crawled += 1
-
-                    next_level: List[Tuple[str, Optional[str]]] = []
-                    await self.link_discovery(result, url, depth, visited, next_level, depths)
-                    pending.extend(next_level)
+                    results_count += 1
+                    if result.success:
+                        self._pages_crawled += 1
+                        next_level: List[Tuple[str, Optional[str]]] = []
+                        await self.link_discovery(result, url, depth, visited, next_level, depths)
+                        pending.extend(next_level)
                     await self._save_checkpoint(pending, visited, depths, dispatched=batch)
-
-                yield result
+                    yield result
+            finally:
+                close = getattr(stream_gen, "aclose", None)
+                if close is not None:
+                    await close()
 
             # If we didn't get results back (e.g. due to errors), avoid getting stuck in an infinite loop
             # by considering these URLs as visited but not counting them toward the max_pages limit
-            if results_count == 0 and urls:
-                self.logger.warning(f"No results returned for {len(urls)} URLs, marking as visited")
+            if results_count == 0 and batch:
+                self.logger.warning(f"No results returned for {len(batch)} URLs, marking as visited")
 
         if self._cancel_event.is_set():
             await self._save_checkpoint(pending, visited, depths)

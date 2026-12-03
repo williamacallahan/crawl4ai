@@ -1,11 +1,12 @@
 """Deduplication must not rewrite the query sent to the crawl transport."""
 
+import asyncio
+from contextlib import aclosing
 from types import SimpleNamespace
 
 import pytest
-from contextlib import aclosing
 
-from crawl4ai import CrawlResult, CrawlerRunConfig
+from crawl4ai import AsyncWebCrawler, CrawlResult, CrawlerRunConfig, async_dispatcher
 from crawl4ai.deep_crawling import (
     BFSDeepCrawlStrategy,
     DFSDeepCrawlStrategy,
@@ -134,7 +135,7 @@ async def test_bfs_resumed_level_dispatches_only_remaining_slots(stream, first_f
     async def capture(state):
         captured.append(state)
 
-    async def arun_many(urls, config):
+    async def arun_many(urls, config, dispatcher=None):
         requests.append(tuple(urls))
         results = [
             CrawlResult(url=url, html="", success=not (first_fails and url == first))
@@ -173,6 +174,52 @@ async def test_bfs_resumed_level_dispatches_only_remaining_slots(stream, first_f
     resumed = await crawl(BFSDeepCrawlStrategy(max_depth=1, max_pages=4, resume_state=boundary))
     assert requests == [tuple(url for url, _ in deferred)]
     assert [(result.url, result.metadata["parent_url"]) for result in resumed] == deferred
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["batch", "stream"])
+async def test_bfs_keeps_same_host_backoff_between_slices(monkeypatch, stream):
+    now = 100.0
+    root = "https://example.test"
+    limited, sibling = f"{root}/limited", f"{root}/sibling"
+    requests = []
+
+    async def advance_clock(seconds):
+        nonlocal now
+        now += seconds
+
+    fake_asyncio = SimpleNamespace(**vars(asyncio))
+    fake_asyncio.sleep = advance_clock
+    monkeypatch.setattr(async_dispatcher, "asyncio", fake_asyncio)
+    monkeypatch.setattr(async_dispatcher, "time", SimpleNamespace(time=lambda: now))
+    monkeypatch.setattr(async_dispatcher, "random", SimpleNamespace(uniform=lambda low, high: (low + high) / 2))
+    monkeypatch.setattr(
+        async_dispatcher.MemoryAdaptiveDispatcher, "_memory_monitor_task",
+        lambda self: asyncio.Event().wait(),
+    )
+
+    async def fetch_page(url, config, session_id):
+        requests.append((url, now))
+        return CrawlResult(
+            url=url,
+            html="",
+            success=url != limited,
+            status_code=429 if url == limited else 200,
+            error_message="Too Many Requests" if url == limited else "",
+            links={"internal": [{"href": child} for child in (limited, sibling)]} if url == root else {},
+        )
+
+    # Exercise real arun_many/dispatch without starting a browser or opening a cache.
+    crawler = AsyncWebCrawler.__new__(AsyncWebCrawler)
+    monkeypatch.setattr(crawler, "arun", fetch_page)
+    config = CrawlerRunConfig(stream=stream, mean_delay=1.0, max_range=0.0)
+    # The seed consumes one success slot, so each sibling needs its own slice.
+    results = await BFSDeepCrawlStrategy(max_depth=1, max_pages=2).arun(root, crawler, config)
+    if stream:
+        results = [result async for result in results]
+
+    assert [result.status_code for result in results] == [200, 429, 200]
+    assert requests == [(root, 100.0), (limited, 100.0), (sibling, 102.0)]
 
 
 @pytest.mark.asyncio

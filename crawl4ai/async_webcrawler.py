@@ -57,6 +57,20 @@ from .cache_validator import CacheValidator, CacheValidationResult
 from .antibot_detector import is_blocked
 
 
+def _default_dispatcher(config: CrawlerRunConfig) -> MemoryAdaptiveDispatcher:
+    mean_delay = getattr(config, "mean_delay", 0.1)
+    max_range = getattr(config, "max_range", 0.3)
+    max_session_permit = max(1, int(getattr(config, "semaphore_count", 10) or 10))
+    return MemoryAdaptiveDispatcher(
+        max_session_permit=max_session_permit,
+        rate_limiter=RateLimiter(
+            base_delay=(mean_delay, mean_delay + max_range),
+            max_delay=60.0,
+            max_retries=3,
+        ),
+    )
+
+
 class AsyncWebCrawler:
     """
     Asynchronous web crawler with flexible caching capabilities.
@@ -1176,18 +1190,7 @@ class AsyncWebCrawler:
                 return all_results
 
         if dispatcher is None:
-            primary_cfg = config[0] if isinstance(config, list) else config
-            mean_delay = getattr(primary_cfg, "mean_delay", 0.1)
-            max_range = getattr(primary_cfg, "max_range", 0.3)
-            max_session_permit = max(1, int(getattr(primary_cfg, "semaphore_count", 10) or 10))
-            dispatcher = MemoryAdaptiveDispatcher(
-                max_session_permit=max_session_permit,
-                rate_limiter=RateLimiter(
-                    base_delay=(mean_delay, mean_delay + max_range),
-                    max_delay=60.0,
-                    max_retries=3,
-                ),
-            )
+            dispatcher = _default_dispatcher(primary_cfg)
 
         def transform_result(task_result):
             return (
