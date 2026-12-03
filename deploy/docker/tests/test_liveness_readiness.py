@@ -1,6 +1,7 @@
 """Real HTTP/Redis boundary checks; only Chromium launch is omitted in this lane."""
 
 import asyncio
+import logging
 import os
 import socket
 import time
@@ -316,6 +317,75 @@ async def test_job_worker_waits_for_redis_instead_of_exiting():
         await asyncio.wait_for(claimed.wait(), timeout=10)
         assert not running.done()
         assert outcomes == []
+    finally:
+        running.cancel()
+        await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_job_worker_loops_warn_on_transient_redis_timeouts_and_escalate_at_cap(
+    monkeypatch, caplog
+):
+    """Transient Redis timeouts in worker polling loops warn without Sentry exceptions."""
+    import crawl_job_worker
+    from crawl_job_worker import CrawlJobWorker
+    from redis.exceptions import TimeoutError as RedisTimeoutError
+
+    monkeypatch.setattr(crawl_job_worker, "_REDIS_BACKOFF_CAP_SECONDS", 4.0)
+    sleeps = []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+
+    monkeypatch.setattr(crawl_job_worker.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(crawl_job_worker, "reap_idle_consumers", lambda _q: asyncio.sleep(0))
+
+    crawl_reads = 0
+    outbox_reads = 0
+    done = asyncio.Event()
+
+    class Settings:
+        lease_seconds = 10
+        read_block_ms = 50
+
+    class Queue:
+        settings = Settings()
+
+        async def ensure_group(self):
+            return None
+
+        async def claim_stale(self, _consumer):
+            return []
+
+        async def pending_outbox(self, _consumer):
+            return []
+
+        async def read_new(self, _consumer):
+            nonlocal crawl_reads
+            crawl_reads += 1
+            if crawl_reads <= 2:
+                raise RedisTimeoutError("Timeout connecting to server")
+            done.set()
+            await asyncio.Event().wait()
+
+        async def read_outbox(self, _consumer):
+            nonlocal outbox_reads
+            outbox_reads += 1
+            if outbox_reads <= 3:
+                raise RedisTimeoutError("Timeout reading outbox")
+            await asyncio.Event().wait()
+
+    caplog.set_level(logging.WARNING, logger="crawl_job_worker")
+    worker = CrawlJobWorker(Queue(), {}, "worker-a", crawl=None, webhook_service=object())
+    running = asyncio.create_task(worker.run())
+    try:
+        await asyncio.wait_for(done.wait(), timeout=5)
+        await asyncio.sleep(0)
+        warnings = [r for r in caplog.records if r.name == "crawl_job_worker" and r.levelno == logging.WARNING]
+        errors = [r for r in caplog.records if r.name == "crawl_job_worker" and r.levelno >= logging.ERROR]
+        assert len(warnings) == 4
+        assert len(errors) == 1
+        assert 1.0 in sleeps and 2.0 in sleeps and 4.0 in sleeps
     finally:
         running.cancel()
         await asyncio.gather(running, return_exceptions=True)

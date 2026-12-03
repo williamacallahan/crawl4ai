@@ -30,6 +30,9 @@ from webhook import WebhookDeliveryService
 
 logger = logging.getLogger(__name__)
 
+_REDIS_BACKOFF_INITIAL_SECONDS = 1.0
+_REDIS_BACKOFF_CAP_SECONDS = 30.0
+
 CrawlCallable = Callable[[dict], Awaitable[dict]]
 
 
@@ -51,19 +54,26 @@ class CrawlJobWorker:
         self.webhook_service = webhook_service or WebhookDeliveryService(config)
         self._next_consumer_reap = 0.0
 
+    async def _sleep_after_redis_error(self, phase: str, error: Exception, delay: float) -> float:
+        """Back off transient Redis socket/timeout errors; escalate only past the cap."""
+        if delay >= _REDIS_BACKOFF_CAP_SECONDS:
+            logger.error("Crawl worker Redis %s failed after backoff: %r", phase, error, exc_info=error)
+        else:
+            logger.warning("Crawl job worker waiting for Redis during %s: %r", phase, error)
+        await asyncio.sleep(delay)
+        return min(delay * 2, _REDIS_BACKOFF_CAP_SECONDS)
+
     async def run(self) -> None:
         # A worker started during a Redis outage waits in-process: exiting
         # would leave supervisord's growing restart delay between it and the
         # moment Redis returns.
-        delay = 1.0
+        delay = _REDIS_BACKOFF_INITIAL_SECONDS
         while True:
             try:
                 await self.queue.ensure_group()
                 break
             except (RedisConnectionError, RedisTimeoutError) as error:
-                logger.warning("Crawl job worker waiting for Redis: %r", error)
-                await asyncio.sleep(delay)
-                delay = min(delay * 2, 30.0)
+                delay = await self._sleep_after_redis_error("startup", error, delay)
         crawl_loop = asyncio.create_task(self._crawl_loop())
         outbox_loop = asyncio.create_task(self._outbox_loop())
         try:
@@ -74,6 +84,7 @@ class CrawlJobWorker:
             await asyncio.gather(crawl_loop, outbox_loop, return_exceptions=True)
 
     async def _crawl_loop(self) -> None:
+        redis_delay = _REDIS_BACKOFF_INITIAL_SECONDS
         while True:
             try:
                 entries = await self.queue.claim_stale(self.consumer)
@@ -81,10 +92,13 @@ class CrawlJobWorker:
                 if not entries:
                     await self._reap_idle_consumers()
                     entries = await self.queue.read_new(self.consumer)
+                redis_delay = _REDIS_BACKOFF_INITIAL_SECONDS
                 for entry in entries:
                     await self.process(entry)
             except asyncio.CancelledError:
                 raise
+            except (RedisConnectionError, RedisTimeoutError) as error:
+                redis_delay = await self._sleep_after_redis_error("crawl_loop", error, redis_delay)
             except Exception:
                 logger.exception("Crawl job worker loop failed; retaining pending work for retry")
                 await asyncio.sleep(1)
@@ -98,15 +112,19 @@ class CrawlJobWorker:
         await reap_idle_consumers(self.queue)
 
     async def _outbox_loop(self) -> None:
+        redis_delay = _REDIS_BACKOFF_INITIAL_SECONDS
         while True:
             try:
                 entries = await self.queue.read_outbox(f"{self.consumer}:outbox")
+                redis_delay = _REDIS_BACKOFF_INITIAL_SECONDS
                 for stream_id, event in entries:
                     await self.process_outbox(stream_id, event, consumer=f"{self.consumer}:outbox")
                 if not entries:
                     await asyncio.sleep(max(self.queue.settings.read_block_ms / 1000, 0.01))
             except asyncio.CancelledError:
                 raise
+            except (RedisConnectionError, RedisTimeoutError) as error:
+                redis_delay = await self._sleep_after_redis_error("outbox_loop", error, redis_delay)
             except Exception:
                 logger.exception("Webhook outbox loop failed; retaining pending delivery for retry")
                 await asyncio.sleep(1)
