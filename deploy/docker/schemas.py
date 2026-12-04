@@ -1,4 +1,4 @@
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, TypeAdapter, field_validator
 from utils import FilterType
@@ -81,6 +81,10 @@ class MarkdownRequest(BaseModel):
     c:   str | None = Field("0",   description="Cache‑bust / revision counter")
     provider: str | None = Field(None, description="LLM provider override (e.g., 'anthropic/claude-3-opus')")
     temperature: float | None = Field(None, ge=0.0, le=2.0, description="LLM temperature override (0.0-2.0)")
+    oversize_policy: Literal["reject", "truncate"] = Field(
+        "reject",
+        description="'truncate' keeps the first max_html_bytes of an oversized page and flags it; 'reject' fails it",
+    )
     # base_url removed: a request-supplied LLM endpoint was a credential-exfil
     # vector. The endpoint is derived server-side from the provider name.
 

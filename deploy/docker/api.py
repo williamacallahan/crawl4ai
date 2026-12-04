@@ -436,7 +436,12 @@ def _project_crawl_result(result, result_fields):
     """Narrow a crawl result to the caller's requested fields."""
     if not result_fields:
         return result
-    return {field: result[field] for field in result_fields if field in result}
+    projected = {field: result[field] for field in result_fields if field in result}
+    if result.get("html_truncated"):
+        # A shortened page must never read as a whole one, whatever was requested.
+        projected["html_truncated"] = True
+        projected["html_original_bytes"] = result.get("html_original_bytes")
+    return projected
 
 
 def markdown_capture(result: CrawlResult) -> dict:
@@ -966,7 +971,8 @@ async def handle_markdown_request(
     config: Optional[dict] = None,
     provider: Optional[str] = None,
     temperature: Optional[float] = None,
-    base_url: Optional[str] = None
+    base_url: Optional[str] = None,
+    oversize_policy: str = "reject",
 ) -> Tuple[Optional[str], CrawlResult]:
     """Return selected markdown alongside the render that produced it."""
     config = config or {}
@@ -1014,6 +1020,7 @@ async def handle_markdown_request(
             markdown_generator=md_generator,
             scraping_strategy=LXMLWebScrapingStrategy(),
             cache_mode=cache_mode,
+            oversize_policy=oversize_policy,
         )
         # Fetch archive URLs through the node budget before taking a pooled
         # browser: the crawl runs on the raw body, so no browser touches

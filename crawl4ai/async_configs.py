@@ -298,6 +298,8 @@ UNTRUSTED_FIELD_ALLOWLIST = {
         # misc safe knobs
         "verbose", "stream", "prefetch", "user_agent", "user_agent_mode",
         "user_agent_generator_config", "url_matcher", "match_mode", "max_retries",
+        # oversize handling (max_html_bytes is clamped to the server limit afterwards)
+        "max_html_bytes", "oversize_policy",
     },
     "GeolocationConfig": {"latitude", "longitude", "accuracy"},
     "VirtualScrollConfig": {
@@ -361,6 +363,12 @@ def _filter_untrusted_fields(type_name: str, params: dict) -> dict:
     if isinstance(cache_mode, str) and cache_mode.lower() not in {m.value for m in CacheMode}:
         # CrawlerRunConfig raises ValueError on it, which would surface as a 500.
         raise UntrustedConfigError(f"invalid cache_mode: {cache_mode!r}")
+    if type_name == "CrawlerRunConfig":
+        html_limit = out.get("max_html_bytes", 1)
+        if isinstance(html_limit, bool) or not isinstance(html_limit, int) or html_limit <= 0:
+            raise UntrustedConfigError("max_html_bytes must be a positive integer")
+        if out.get("oversize_policy", "reject") not in ("reject", "truncate"):
+            raise UntrustedConfigError("oversize_policy must be 'reject' or 'truncate'")
     return out
 
 
