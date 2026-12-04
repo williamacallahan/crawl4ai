@@ -54,3 +54,22 @@ def test_ordinary_rules_still_apply(tmp_path):
     rules = "User-agent: *\nDisallow: /private/\nAllow: /public/\n"
     assert _can_fetch(rules, "/public/page", tmp_path) is True
     assert _can_fetch(rules, "/private/secret", tmp_path) is False
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("/report.pdf", False),
+        ("/deep/report.pdf", False),
+        ("/report.pdf.html", True),
+        ("/report.pdf?download=1", True),
+    ],
+)
+def test_end_anchor_rules_apply_to_the_exact_end(path, expected, tmp_path):
+    """'$' ends a rule (upstream 7b3fe23e); the stdlib parser hands it over as '%24'."""
+    assert _can_fetch("User-agent: *\nDisallow: /*.pdf$\n", path, tmp_path) is expected
+
+
+@pytest.mark.parametrize("path, expected", [("/", True), ("/page", False)])
+def test_end_anchor_without_wildcard(path, expected, tmp_path):
+    assert _can_fetch("User-agent: *\nAllow: /$\nDisallow: /\n", path, tmp_path) is expected
