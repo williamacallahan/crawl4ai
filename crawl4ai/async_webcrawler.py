@@ -790,6 +790,7 @@ class AsyncWebCrawler:
                         cache_context.should_write()
                         and not bool(cached_result)
                         and crawl_result.success
+                        and crawl_result.get_markdown_generation_result() is not None
                         and not crawl_result._processing_failed
                         and not crawl_result.html_truncated
                     ):

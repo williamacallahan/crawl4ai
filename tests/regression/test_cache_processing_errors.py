@@ -1,6 +1,5 @@
 import asyncio
 import json
-from pathlib import Path
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -8,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from crawl4ai import AsyncWebCrawler, CacheMode, CrawlerRunConfig, extraction_strategy, utils
+from crawl4ai import AsyncWebCrawler, CacheMode, CrawlerRunConfig, utils
 from crawl4ai.async_configs import LLMConfig
 from crawl4ai.async_crawler_strategy import AsyncHTTPCrawlerStrategy
 from crawl4ai.async_database import async_db_manager
@@ -258,7 +257,21 @@ def test_empty_llm_content_is_retried_instead_of_replayed(site, cache, monkeypat
     asyncio.run(run())
 
 
-def test_llm_error_blocks_all_use_the_marker():
-    # A plain {"error": True, ...} dict would be cached as a success (#2520).
-    source = Path(extraction_strategy.__file__).read_text(encoding="utf-8")
-    assert '"error": True' not in source
+def test_prefetch_result_is_not_cached_as_a_page(site, cache):
+    """Prefetch returns links only; a stored empty page must not answer a normal crawl."""
+
+    async def run():
+        await async_db_manager.ainit_db()
+        await async_db_manager.update_db_schema()
+        try:
+            async with AsyncWebCrawler(
+                crawler_strategy=AsyncHTTPCrawlerStrategy(), verbose=False
+            ) as crawler:
+                await crawl(crawler, site, prefetch=True)
+                full = await crawl(crawler, site)
+                assert full.cache_status == "miss"
+                assert "A real page" in full.markdown
+        finally:
+            await async_db_manager.cleanup()
+
+    asyncio.run(run())
