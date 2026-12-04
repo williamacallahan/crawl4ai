@@ -37,28 +37,60 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
   recycle:
     # canonical-haiku-0 is a Swarm manager, which `docker service` requires.
     runs-on: [self-hosted, Linux, X64, williamacallahan, canonical-haiku-0]
     timeout-minutes: 45
     steps:
+      - uses: actions/checkout@v6
+        with:
+          clean: false
+          persist-credentials: false
       - name: Recycle crawl4ai replicas two at a time
         env:
           SERVICE: crawl4ai-yq1svi
         run: |
           set -euo pipefail
-
-          state() {
-            docker service inspect "$SERVICE" \
-              --format '{{if .UpdateStatus}}{{.UpdateStatus.State}}{{else}}none{{end}}'
+          umask 077
+          source deploy/docker/rollout_claim.sh
+          evidence_dir="$HOME/.local/state/crawl4ai-rollouts/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          mkdir -p "$evidence_dir"
+          submitted=0
+          finish() {
+            status=$?
+            if [ -n "$rollout_claim" ] && { [ "$submitted" = 1 ] || ! release_rollout "$evidence_dir/claim.log"; }; then
+              echo 'rollout failure: Crawl4AI maintenance claim retained; reconcile the recycle before releasing it.'
+              status=1
+            fi
+            exit "$status"
           }
-
-          if [ "$(state)" = "updating" ]; then
-            echo "A rollout is already in flight; leaving it alone."
-            exit 0
+          trap finish EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          if claim_rollout "recycle:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$evidence_dir/claim.log"; then :
+          elif [ "$?" = 3 ]; then echo 'Crawl4AI maintenance or verification owns the Swarm; recycle deferred.'; exit 0
+          else echo 'rollout failure: Crawl4AI maintenance claim unavailable; recycle did not start.'; exit 1
           fi
 
+          state() {
+            docker service inspect "$SERVICE" --format '{{json .}}' |
+              jq -er '[.UpdateStatus.State // "none", .UpdateStatus.StartedAt // "none", .Spec.TaskTemplate.ForceUpdate // 0, .PreviousSpec.TaskTemplate.ForceUpdate // 0] | @tsv'
+          }
+
+          snapshot=$(state)
+          read -r prior_state prior_started generation _ <<<"$snapshot"
+          case "$prior_state" in
+            updating|rollback_started|paused|rollback_paused)
+              echo "Swarm update state is $prior_state; recycle deferred."
+              exit 0 ;;
+          esac
+          expected=$((generation + 1))
+          printf '%s %s\n' "$prior_started" "$expected" >"$evidence_dir/recycle.submission"
+          submitted=1
           docker service update --force --detach "$SERVICE"
 
           # Parallelism 2 over 6 replicas at 400s Delay, plus the 400s Monitor on
@@ -66,16 +98,23 @@ jobs:
           # rollout pauses or rolls back rather than reporting a false success.
           for _ in $(seq 1 80); do
             sleep 30
-            s="$(state)"
-            echo "UpdateStatus=$s"
-            case "$s" in
+            snapshot=$(state)
+            read -r current started generation previous_generation <<<"$snapshot"
+            echo "UpdateStatus=$current"
+            [ "$started" != none ] && [ "$started" != "$prior_started" ] || continue
+            case "$current" in
               completed)
+                [ "$generation" = "$expected" ] || exit 1
+                submitted=0
                 docker service ps "$SERVICE" --filter desired-state=running \
                   --format '{{.Node}} {{.CurrentState}}'
                 exit 0 ;;
-              paused|rollback_started|rollback_paused)
-                echo "::error::crawl4ai recycle ended in $s"
-                docker service ps "$SERVICE" --no-trunc | head -20
+              rollback_completed)
+                [ "$previous_generation" != "$expected" ] || submitted=0
+                echo "::error::Crawl4AI recycle rolled back"
+                exit 1 ;;
+              paused|rollback_paused)
+                echo "::error::Crawl4AI recycle ended in $current"
                 exit 1 ;;
             esac
           done

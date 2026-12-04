@@ -27,6 +27,21 @@ def test_update_state_reads_state_and_start_from_one_service_snapshot(monkeypatc
     assert rollout_tasks._update_state("crawl4ai") == expected
 
 
+@pytest.mark.parametrize("state,owner_spec", [("completed", "Spec"), ("rollback_completed", "PreviousSpec")])
+def test_terminal_update_requires_stamp_of_owned_operation(monkeypatch, state, owner_spec):
+    started = "2026-10-22T10:00:00Z"
+    failed_or_current = {"TaskTemplate": {"ContainerSpec": {"Labels": {"dokploy.deployment.id": "submitted"}}}}
+    snapshot = {"UpdateStatus": {"State": state, "StartedAt": started}, owner_spec: failed_or_current}
+
+    def run(command, **_kwargs):
+        return subprocess.CompletedProcess(command, 0, json.dumps(snapshot) + "\n", "")
+
+    monkeypatch.setattr(rollout_tasks.subprocess, "run", run)
+    assert rollout_tasks._owned_terminal_update("crawl4ai", state, started, "submitted")
+    assert not rollout_tasks._owned_terminal_update("crawl4ai", state, started, "unrelated")
+    assert not rollout_tasks._owned_terminal_update("crawl4ai", state, "2026-10-22T09:00:00Z", "submitted")
+
+
 def _node_commands(nodes):
     """Stub docker node ls/inspect for a fleet of (hostname, labeled, state, availability)."""
     def run(cmd, **_kwargs):

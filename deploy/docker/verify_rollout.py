@@ -157,22 +157,31 @@ def _deploy() -> None:
         if not rollout_dokploy._record_converged(updated, candidate, revision, placement):
             raise RuntimeError("candidate metadata did not converge; no deploy was submitted")
         rollout_tasks.verify_route(base, api_key, application_id, app_name)
+        # A failed response does not prove Dokploy did not accept the deployment.
+        pending = Path(f"{os.environ['ROLLOUT_MONITOR_PATH']}.submission")
+        pending.write_text(json.dumps({"title": title, "priorStartedAt": prior_started_at}), encoding="utf-8")
         rollout_http._post_json(
             f"{base.rstrip('/')}/api/application.deploy",
             api_key,
             {"applicationId": application_id, "title": title, "description": description},
         )
-        deployment_id = rollout_dokploy._wait_deployment(
+        deployment = rollout_dokploy._wait_deployment(
             base, api_key, application_id, prior_ids, title, description
-        )["deploymentId"]
+        )
+        deployment_id, provider_status = deployment["deploymentId"], deployment["status"]
         deadline = time.monotonic() + rollout_policy.TIMEOUT_SECONDS
         while True:
             state, started_at = rollout_tasks._update_state(app_name)
-            # Swarm can still expose the previous terminal result while
-            # Dokploy's newly submitted update is waiting to start.
+            # An earlier update can report a terminal state while this submission is still queued.
             current_update = started_at != "" and started_at != prior_started_at
-            if current_update and state == "completed":
-                break
+            if current_update and state in {"completed", "rollback_completed"}:
+                if not rollout_tasks._owned_terminal_update(app_name, state, started_at, deployment_id):
+                    raise RuntimeError("terminal Swarm update did not match the submitted deployment")
+                pending.unlink()
+                if state == "completed" and provider_status == "done":
+                    break
+            if provider_status != "done":
+                raise withdrawals.StateError(f"stock Dokploy deployment ended in {provider_status}", provider_status)
             if current_update and state in {"paused", "rollback_paused", "rollback_completed"}:
                 raise withdrawals.StateError(
                     f"Swarm update ended in {state}; manual reconciliation required", state

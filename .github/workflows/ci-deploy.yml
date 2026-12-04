@@ -288,13 +288,20 @@ jobs:
           # One EXIT trap owns every failure exit: it stops a still-running
           # monitor, withdraws its collectors, and prints each command's single
           # estate-free "rollout failure:" line. The full logs stay private.
+          source deploy/docker/rollout_claim.sh
           monitor_pid=
           finish() {
-            status=$?
+            status=$? cleanup_failed=0
             if [ -n "$monitor_pid" ]; then
               touch "$ROLLOUT_MONITOR_STOP_PATH"
               wait "$monitor_pid" || true
-              .venv/bin/python deploy/docker/verify_rollout.py cleanup-withdrawals >"$evidence_dir/cleanup.log" 2>&1 || status=1
+              .venv/bin/python deploy/docker/verify_rollout.py cleanup-withdrawals >"$evidence_dir/cleanup.log" 2>&1 || cleanup_failed=1
+            fi
+            if [ -n "$rollout_claim" ]; then
+              if [ "$cleanup_failed" = 1 ] || [ -e "$ROLLOUT_MONITOR_PATH.submission" ] || ! release_rollout "$evidence_dir/claim.log"; then
+                echo 'rollout failure: Crawl4AI maintenance claim retained; reconcile the rollout and then release its claim.'
+                status=1
+              fi
             fi
             if [ "$status" -ne 0 ]; then
               grep -h '^rollout failure: ' "$evidence_dir"/{monitor,deploy,evidence,cleanup}.log 2>/dev/null || true
@@ -303,6 +310,12 @@ jobs:
             exit "$status"
           }
           trap finish EXIT
+          trap 'exit 130' INT
+          trap 'exit 143' TERM
+          if ! claim_rollout "deploy:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$evidence_dir/claim.log"; then
+            echo 'rollout failure: Crawl4AI maintenance claim unavailable; verification did not start.'
+            exit 1
+          fi
           .venv/bin/python deploy/docker/verify_rollout.py monitor >"$evidence_dir/monitor.log" 2>&1 &
           monitor_pid=$!
           for _ in {1..30}; do

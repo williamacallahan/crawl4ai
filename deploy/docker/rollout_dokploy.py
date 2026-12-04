@@ -6,7 +6,6 @@ import subprocess
 import time
 from typing import Any
 
-import rollout_withdrawals as withdrawals
 import rollout_http
 import rollout_policy
 import rollout_tasks
@@ -163,10 +162,8 @@ def _wait_deployment(
                 deadline = time.monotonic() + rollout_policy.TIMEOUT_SECONDS
                 print("stock Dokploy deployment was admitted; waiting for processing", flush=True)
             status = owned.get("status")
-            if status == "done":
+            if status in {"done", "error", "cancelled"}:
                 return owned
-            if status in {"error", "cancelled"}:
-                raise withdrawals.StateError(f"stock Dokploy deployment ended in {status}", status)
         time.sleep(5)
     if admitted:
         raise TimeoutError("stock Dokploy deployment did not finish after queue admission")

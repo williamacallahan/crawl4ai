@@ -39,6 +39,22 @@ def _update_state(app_name: str) -> tuple[str, str]:
     return status.get("State", ""), status.get("StartedAt", "")
 
 
+def _owned_terminal_update(app_name: str, state: str, started_at: str, deployment_id: str) -> bool:
+    result = subprocess.run(
+        ["docker", "service", "inspect", app_name, "--format", "{{json .}}"],
+        check=True, capture_output=True, text=True,
+    )
+    service = json.loads(result.stdout)
+    status = service.get("UpdateStatus") or {}
+    spec = service.get("PreviousSpec" if state == "rollback_completed" else "Spec") or {}
+    container = (spec.get("TaskTemplate") or {}).get("ContainerSpec") or {}
+    return (
+        status.get("State") == state
+        and status.get("StartedAt") == started_at
+        and (container.get("Labels") or {}).get("dokploy.deployment.id") == deployment_id
+    )
+
+
 def _task_runtime(task_id: str, network_id: str) -> dict[str, Any]:
     result = subprocess.run(
         [
