@@ -9,7 +9,7 @@ import json
 import asyncio
 
 from contextlib import asynccontextmanager
-from .html_prefix import closed_prefix_length
+from .html_prefix import bounded_prefix, utf8_size
 from .models import (
     CrawlResult,
     MarkdownGenerationResult,
@@ -231,6 +231,8 @@ class AsyncWebCrawler:
         self,
         url: str,
         config: CrawlerRunConfig = None,
+        *,
+        truncate_html: bool = False,
         **kwargs,
     ) -> CrawlResultContainer:
         """
@@ -276,6 +278,7 @@ class AsyncWebCrawler:
             async_response: AsyncCrawlResponse = None
             cached_result: CrawlResult = None
             html = ""
+            original_bytes = None
             try:
                 self.logger.verbose = config.verbose
 
@@ -352,17 +355,15 @@ class AsyncWebCrawler:
                     cached_result = None
 
                 if cached_result:
-                    cached_bounded_html, cached_original_bytes, oversized = self._bound_html(
-                        url, cached_result.html, config, cached_result)
+                    _, _, oversized = await self._bound_html(url, cached_result.html, config, cached_result)
                     if oversized is not None:
-                        return CrawlResultContainer(oversized)
-                    if cached_original_bytes is None:
-                        html = sanitize_input_encode(cached_result.html)
-                    else:
-                        # The row was stored whole under a larger limit. Its
-                        # markdown, links and extraction describe that whole page,
-                        # so the bounded prefix is reprocessed below.
-                        html = sanitize_input_encode(cached_bounded_html)
+                        if not truncate_html or config.cache_mode == CacheMode.READ_ONLY:
+                            return CrawlResultContainer(oversized)
+                        # Stored derivatives describe the whole page, and the row
+                        # does not store the effective base URL for reprocessing.
+                        cached_result = None
+                if cached_result:
+                    html = sanitize_input_encode(cached_result.html)
                     extracted_content = sanitize_input_encode(
                         cached_result.extracted_content or ""
                     )
@@ -455,8 +456,7 @@ class AsyncWebCrawler:
                     _resource_limit_error = None
                     crawl_result = None
                     async_response = None
-                    _selected_response = None
-                    _blocked = False
+                    selected_verdict = None
                     _crawl_stats = {
                         "attempts": 0,
                         "retries": 0,
@@ -509,28 +509,28 @@ class AsyncWebCrawler:
                                     async_response = await self.crawler_strategy.crawl(
                                         url, config=config)
 
-                                    captured_html = async_response.html
-                                    async_response.html, attempt_original_bytes, oversized = self._bound_html(
-                                        url, captured_html, config, async_response)
+                                    async_response.html, original_bytes, oversized = await self._bound_html(
+                                        url, async_response.html, config, async_response, truncate_html)
                                     if oversized is not None:
                                         return CrawlResultContainer(oversized)
+                                    if original_bytes is not None:
+                                        # The browser's delayed getter closes over the full capture.
+                                        async_response.get_delayed_content = None
                                     html = sanitize_input_encode(async_response.html)
                                     screenshot_data = async_response.screenshot
                                     pdf_data = async_response.pdf_data
                                     js_execution_result = async_response.js_execution_result
 
-                                    # Classify the page as captured: a shortened prefix can
-                                    # look empty or challenge-like when the original is not.
                                     if _is_raw_url or async_response.placeholder_html:
-                                        attempt_blocked, attempt_block_reason = False, ""
+                                        _blocked = False
+                                        _block_reason = ""
                                     else:
-                                        attempt_blocked, attempt_block_reason = is_blocked(
-                                            async_response.status_code,
-                                            html if attempt_original_bytes is None
-                                            else sanitize_input_encode(captured_html))
-                                    del captured_html
+                                        _blocked, _block_reason = is_blocked(
+                                            async_response.status_code, html)
+                                    _target_outcome = _blocked
+                                    _block_reason_for_result = _block_reason
 
-                                    if not attempt_blocked:
+                                    if not _blocked:
                                         self.logger.url_status(
                                             url=cache_context.display_url,
                                             success=bool(html),
@@ -538,7 +538,7 @@ class AsyncWebCrawler:
                                             tag="FETCH",
                                         )
 
-                                    attempt_result = await self.aprocess_html(
+                                    crawl_result = await self.aprocess_html(
                                         url=url, html=html,
                                         extracted_content=extracted_content,
                                         config=config,
@@ -551,34 +551,30 @@ class AsyncWebCrawler:
                                         **kwargs,
                                     )
 
-                                    attempt_result.status_code = async_response.status_code
+                                    crawl_result.status_code = async_response.status_code
                                     is_raw_url = url.startswith("raw:") or url.startswith("raw://")
-                                    attempt_result.redirected_url = async_response.redirected_url or (None if is_raw_url else url)
-                                    attempt_result.redirected_status_code = async_response.redirected_status_code
-                                    attempt_result.response_headers = async_response.response_headers
-                                    attempt_result.downloaded_files = async_response.downloaded_files
-                                    attempt_result.js_execution_result = js_execution_result
-                                    attempt_result.mhtml = async_response.mhtml_data
-                                    attempt_result.ssl_certificate = async_response.ssl_certificate
-                                    attempt_result.network_requests = async_response.network_requests
-                                    attempt_result.console_messages = async_response.console_messages
+                                    crawl_result.redirected_url = async_response.redirected_url or (None if is_raw_url else url)
+                                    crawl_result.redirected_status_code = async_response.redirected_status_code
+                                    crawl_result.response_headers = async_response.response_headers
+                                    crawl_result.downloaded_files = async_response.downloaded_files
+                                    crawl_result.js_execution_result = js_execution_result
+                                    crawl_result.mhtml = async_response.mhtml_data
+                                    crawl_result.ssl_certificate = async_response.ssl_certificate
+                                    crawl_result.network_requests = async_response.network_requests
+                                    crawl_result.console_messages = async_response.console_messages
                                     # Success when html is non-empty OR a binary
                                     # download was retrieved (PDFs, archives etc.
                                     # have empty html by design — file content is
                                     # in downloaded_files).
-                                    attempt_result.success = bool(html) or bool(async_response.downloaded_files)
-                                    attempt_result.session_id = getattr(config, "session_id", None)
-                                    attempt_result.cache_status = "miss"
-                                    self._mark_truncated(attempt_result, attempt_original_bytes)
+                                    crawl_result.success = bool(html) or bool(async_response.downloaded_files)
+                                    crawl_result.session_id = getattr(config, "session_id", None)
+                                    crawl_result.cache_status = "miss"
 
-                                    # Only a fully processed attempt replaces the selected
-                                    # result, so its verdict and truncation never mix with
-                                    # an earlier attempt's result if a later one throws.
-                                    crawl_result = attempt_result
-                                    _selected_response = async_response
-                                    _blocked, _block_reason = attempt_blocked, attempt_block_reason
-                                    _target_outcome = _blocked
-                                    _block_reason_for_result = _block_reason
+                                    crawl_result.html_original_bytes = original_bytes
+                                    if truncate_html:
+                                        # A later attempt can throw after classification. Its verdict
+                                        # must not be paired with this successfully processed excerpt.
+                                        selected_verdict = _blocked, _block_reason, async_response.placeholder_html
 
                                     _crawl_stats["proxies_used"].append({
                                         "proxy": _proxy.server if _proxy else None,
@@ -647,10 +643,7 @@ class AsyncWebCrawler:
                             crawl_result is None and not _tls_refusal  # All proxies threw exceptions
                         ) or (
                             crawl_result is not None
-                            and (
-                                _blocked if crawl_result.html_truncated
-                                else is_blocked(crawl_result.status_code, crawl_result.html or "")[0]
-                            )
+                            and is_blocked(crawl_result.status_code, crawl_result.html or "")[0]
                         )
                         if _needs_fallback:
                             self.logger.warning(
@@ -662,8 +655,8 @@ class AsyncWebCrawler:
                             try:
                                 _fallback_html = await _fallback_fn(url)
                                 if _fallback_html:
-                                    _fallback_html, fallback_original_bytes, oversized = self._bound_html(
-                                        url, _fallback_html, config)
+                                    _fallback_html, fallback_original_bytes, oversized = await self._bound_html(
+                                        url, _fallback_html, config, truncate=truncate_html)
                                     if oversized is not None:
                                         return CrawlResultContainer(oversized)
                                     _sanitized_html = sanitize_input_encode(_fallback_html)
@@ -696,7 +689,7 @@ class AsyncWebCrawler:
                                             success=True,
                                             status_code=200,
                                         )
-                                    self._mark_truncated(crawl_result, fallback_original_bytes)
+                                    crawl_result.html_original_bytes = fallback_original_bytes
                                     crawl_result.success = True
                                     crawl_result.status_code = 200
                                     crawl_result.session_id = getattr(config, "session_id", None)
@@ -727,7 +720,9 @@ class AsyncWebCrawler:
                         # empty by design, and is_blocked() would misread "0 bytes
                         # html" as a block.
                         _has_download = bool(getattr(crawl_result, "downloaded_files", None))
-                        _placeholder = bool(getattr(_selected_response, "placeholder_html", False))
+                        _placeholder = bool(getattr(async_response, "placeholder_html", False))
+                        if selected_verdict is not None:
+                            _blocked, _block_reason_for_result, _placeholder = selected_verdict
                         if not _fallback_succeeded and not _is_raw_url and not _has_download and not _placeholder:
                             _target_outcome = _blocked
                             if _blocked:
@@ -750,6 +745,7 @@ class AsyncWebCrawler:
                             success=False,
                             error_message=failure_message,
                             session_id=getattr(config, "session_id", None),
+                            html_original_bytes=original_bytes,
                             **(async_response.model_dump(include={
                                 "status_code", "redirected_url", "redirected_status_code",
                             }) if async_response is not None else {}),
@@ -824,27 +820,6 @@ class AsyncWebCrawler:
                         timing=time.perf_counter() - start_time,
                         tag="COMPLETE"
                     )
-                    if cached_original_bytes is not None:
-                        from urllib.parse import urlparse
-                        reprocessed = await self.aprocess_html(
-                            url=url, html=html, extracted_content=None, config=config,
-                            screenshot_data=cached_result.screenshot, pdf_data=cached_result.pdf,
-                            verbose=config.verbose,
-                            is_raw_html=url.startswith("raw:"),
-                            redirected_url=cached_result.redirected_url,
-                            original_scheme=urlparse(url).scheme,
-                            **kwargs,
-                        )
-                        for observed_field in (
-                            "status_code", "redirected_url", "redirected_status_code", "response_headers",
-                            "downloaded_files", "mhtml", "ssl_certificate", "network_requests",
-                            "console_messages", "js_execution_result", "cache_status",
-                        ):
-                            setattr(reprocessed, observed_field, getattr(cached_result, observed_field))
-                        reprocessed.success = bool(html)
-                        reprocessed.session_id = getattr(config, "session_id", None)
-                        self._mark_truncated(reprocessed, cached_original_bytes)
-                        return CrawlResultContainer(reprocessed)
                     cached_result.session_id = getattr(
                         config, "session_id", None)
                     return CrawlResultContainer(cached_result)
@@ -862,52 +837,28 @@ class AsyncWebCrawler:
                 return CrawlResultContainer(
                     CrawlResult(
                         url=url, html=html, success=False, error_message=error_message,
+                        html_original_bytes=original_bytes,
                         **(observed.model_dump(include={
                             "status_code", "redirected_url", "redirected_status_code",
                         }) if observed is not None else {}),
                     )
                 )
 
-    @staticmethod
-    def _mark_truncated(result: CrawlResult, original_bytes: Optional[int]) -> None:
-        if original_bytes is not None:
-            result.html_truncated = True
-            result.html_original_bytes = original_bytes
-
-    @staticmethod
-    def _bound_html(
-        url: str, html: str, config: CrawlerRunConfig,
-        observed: AsyncCrawlResponse | CrawlResult | None = None,
+    async def _bound_html(
+        self, url: str, html: str, config: CrawlerRunConfig,
+        observed: AsyncCrawlResponse | CrawlResult | None = None, truncate: bool = False,
     ) -> tuple[str, Optional[int], Optional[CrawlResult]]:
-        """Enforce max_html_bytes; return (html, original_bytes_if_truncated, failure).
-
-        Under oversize_policy="reject" an oversized page yields a failed
-        result. Under "truncate" it yields the longest prefix within the limit,
-        backed up only past a construct the cut left open.
-        """
-        # Count in chunks: an oversized page must not allocate another page-sized
-        # UTF-8 buffer. Match sanitize_input_encode's handling of lone surrogates.
-        chunk = 65536
         limit = config.max_html_bytes
-        size = 0
-        cut = None
-        for start in range(0, len(html), chunk):
-            part = html[start:start + chunk]
-            part_size = len(part.encode("utf-8", errors="ignore"))
-            if cut is None and size + part_size > limit:
-                used = size
-                cut = start
-                for ch in part:
-                    used += len(ch.encode("utf-8", errors="ignore"))
-                    if used > limit:
-                        break
-                    cut += 1
-            size += part_size
+        # A Unicode scalar needs at most four UTF-8 bytes. Common small pages
+        # need neither a scan nor a thread hop.
+        if len(html) <= limit // 4:
+            return html, None, None
+        if truncate:
+            prefix, original_bytes = await self._run_content_processing(asyncio.to_thread, bounded_prefix, html, limit)
+            return prefix, original_bytes, None
+        size = utf8_size(html)
         if size <= limit:
             return html, None, None
-        if config.oversize_policy == "truncate":
-            prefix = html[:cut]
-            return prefix[:closed_prefix_length(prefix)], size, None
         return html, None, CrawlResult(
             url=url, html="", success=False,
             error_message=f"html_too_large: {size} exceeds {limit}",

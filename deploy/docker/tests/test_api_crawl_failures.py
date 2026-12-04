@@ -277,6 +277,7 @@ def test_markdown_pass_through_failure_does_not_log_correlation(
     assert response.status_code == 502
     assert response.json() == {
         "detail": raw_error, "html": "", "raw_markdown": None, "status_code": None,
+        "html_truncated": False, "html_original_bytes": None,
         "redirected_url": None, "redirected_status_code": None,
     }
     event, = _markdown_terminal_events(caplog)

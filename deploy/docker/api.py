@@ -302,16 +302,13 @@ def apply_server_crawler_defaults(loaded_config, request_config, config):
     if not isinstance(request_params, dict):
         request_params = {}
     for key, value in config["crawler"]["base_config"].items():
-        if key not in request_params and hasattr(loaded_config, key):
+        if (key == "max_html_bytes" or key not in request_params) and hasattr(loaded_config, key):
             setattr(loaded_config, key, value)
     # Per-URL progress lines are console chatter, not records: each crawl would
     # otherwise switch the shared crawler logger back to verbose.
     loaded_config.verbose = False
     limits = CrawlResourceSettings.from_config(config)
     loaded_config.max_iframes = min(loaded_config.max_iframes, limits.max_iframes)
-    server_html_limit = config["crawler"]["base_config"].get("max_html_bytes")
-    if server_html_limit is not None:
-        loaded_config.max_html_bytes = min(loaded_config.max_html_bytes, server_html_limit)
     loaded_config.page_termination_timeout = min(
         loaded_config.page_termination_timeout, limits.page_termination_timeout
     )
@@ -436,12 +433,7 @@ def _project_crawl_result(result, result_fields):
     """Narrow a crawl result to the caller's requested fields."""
     if not result_fields:
         return result
-    projected = {field: result[field] for field in result_fields if field in result}
-    if result.get("html_truncated"):
-        # A shortened page must never read as a whole one, whatever was requested.
-        projected["html_truncated"] = True
-        projected["html_original_bytes"] = result.get("html_original_bytes")
-    return projected
+    return {field: result[field] for field in result_fields if field in result}
 
 
 def markdown_capture(result: CrawlResult) -> dict:
@@ -449,6 +441,7 @@ def markdown_capture(result: CrawlResult) -> dict:
     capture = result.model_dump(include={
         "html", "status_code", "redirected_url", "redirected_status_code",
     })
+    capture.update(html_truncated=result.html_truncated, html_original_bytes=result.html_original_bytes)
     if result.url.startswith(("raw:", "raw://")):
         capture.update(status_code=None, redirected_url=None, redirected_status_code=None)
     markdown = result.markdown
@@ -463,6 +456,8 @@ class MarkdownFailure(HTTPException):
         super().__init__(status_code=error.status_code, detail=error.detail, headers=error.headers)
         self.correlation_id = error.detail.correlation_id if isinstance(error.detail, CorrelatedError) else None
         self.result = result
+        if result.html_truncated:
+            self.headers = {**(self.headers or {}), "X-Crawl4ai-Html-Truncated": str(result.html_original_bytes)}
 
 
 def _raise_for_crawl_failure(result, *, url: Optional[str] = None, correlate_error: bool = False):
@@ -972,7 +967,7 @@ async def handle_markdown_request(
     provider: Optional[str] = None,
     temperature: Optional[float] = None,
     base_url: Optional[str] = None,
-    oversize_policy: str = "reject",
+    oversize_policy: Optional[str] = None,
 ) -> Tuple[Optional[str], CrawlResult]:
     """Return selected markdown alongside the render that produced it."""
     config = config or {}
@@ -1020,7 +1015,6 @@ async def handle_markdown_request(
             markdown_generator=md_generator,
             scraping_strategy=LXMLWebScrapingStrategy(),
             cache_mode=cache_mode,
-            oversize_policy=oversize_policy,
         )
         # Fetch archive URLs through the node budget before taking a pooled
         # browser: the crawl runs on the raw body, so no browser touches
@@ -1035,6 +1029,7 @@ async def handle_markdown_request(
             crawler,
             url=decoded_url,
             config=crawler_config,
+            truncate_html=(oversize_policy or _cfg["crawler"]["base_config"].get("oversize_policy")) == "truncate",
         ), deadline)
 
         _raise_for_crawl_failure(result, url=decoded_url, correlate_error=True)

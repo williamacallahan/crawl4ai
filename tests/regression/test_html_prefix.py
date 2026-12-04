@@ -1,6 +1,6 @@
 import pytest
 
-from crawl4ai.html_prefix import closed_prefix_length
+from crawl4ai.html_prefix import bounded_prefix
 
 
 @pytest.mark.parametrize(
@@ -15,8 +15,17 @@ from crawl4ai.html_prefix import closed_prefix_length
         ("<p>kept</p><script>var tag = '<b>';", "<p>kept</p>"),
         ("<p>kept</p><style>p { color: red", "<p>kept</p>"),
         ("<p>kept</p><script>x</script><p>after", "<p>kept</p><script>x</script><p>after"),
+        ("<p>ok</p><script>x</script", "<p>ok</p>"),
+        ("<p>ok</p><script>x</script-example>y", "<p>ok</p>"),
+        ("<p>ok</p><script/>x", "<p>ok</p>"),
+        ("<p>ok</p><plaintext>x</plaintext>tail", "<p>ok</p>"),
+        ("<p>ok</p><xmp>some text", "<p>ok</p>"),
+        ("<p>ok&#65", "<p>ok"),
+        ("<p>ok&#x1f6", "<p>ok"),
+        ("<p>&amp; text &am", "<p>&amp; text "),
+        ("<p>ok<", "<p>ok"),
         ("<p>a < b and </ c", "<p>a < b and </ c"),
     ],
 )
 def test_prefix_ends_outside_any_open_construct(prefix, kept):
-    assert prefix[:closed_prefix_length(prefix)] == kept
+    assert bounded_prefix(prefix + "more", len(prefix)) == (kept, len(prefix) + 4)

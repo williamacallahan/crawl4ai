@@ -165,13 +165,13 @@ LONG_PARAGRAPH_PAGE = "<html><body><p>" + "alpha " * 40 + "</p><p>" + "omega " *
 
 def _truncating(limit=256, **overrides):
     return CrawlerRunConfig(
-        max_html_bytes=limit, oversize_policy="truncate", word_count_threshold=0, **overrides
+        max_html_bytes=limit, word_count_threshold=0, **overrides
     )
 
 
 @pytest.mark.asyncio
 async def test_truncate_policy_keeps_text_through_the_cutoff(tmp_path):
-    result = await _crawler(tmp_path).arun("raw:" + LONG_PARAGRAPH_PAGE, config=_truncating(120))
+    result = await _crawler(tmp_path).arun("raw:" + LONG_PARAGRAPH_PAGE, config=_truncating(120), truncate_html=True)
 
     assert result.success is True, result.error_message
     assert result.html_truncated is True
@@ -183,7 +183,7 @@ async def test_truncate_policy_keeps_text_through_the_cutoff(tmp_path):
 @pytest.mark.asyncio
 async def test_truncate_policy_counts_multibyte_characters(tmp_path):
     result = await _crawler(tmp_path).arun(
-        "raw:<p>" + "é" * 64 + "</p><b>tail</b>", config=_truncating(40)
+        "raw:<p>" + "é" * 64 + "</p><b>tail</b>", config=_truncating(40), truncate_html=True
     )
 
     assert result.success is True, result.error_message
@@ -197,14 +197,14 @@ async def test_truncate_policy_drops_a_tag_the_cut_left_open(tmp_path):
     page = "<p>" + "alpha " * 10 + '</p><a href="https://example.test/very-long-target">link</a>'
     cut = page.index("very-long")
 
-    result = await _crawler(tmp_path).arun("raw:" + page, config=_truncating(cut))
+    result = await _crawler(tmp_path).arun("raw:" + page, config=_truncating(cut), truncate_html=True)
 
     assert result.html == "<p>" + "alpha " * 10 + "</p>"
 
 
 @pytest.mark.asyncio
 async def test_page_within_limit_is_not_flagged_under_truncate(tmp_path):
-    result = await _crawler(tmp_path).arun("raw:<p>small page</p>", config=_truncating(64))
+    result = await _crawler(tmp_path).arun("raw:<p>small page</p>", config=_truncating(64), truncate_html=True)
 
     assert result.success is True
     assert result.html_truncated is False
@@ -212,16 +212,17 @@ async def test_page_within_limit_is_not_flagged_under_truncate(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_block_check_reads_the_page_as_captured(tmp_path, monkeypatch):
+async def test_block_check_reads_the_bounded_prefix(tmp_path, monkeypatch):
     crawler = _crawler(tmp_path)
     monkeypatch.setattr(crawler.crawler_strategy, "crawl", AsyncMock(return_value=AsyncCrawlResponse(
         html=LONG_PARAGRAPH_PAGE, response_headers={}, status_code=200,
     )))
 
     # A 60-byte prefix alone would classify as near-empty content.
-    result = await crawler.arun("https://example.test/", _truncating(60, cache_mode=CacheMode.BYPASS))
+    result = await crawler.arun("https://example.test/", _truncating(60, cache_mode=CacheMode.BYPASS), truncate_html=True)
 
-    assert result.success is True, result.error_message
+    assert result.success is False
+    assert "Blocked" in result.error_message
     assert result.html_truncated is True
 
 
@@ -238,7 +239,7 @@ async def test_truncate_policy_bounds_every_fetched_source(tmp_path, monkeypatch
         config.fallback_fetch_function = AsyncMock(return_value=LONG_PARAGRAPH_PAGE)
     monkeypatch.setattr(crawler.crawler_strategy, "crawl", crawl)
 
-    result = await crawler.arun("https://example.test", config=config)
+    result = await crawler.arun("https://example.test", config=config, truncate_html=True)
 
     assert result.success is True, result.error_message
     assert result.html_truncated is True
@@ -248,7 +249,7 @@ async def test_truncate_policy_bounds_every_fetched_source(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_cache_hit_under_a_smaller_limit_reprocesses_the_prefix(tmp_path, monkeypatch):
+async def test_oversized_cache_row_refetches_without_reprocessing(tmp_path, monkeypatch):
     crawler = _crawler(tmp_path)
     cached = CrawlResult(
         url="https://example.test/", html=LONG_PARAGRAPH_PAGE, success=True, status_code=200,
@@ -258,19 +259,22 @@ async def test_cache_hit_under_a_smaller_limit_reprocesses_the_prefix(tmp_path, 
     persist = AsyncMock()
     monkeypatch.setattr(async_db_manager, "aget_cached_url", AsyncMock(return_value=cached))
     monkeypatch.setattr(async_db_manager, "acache_url", persist)
-    crawl = AsyncMock(side_effect=AssertionError("cache hit refetched"))
-    monkeypatch.setattr(crawler.crawler_strategy, "crawl", crawl)
+    fresh = "<p>" + "fresh article " * 90 + "</p>"
+    monkeypatch.setattr(crawler.crawler_strategy, "crawl", AsyncMock(return_value=AsyncCrawlResponse(
+        html=fresh, response_headers={}, status_code=200, redirected_url="https://publisher.test/new",
+    )))
 
-    result = await crawler.arun("https://example.test/", _truncating(256, cache_mode=CacheMode.ENABLED))
+    result = await crawler.arun("https://example.test/", _truncating(256, cache_mode=CacheMode.ENABLED), truncate_html=True)
 
     assert result.success is True, result.error_message
     assert result.html_truncated is True
     assert result.status_code == 200
-    assert result.cache_status == "hit"
+    assert result.cache_status == "miss"
+    assert result.redirected_url == "https://publisher.test/new"
     assert "STALE" not in result.markdown.raw_markdown
     assert "STALE" not in (result.cleaned_html or "")
     assert not result.extracted_content
-    assert "alpha" in result.markdown.raw_markdown
+    assert "fresh article" in result.markdown.raw_markdown
     persist.assert_not_awaited()
 
 
@@ -282,7 +286,7 @@ async def test_cache_hit_within_the_limit_is_served_whole(tmp_path, monkeypatch)
     )
     monkeypatch.setattr(async_db_manager, "aget_cached_url", AsyncMock(return_value=cached))
 
-    result = await crawler.arun("https://example.test/", _truncating(1 << 20, cache_mode=CacheMode.READ_ONLY))
+    result = await crawler.arun("https://example.test/", _truncating(1 << 20, cache_mode=CacheMode.READ_ONLY), truncate_html=True)
 
     assert result.html_truncated is False
     assert "CACHED-MARKDOWN" in result.markdown.raw_markdown
@@ -298,7 +302,7 @@ async def test_truncated_page_is_not_written_to_the_cache(tmp_path, monkeypatch)
         html=LONG_PARAGRAPH_PAGE, response_headers={}, status_code=200,
     )))
 
-    result = await crawler.arun("https://example.test/", _truncating(256, cache_mode=CacheMode.ENABLED))
+    result = await crawler.arun("https://example.test/", _truncating(256, cache_mode=CacheMode.ENABLED), truncate_html=True)
 
     assert result.html_truncated is True
     persist.assert_not_awaited()
@@ -326,7 +330,7 @@ async def test_failed_retry_keeps_the_first_attempts_own_metadata(tmp_path, monk
 
     monkeypatch.setattr(config.scraping_strategy, "ascrap", scrape_once_then_fail)
 
-    result = await crawler.arun("https://example.test/", config)
+    result = await crawler.arun("https://example.test/", config, truncate_html=True)
 
     assert len(calls) == 2
     assert result.success is False
@@ -336,10 +340,26 @@ async def test_failed_retry_keeps_the_first_attempts_own_metadata(tmp_path, monk
     persist.assert_not_awaited()
 
 
-def test_oversize_policy_survives_round_trips_and_rejects_unknown_values():
-    config = CrawlerRunConfig(oversize_policy="truncate")
-    assert config.clone().oversize_policy == "truncate"
-    assert CrawlerRunConfig.load(config.dump()).oversize_policy == "truncate"
-    assert CrawlerRunConfig().oversize_policy == "reject"
-    with pytest.raises(ValueError, match="oversize_policy"):
-        CrawlerRunConfig(oversize_policy="clip")
+@pytest.mark.asyncio
+async def test_oversized_read_only_failure_never_becomes_a_fresh_success(tmp_path, monkeypatch):
+    crawler = _crawler(tmp_path)
+    cached = CrawlResult(url="https://example.test/", html="<script>" + "x" * 512, success=False)
+    monkeypatch.setattr(async_db_manager, "aget_cached_url", AsyncMock(return_value=cached))
+    result = await crawler.arun(cached.url, _truncating(32, cache_mode=CacheMode.READ_ONLY), truncate_html=True)
+    assert not result.success
+    assert result.error_message == "html_too_large: 520 exceeds 32"
+    assert result.html == ""
+
+
+@pytest.mark.asyncio
+async def test_processing_failure_returns_markers_with_its_partial_capture(tmp_path, monkeypatch):
+    crawler = _crawler(tmp_path)
+    cfg = _truncating(256, cache_mode=CacheMode.DISABLED)
+    monkeypatch.setattr(crawler.crawler_strategy, "crawl", AsyncMock(return_value=AsyncCrawlResponse(
+        html=LONG_PARAGRAPH_PAGE, response_headers={}, status_code=200,
+    )))
+    monkeypatch.setattr(cfg.scraping_strategy, "ascrap", AsyncMock(side_effect=ValueError("scrape failed")))
+    result = await crawler.arun("https://example.test/", cfg, truncate_html=True)
+    assert not result.success
+    assert "alpha" in result.html
+    assert result.html_truncated and result.html_original_bytes == len(LONG_PARAGRAPH_PAGE)

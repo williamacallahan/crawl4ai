@@ -133,9 +133,9 @@ class CrawlResult(BaseModel):
     head_fingerprint: Optional[str] = None
     cached_at: Optional[float] = None
     cache_status: Optional[str] = None  # "hit", "hit_validated", "hit_fallback", "miss"
-    # Set when oversize_policy="truncate" cut the HTML to max_html_bytes
-    html_truncated: bool = False
-    html_original_bytes: Optional[int] = None
+    # Request-local capture metadata. Only /md publishes it; the general
+    # result serializer is also used for queued jobs during rolling upgrades.
+    html_original_bytes: Optional[int] = Field(default=None, exclude=True)
     # Anti-bot retry/proxy usage stats
     crawl_stats: Optional[Dict[str, Any]] = None
 
@@ -163,6 +163,10 @@ class CrawlResult(BaseModel):
                 else markdown_result
             )
     
+    @property
+    def html_truncated(self) -> bool:
+        return self.html_original_bytes is not None
+
     @property
     def markdown(self):
         """

@@ -66,7 +66,7 @@ class CrawlJobPayload(BaseModel):
     urls: list[HttpUrl]
     browser_config: dict = Field(default_factory=dict)
     crawler_config: dict = Field(default_factory=dict)
-    result_fields: list[Literal["url", "redirected_url", "success", "error_message", "status_code", "markdown", "links", "metadata", "html_truncated", "html_original_bytes"]] | None = None
+    result_fields: list[Literal["url", "redirected_url", "success", "error_message", "status_code", "markdown", "links", "metadata"]] | None = None
     webhook_config: WebhookConfig | None = None
 
     @field_validator("urls", mode="before")

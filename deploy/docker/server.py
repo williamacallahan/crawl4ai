@@ -862,7 +862,7 @@ async def get_markdown(
     try:
         markdown, result = await handle_markdown_request(
             redis, body.url, body.f, body.q, body.c, config, body.provider,
-            body.temperature, oversize_policy=body.oversize_policy,
+            body.temperature, oversize_policy=body.oversize_policy if "oversize_policy" in body.model_fields_set else None,
         )
     except MarkdownFailure as error:
         _log_markdown_terminal(
@@ -883,8 +883,6 @@ async def get_markdown(
             "cache": body.c,
             "markdown": markdown,
             "success": True,
-            "html_truncated": result.html_truncated,
-            "html_original_bytes": result.html_original_bytes,
         },
         headers=(
             {"X-Crawl4ai-Html-Truncated": str(result.html_original_bytes)}
@@ -934,11 +932,7 @@ async def generate_html(
         raw_html = results[0].html
         from crawl4ai.utils import preprocess_html_for_schema
         processed_html = preprocess_html_for_schema(raw_html)
-        return JSONResponse({
-            "html": processed_html, "url": body.url, "success": True,
-            "html_truncated": results[0].html_truncated,
-            "html_original_bytes": results[0].html_original_bytes,
-        })
+        return JSONResponse({"html": processed_html, "url": body.url, "success": True})
     except asyncio.TimeoutError:
         raise HTTPException(status_code=504, detail="Crawl exceeded the time limit")
     except HTTPException:
