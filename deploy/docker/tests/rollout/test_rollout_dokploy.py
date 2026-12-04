@@ -54,7 +54,7 @@ def test_wait_deployment_accepts_one_exact_new_row(monkeypatch):
         ],
     )
     result = rollout_dokploy._wait_deployment(
-        "https://dokploy", "key", "app", {"old"}, "title", "description"
+        "https://dokploy", "key", "app", {"old"}, "title", "description", lambda: None
     )
     assert result["deploymentId"] == "new"
 
@@ -85,7 +85,7 @@ def test_wait_deployment_resets_processing_deadline_after_admission(monkeypatch,
     monkeypatch.setattr(rollout.time, "sleep", advance)
 
     result = rollout_dokploy._wait_deployment(
-        "https://dokploy", "key", "app", {"old"}, "title", "description"
+        "https://dokploy", "key", "app", {"old"}, "title", "description", lambda: None
     )
 
     assert result["status"] == "done"
@@ -112,7 +112,7 @@ def test_wait_deployment_times_out_while_queued(monkeypatch):
 
     with pytest.raises(TimeoutError, match="was not admitted from the queue"):
         rollout_dokploy._wait_deployment(
-            "https://dokploy", "key", "app", {"old"}, "title", "description"
+            "https://dokploy", "key", "app", {"old"}, "title", "description", lambda: None
         )
 
 
@@ -138,7 +138,7 @@ def test_wait_deployment_survives_a_transient_control_plane_failure(monkeypatch)
     monkeypatch.setattr(rollout.time, "sleep", advance)
 
     owned = rollout_dokploy._wait_deployment(
-        "https://dokploy", "key", "app", {"old"}, "title", "description"
+        "https://dokploy", "key", "app", {"old"}, "title", "description", lambda: None
     )
     assert owned["deploymentId"] == "new"
 
@@ -152,7 +152,7 @@ def test_wait_deployment_survives_a_transient_control_plane_failure(monkeypatch)
     )
     with pytest.raises(TimeoutError, match="was not admitted from the queue"):
         rollout_dokploy._wait_deployment(
-            "https://dokploy", "key", "app", {"old"}, "title", "description"
+            "https://dokploy", "key", "app", {"old"}, "title", "description", lambda: None
         )
 
 
@@ -182,7 +182,7 @@ def test_wait_deployment_times_out_after_single_admission_deadline(monkeypatch, 
 
     with pytest.raises(TimeoutError, match="did not finish after queue admission"):
         rollout_dokploy._wait_deployment(
-            "https://dokploy", "key", "app", set(), "title", "description"
+            "https://dokploy", "key", "app", set(), "title", "description", lambda: None
         )
 
     assert clock[0] == 10
@@ -191,15 +191,16 @@ def test_wait_deployment_times_out_after_single_admission_deadline(monkeypatch, 
     )
 
 
-def test_wait_deployment_fails_closed_on_foreign_row(monkeypatch):
+@pytest.mark.parametrize("title,description", [("other", "description"), ("title", "other")])
+def test_wait_deployment_fails_closed_on_foreign_row(monkeypatch, title, description):
     monkeypatch.setattr(
         rollout_dokploy,
         "_deployments",
-        lambda *_args: [{"deploymentId": "foreign", "title": "other"}],
+        lambda *_args: [{"deploymentId": "foreign", "title": title, "description": description}],
     )
     with pytest.raises(RuntimeError, match="ambiguous"):
         rollout_dokploy._wait_deployment(
-            "https://dokploy", "key", "app", set(), "title", "description"
+            "https://dokploy", "key", "app", set(), "title", "description", lambda: None
         )
 
 
@@ -221,7 +222,7 @@ def test_wait_deployment_fails_closed_on_conflicting_row_after_admission(monkeyp
 
     with pytest.raises(RuntimeError, match="ambiguous"):
         rollout_dokploy._wait_deployment(
-            "https://dokploy", "key", "app", set(), "title", "description"
+            "https://dokploy", "key", "app", set(), "title", "description", lambda: None
         )
 
 

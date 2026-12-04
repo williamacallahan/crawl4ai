@@ -41,7 +41,7 @@ def test_deploy_uses_only_stock_update_and_deploy(monkeypatch, tmp_path, capsys,
     )
     monkeypatch.setattr(rollout_http, "_post_json", post)
     monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", CURRENT_UPDATE_STARTED if state["dockerImage"] == CANDIDATE else PRIOR_UPDATE_STARTED))
-    monkeypatch.setattr(rollout_tasks, "_owned_terminal_update", lambda *_args: True)
+    monkeypatch.setattr(rollout_tasks, "_update_snapshot", lambda _name: ("completed", CURRENT_UPDATE_STARTED, "new"))
     monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
     monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec(state["dockerImage"], state["labelsSwarm"]["otel.service.version"], placement))
     monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda: events.append("verify_redis"))
@@ -246,7 +246,7 @@ def test_deploy_real_rollout_passes_strict_converged_to_the_candidate_proof(
 
     monkeypatch.setattr(rollout_http, "_post_json", post)
     monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", CURRENT_UPDATE_STARTED if state["dockerImage"] == CANDIDATE else PRIOR_UPDATE_STARTED))
-    monkeypatch.setattr(rollout_tasks, "_owned_terminal_update", lambda *_args: True)
+    monkeypatch.setattr(rollout_tasks, "_update_snapshot", lambda _name: ("completed", CURRENT_UPDATE_STARTED, "new"))
     monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
     monkeypatch.setattr(
         rollout_tasks, "_service_spec",

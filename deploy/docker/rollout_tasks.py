@@ -24,34 +24,22 @@ def _service_spec(app_name: str) -> dict[str, Any]:
 
 
 def _update_state(app_name: str) -> tuple[str, str]:
-    result = subprocess.run(
-        [
-            "docker",
-            "service",
-            "inspect",
-            app_name,
-            "--format",
-            "{{json .UpdateStatus}}",
-        ],
-        check=True, capture_output=True, text=True,
-    )
-    status = json.loads(result.stdout) or {}
-    return status.get("State", ""), status.get("StartedAt", "")
+    state, started_at, _ = _update_snapshot(app_name)
+    return state, started_at
 
 
-def _owned_terminal_update(app_name: str, state: str, started_at: str, deployment_id: str) -> bool:
+def _update_snapshot(app_name: str) -> tuple[str, str, str]:
     result = subprocess.run(
         ["docker", "service", "inspect", app_name, "--format", "{{json .}}"],
-        check=True, capture_output=True, text=True,
+        check=True, capture_output=True, text=True, timeout=20,
     )
     service = json.loads(result.stdout)
     status = service.get("UpdateStatus") or {}
-    spec = service.get("PreviousSpec" if state == "rollback_completed" else "Spec") or {}
-    container = (spec.get("TaskTemplate") or {}).get("ContainerSpec") or {}
+    container = service["Spec"]["TaskTemplate"]["ContainerSpec"]
     return (
-        status.get("State") == state
-        and status.get("StartedAt") == started_at
-        and (container.get("Labels") or {}).get("dokploy.deployment.id") == deployment_id
+        status.get("State") or "",
+        status.get("StartedAt") or "",
+        (container.get("Labels") or {}).get("dokploy.deployment.id") or "",
     )
 
 

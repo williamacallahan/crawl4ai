@@ -74,9 +74,12 @@ def _wire_update_outcome(monkeypatch, tmp_path, prior_state="completed"):
     _deploy_env(monkeypatch)
     monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(tmp_path / "monitor.jsonl"))
     monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: copy.deepcopy(state))
-    monkeypatch.setattr(
-        rollout_dokploy, "_deployments", lambda *_args: [{"deploymentId": "old", "status": "done"}]
-    )
+
+    def deployments(*_args):
+        rows = [{"deploymentId": "old", "status": "done"}]
+        if submitted["value"]:
+            rows.append({"deploymentId": "new", "status": "done", **submitted})
+        return rows
 
     def post(url, _key, payload):
         events.append(url.rsplit("/", 1)[-1])
@@ -84,13 +87,16 @@ def _wire_update_outcome(monkeypatch, tmp_path, prior_state="completed"):
             for field in ("dockerImage", "labelsSwarm", "placementSwarm"):
                 state[field] = payload[field]
         elif url.endswith("application.deploy"):
-            submitted["value"] = True
+            submitted.update(payload, value=True)
 
+    monkeypatch.setattr(rollout_dokploy, "_deployments", deployments)
     monkeypatch.setattr(rollout_http, "_post_json", post)
     monkeypatch.setattr(
         rollout_tasks, "_update_state", lambda _name: (prior_state, PRIOR_UPDATE_STARTED)
     )
-    monkeypatch.setattr(rollout_tasks, "_owned_terminal_update", lambda *_args: True)
+    monkeypatch.setattr(
+        rollout_tasks, "_update_snapshot", lambda _name: (prior_state, PRIOR_UPDATE_STARTED, "old")
+    )
     monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
     monkeypatch.setattr(
         rollout_tasks, "_service_spec",
@@ -98,9 +104,6 @@ def _wire_update_outcome(monkeypatch, tmp_path, prior_state="completed"):
     )
     monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda: None)
     monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
-    monkeypatch.setattr(
-        rollout_dokploy, "_wait_deployment", lambda *_args: {"deploymentId": "new", "status": "done"}
-    )
 
     def verify_tasks(_app, image, *_args):
         events.append(("tasks", image))
@@ -137,14 +140,11 @@ def test_deploy_proves_baseline_after_a_terminal_prior_update(monkeypatch, tmp_p
     assert all(("health", url) in events for url in rollout_policy.HEALTH_URLS)
 
 
-@pytest.mark.parametrize("state", ["paused", "rollback_paused", "rollback_completed"])
+@pytest.mark.parametrize("state", ["paused", "rollback_paused"])
 def test_deploy_rejects_a_new_failed_native_update(monkeypatch, tmp_path, capsys, state):
-    submitted, events = _wire_update_outcome(monkeypatch, tmp_path)
-    # This offset sorts before the old UTC string but denotes a newer instant.
-    newer_started = CURRENT_UPDATE_STARTED
+    _submitted, events = _wire_update_outcome(monkeypatch, tmp_path)
     monkeypatch.setattr(
-        rollout_tasks, "_update_state",
-        lambda _name: (state, newer_started) if submitted["value"] else ("completed", PRIOR_UPDATE_STARTED),
+        rollout_tasks, "_update_snapshot", lambda _name: (state, CURRENT_UPDATE_STARTED, "new")
     )
     monkeypatch.setattr(rollout.sys, "argv", ["verify_rollout.py", "deploy"])
 
@@ -163,21 +163,19 @@ def test_deploy_rejects_a_new_failed_native_update(monkeypatch, tmp_path, capsys
 def test_deploy_waits_past_stale_terminal_until_a_new_completed_update(
     monkeypatch, tmp_path, capsys, stale_state
 ):
-    submitted, events = _wire_update_outcome(monkeypatch, tmp_path)
+    _submitted, events = _wire_update_outcome(monkeypatch, tmp_path)
     progressed = {"value": False}
 
-    def update_state(_name):
-        if not submitted["value"]:
-            return "completed", PRIOR_UPDATE_STARTED
+    def update_snapshot(_name):
         if not progressed["value"]:
-            return stale_state, PRIOR_UPDATE_STARTED
-        return "completed", CURRENT_UPDATE_STARTED
+            return stale_state, PRIOR_UPDATE_STARTED, "old"
+        return "completed", CURRENT_UPDATE_STARTED, "new"
 
     def advance_update(_seconds):
         events.append("waited for current update")
         progressed["value"] = True
 
-    monkeypatch.setattr(rollout_tasks, "_update_state", update_state)
+    monkeypatch.setattr(rollout_tasks, "_update_snapshot", update_snapshot)
     monkeypatch.setattr(rollout.time, "sleep", advance_update)
 
     rollout.deploy()
@@ -193,49 +191,89 @@ def test_deploy_waits_past_stale_terminal_until_a_new_completed_update(
     assert not (tmp_path / "monitor.jsonl.submission").exists()
 
 
-def test_deploy_keeps_submission_identity_when_dokploy_does_not_confirm(monkeypatch, tmp_path):
-    _wire_update_outcome(monkeypatch, tmp_path)
+@pytest.mark.parametrize("accepted", [False, True])
+def test_deploy_reconciles_lost_submit_reply_without_replaying_post(monkeypatch, tmp_path, capsys, accepted):
+    _submitted, events = _wire_update_outcome(monkeypatch, tmp_path)
     original_post = rollout_http._post_json
     pending = tmp_path / "monitor.jsonl.submission"
+    clock = [0]
 
     def post(url, key, payload):
         if url.endswith("application.deploy"):
             assert json.loads(pending.read_text()) == {
                 "title": payload["title"],
+                "description": payload["description"],
                 "priorStartedAt": PRIOR_UPDATE_STARTED,
             }
-            raise TimeoutError("deployment response was lost")
+            if accepted:
+                original_post(url, key, payload)
+            else:
+                events.append("application.deploy")
+            raise rollout_http.CurlError("deployment response was lost", 28)
         return original_post(url, key, payload)
 
+    def advance(seconds):
+        clock[0] += seconds
+
     monkeypatch.setattr(rollout_http, "_post_json", post)
-    with pytest.raises(TimeoutError, match="deployment response was lost"):
+    monkeypatch.setattr(rollout_policy, "TIMEOUT_SECONDS", 10)
+    monkeypatch.setattr(rollout.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(rollout.time, "sleep", advance)
+    if accepted:
+        monkeypatch.setattr(
+            rollout_tasks, "_update_snapshot", lambda _name: ("completed", CURRENT_UPDATE_STARTED, "new")
+        )
         rollout.deploy()
-    assert json.loads(pending.read_text())["priorStartedAt"] == PRIOR_UPDATE_STARTED
+        assert json.loads(capsys.readouterr().out.splitlines()[-1])["deploymentId"] == "new"
+        assert not pending.exists()
+    else:
+        with pytest.raises(TimeoutError, match="was not admitted from the queue"):
+            rollout.deploy()
+        assert json.loads(pending.read_text())["priorStartedAt"] == PRIOR_UPDATE_STARTED
+    assert [event for event in events if event == "application.deploy"] == ["application.deploy"]
 
 
-@pytest.mark.parametrize("owned", [False, True])
-def test_deploy_releases_failed_submission_only_for_its_owned_rollback(monkeypatch, tmp_path, owned):
+@pytest.mark.parametrize("row_first,forward_stamp,rollback_start,clears", [
+    ("unreadable", "new", CURRENT_UPDATE_STARTED, True),
+    ("error", "new", CURRENT_UPDATE_STARTED, True),
+    ("running", "foreign", CURRENT_UPDATE_STARTED, False),
+    ("running", "new", "2026-10-21T10:00:01.123456788Z", False),
+])
+def test_deploy_releases_failed_submission_only_for_observed_owned_rollback(
+    monkeypatch, tmp_path, row_first, forward_stamp, rollback_start, clears,
+):
     submitted, _events = _wire_update_outcome(monkeypatch, tmp_path)
-    monkeypatch.setattr(
-        rollout_dokploy, "_wait_deployment", lambda *_args: {"deploymentId": "new", "status": "error"}
-    )
-    monkeypatch.setattr(
-        rollout_tasks, "_update_state",
-        lambda _name: ("rollback_completed", CURRENT_UPDATE_STARTED) if submitted["value"] else ("completed", PRIOR_UPDATE_STARTED),
-    )
-    monkeypatch.setattr(rollout_tasks, "_owned_terminal_update", lambda *_args: owned)
-    with pytest.raises(RuntimeError, match="ended in error" if owned else "did not match"):
+    provider_statuses = iter([row_first, "error"])
+
+    def deployments(*_args):
+        if not submitted["value"]:
+            return []
+        status = next(provider_statuses)
+        if status == "unreadable":
+            raise rollout_http.CurlError("Dokploy read failed", 22)
+        return [{"deploymentId": "new", "status": status, **submitted}]
+
+    forward = ("updating", CURRENT_UPDATE_STARTED, forward_stamp)
+    snapshots = iter([forward] * (2 if row_first == "error" else 1) + [
+        ("rollback_started", rollback_start, "old"),
+        ("rollback_completed", rollback_start, "old"),
+    ])
+    monkeypatch.setattr(rollout_dokploy, "_deployments", deployments)
+    monkeypatch.setattr(rollout_tasks, "_update_snapshot", lambda _name: next(snapshots))
+    monkeypatch.setattr(rollout.time, "sleep", lambda _seconds: None)
+
+    with pytest.raises(RuntimeError, match="ended in error" if clears else "did not match"):
         rollout.deploy()
-    assert (tmp_path / "monitor.jsonl.submission").exists() is not owned
+    assert (tmp_path / "monitor.jsonl.submission").exists() is not clears
 
 
 def test_deploy_accepts_a_new_completed_update_when_prior_status_was_absent(
     monkeypatch, tmp_path, capsys
 ):
-    submitted, events = _wire_update_outcome(monkeypatch, tmp_path)
+    _submitted, events = _wire_update_outcome(monkeypatch, tmp_path)
+    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("", ""))
     monkeypatch.setattr(
-        rollout_tasks, "_update_state",
-        lambda _name: ("completed", CURRENT_UPDATE_STARTED) if submitted["value"] else ("", ""),
+        rollout_tasks, "_update_snapshot", lambda _name: ("completed", CURRENT_UPDATE_STARTED, "new")
     )
 
     rollout.deploy()
@@ -253,7 +291,7 @@ def test_deploy_accepts_a_new_completed_update_when_prior_status_was_absent(
 def test_deploy_times_out_when_only_stale_terminal_update_status_remains(
     monkeypatch, tmp_path, stale_state
 ):
-    submitted, events = _wire_update_outcome(monkeypatch, tmp_path)
+    _submitted, events = _wire_update_outcome(monkeypatch, tmp_path)
     clock = {"seconds": 0}
     monkeypatch.setattr(rollout_policy, "TIMEOUT_SECONDS", 10)
     monkeypatch.setattr(rollout.time, "monotonic", lambda: clock["seconds"])
@@ -263,8 +301,7 @@ def test_deploy_times_out_when_only_stale_terminal_update_status_remains(
 
     monkeypatch.setattr(rollout.time, "sleep", advance_clock)
     monkeypatch.setattr(
-        rollout_tasks, "_update_state",
-        lambda _name: (stale_state, PRIOR_UPDATE_STARTED) if submitted["value"] else ("completed", PRIOR_UPDATE_STARTED),
+        rollout_tasks, "_update_snapshot", lambda _name: (stale_state, PRIOR_UPDATE_STARTED, "old"),
     )
 
     with pytest.raises(TimeoutError, match="Swarm update did not reach completed"):

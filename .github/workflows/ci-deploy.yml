@@ -292,6 +292,7 @@ jobs:
           monitor_pid=
           finish() {
             status=$? cleanup_failed=0
+            stop_rollout_child
             if [ -n "$monitor_pid" ]; then
               touch "$ROLLOUT_MONITOR_STOP_PATH"
               wait "$monitor_pid" || true
@@ -328,7 +329,9 @@ jobs:
           touch "$ROLLOUT_MONITOR_STOP_PATH"
           wait "$monitor_pid"
           monitor_pid=
-          .venv/bin/python deploy/docker/verify_rollout.py evidence >"$evidence_dir/evidence.log" 2>&1
+          # Bash defers signal traps during a foreground command, but not wait.
+          .venv/bin/python deploy/docker/verify_rollout.py evidence >"$evidence_dir/evidence.log" 2>&1 &
+          wait_rollout_child
           echo 'Deployment and final replica verification passed; full diagnostics retained privately on the runner.'
 
       # Same reason as build and merge: an authenticated session otherwise

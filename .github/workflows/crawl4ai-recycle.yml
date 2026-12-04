@@ -44,7 +44,7 @@ jobs:
   recycle:
     # canonical-haiku-0 is a Swarm manager, which `docker service` requires.
     runs-on: [self-hosted, Linux, X64, williamacallahan, canonical-haiku-0]
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v6
         with:
@@ -62,6 +62,7 @@ jobs:
           submitted=0
           finish() {
             status=$?
+            stop_rollout_child
             if [ -n "$rollout_claim" ] && { [ "$submitted" = 1 ] || ! release_rollout "$evidence_dir/claim.log"; }; then
               echo 'rollout failure: Crawl4AI maintenance claim retained; reconcile the recycle before releasing it.'
               status=1
@@ -76,47 +77,75 @@ jobs:
           else echo 'rollout failure: Crawl4AI maintenance claim unavailable; recycle did not start.'; exit 1
           fi
 
-          state() {
-            docker service inspect "$SERVICE" --format '{{json .}}' |
-              jq -er '[.UpdateStatus.State // "none", .UpdateStatus.StartedAt // "none", .Spec.TaskTemplate.ForceUpdate // 0, .PreviousSpec.TaskTemplate.ForceUpdate // 0] | @tsv'
+          read_update() {
+            timeout 20 docker service inspect "$SERVICE" --format \
+              '[{{if .UpdateStatus}}{{json .UpdateStatus.State}},{{json .UpdateStatus.StartedAt}}{{else}}null,null{{end}},{{.Spec.TaskTemplate.ForceUpdate}},{{json (index .Spec.TaskTemplate.ContainerSpec.Labels "dokploy.deployment.id")}}]' \
+              >"$evidence_dir/recycle.snapshot" &
+            wait_rollout_child
+            snapshot=$(jq -er 'map(. // "none") | @tsv' "$evidence_dir/recycle.snapshot")
+            read -r current started generation stamp <<<"$snapshot"
           }
 
-          snapshot=$(state)
-          read -r prior_state prior_started generation _ <<<"$snapshot"
-          case "$prior_state" in
+          read_update
+          case "$current" in
             updating|rollback_started|paused|rollback_paused)
-              echo "Swarm update state is $prior_state; recycle deferred."
+              echo "Swarm update state is $current; recycle deferred."
               exit 0 ;;
           esac
-          expected=$((generation + 1))
-          printf '%s %s\n' "$prior_started" "$expected" >"$evidence_dir/recycle.submission"
+          if [ "$stamp" = none ] || [ -z "$stamp" ]; then
+            echo '::error::Crawl4AI recycle cannot identify the deployed service'
+            exit 1
+          fi
+          prior_started=$started prior_generation=$generation deployment_stamp=$stamp
+          expected=$((prior_generation + 1))
+          printf '%s %s %s\n' "$prior_started" "$expected" "$deployment_stamp" >"$evidence_dir/recycle.submission"
           submitted=1
           docker service update --force --detach "$SERVICE"
 
-          # Parallelism 2 over 6 replicas at 400s Delay, plus the 400s Monitor on
-          # the last batch, is ~20 minutes; give it room and fail loudly if the
-          # rollout pauses or rolls back rather than reporting a false success.
-          for _ in $(seq 1 80); do
-            sleep 30
-            snapshot=$(state)
-            read -r current started generation previous_generation <<<"$snapshot"
+          # The 4000s rollout policy covers three batches at 400s plus the
+          # final 400s monitor in each direction, with room for startup/drain.
+          deadline=$((SECONDS + 4000))
+          forward_started=
+          while [ "$SECONDS" -lt "$deadline" ]; do
+            read_update
             echo "UpdateStatus=$current"
-            [ "$started" != none ] && [ "$started" != "$prior_started" ] || continue
-            case "$current" in
-              completed)
-                [ "$generation" = "$expected" ] || exit 1
-                submitted=0
-                docker service ps "$SERVICE" --filter desired-state=running \
-                  --format '{{.Node}} {{.CurrentState}}'
-                exit 0 ;;
-              rollback_completed)
-                [ "$previous_generation" != "$expected" ] || submitted=0
-                echo "::error::Crawl4AI recycle rolled back"
-                exit 1 ;;
-              paused|rollback_paused)
-                echo "::error::Crawl4AI recycle ended in $current"
-                exit 1 ;;
-            esac
+            if [ "$started" != none ] && [ "$started" != "$prior_started" ]; then
+              case "$current" in
+                updating|completed)
+                  if [ "$generation" != "$expected" ] || [ "$stamp" != "$deployment_stamp" ] ||
+                     { [ -n "$forward_started" ] && [ "$started" != "$forward_started" ]; }; then
+                    echo '::error::Swarm update did not match the submitted recycle'
+                    exit 1
+                  fi
+                  if [ -z "$forward_started" ]; then
+                    forward_started=$started
+                    printf '%s\n' "$forward_started" >>"$evidence_dir/recycle.submission"
+                  fi
+                  if [ "$current" = completed ]; then
+                    submitted=0
+                    timeout 20 docker service ps "$SERVICE" --filter desired-state=running \
+                      --format '{{.Node}} {{.CurrentState}}' &
+                    wait_rollout_child
+                    exit 0
+                  fi ;;
+                rollback_started|rollback_completed)
+                  if [ "$started" != "$forward_started" ] || [ "$generation" != "$prior_generation" ] ||
+                     [ "$stamp" != "$deployment_stamp" ]; then
+                    echo '::error::Swarm rollback did not match an observed recycle'
+                    exit 1
+                  fi
+                  if [ "$current" = rollback_completed ]; then
+                    submitted=0
+                    echo '::error::Crawl4AI recycle rolled back'
+                    exit 1
+                  fi ;;
+                paused|rollback_paused)
+                  echo "::error::Crawl4AI recycle ended in $current"
+                  exit 1 ;;
+              esac
+            fi
+            sleep 5 &
+            wait_rollout_child
           done
 
           echo "::error::crawl4ai recycle did not converge within the timeout"

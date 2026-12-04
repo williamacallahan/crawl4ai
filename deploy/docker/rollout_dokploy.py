@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from collections.abc import Callable
 from typing import Any
 
 import rollout_http
@@ -130,10 +131,14 @@ def _wait_deployment(
     prior_ids: set[str],
     title: str,
     description: str,
+    observe_update: Callable[[], object],
 ) -> dict[str, Any]:
     deadline = time.monotonic() + rollout_policy.TIMEOUT_SECONDS
-    admitted = False
+    deployment_id = None
     while time.monotonic() < deadline:
+        # Swarm can start (and erase the forward spec on rollback) before the
+        # provider row is readable or terminal.
+        observe_update()
         try:
             rows = _deployments(base, api_key, application_id)
         except rollout_http.CurlError:
@@ -143,29 +148,24 @@ def _wait_deployment(
             # unreadable deployment stays unproven either way.
             time.sleep(5)
             continue
-        new = [
-            row
-            for row in rows
-            if row.get("deploymentId") not in prior_ids
-        ]
-        matching = [
-            row
-            for row in new
-            if row.get("title") == title and row.get("description") == description
-        ]
-        if len(new) > 1 or len(matching) > 1 or (new and not matching):
-            raise RuntimeError("deployment submission is ambiguous; no recovery write is allowed")
-        if matching:
-            owned = matching[0]
-            if not admitted:
-                admitted = True
+        new = [row for row in rows if row.get("deploymentId") not in prior_ids]
+        if new:
+            owned = new[0]
+            if len(new) != 1 or (owned.get("title"), owned.get("description")) != (title, description):
+                raise RuntimeError("deployment submission is ambiguous; no second submission is allowed")
+            row_id = owned.get("deploymentId")
+            if not isinstance(row_id, str) or not row_id or (
+                deployment_id is not None and deployment_id != row_id
+            ):
+                raise RuntimeError("matching Dokploy deployment has no stable identity")
+            if deployment_id is None:
+                deployment_id = row_id
                 deadline = time.monotonic() + rollout_policy.TIMEOUT_SECONDS
                 print("stock Dokploy deployment was admitted; waiting for processing", flush=True)
-            status = owned.get("status")
-            if status in {"done", "error", "cancelled"}:
+            if owned.get("status") in {"done", "error", "cancelled"}:
                 return owned
         time.sleep(5)
-    if admitted:
+    if deployment_id is not None:
         raise TimeoutError("stock Dokploy deployment did not finish after queue admission")
     raise TimeoutError("stock Dokploy deployment was not admitted from the queue")
 

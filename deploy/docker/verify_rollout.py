@@ -159,28 +159,47 @@ def _deploy() -> None:
         rollout_tasks.verify_route(base, api_key, application_id, app_name)
         # A failed response does not prove Dokploy did not accept the deployment.
         pending = Path(f"{os.environ['ROLLOUT_MONITOR_PATH']}.submission")
-        pending.write_text(json.dumps({"title": title, "priorStartedAt": prior_started_at}), encoding="utf-8")
-        rollout_http._post_json(
-            f"{base.rstrip('/')}/api/application.deploy",
-            api_key,
-            {"applicationId": application_id, "title": title, "description": description},
-        )
+        pending.write_text(json.dumps({
+            "title": title, "description": description, "priorStartedAt": prior_started_at,
+        }), encoding="utf-8")
+        try:
+            rollout_http._post_json(
+                f"{base.rstrip('/')}/api/application.deploy",
+                api_key,
+                {"applicationId": application_id, "title": title, "description": description},
+            )
+        except rollout_http.CurlError as error:
+            print(f"Dokploy deploy response did not confirm submission: {error}; checking the deployment row", flush=True)
+
+        forward_starts: dict[str, str] = {}
+
+        def observe_update() -> tuple[str, str, str]:
+            snapshot = rollout_tasks._update_snapshot(app_name)
+            state, started_at, stamp = snapshot
+            # Automatic rollback restores the old Spec and clears PreviousSpec,
+            # but retains the forward update's exact StartedAt.
+            if state in {"updating", "completed"} and stamp and started_at and started_at != prior_started_at:
+                forward_starts.setdefault(stamp, started_at)
+            return snapshot
+
         deployment = rollout_dokploy._wait_deployment(
-            base, api_key, application_id, prior_ids, title, description
+            base, api_key, application_id, prior_ids, title, description, observe_update
         )
         deployment_id, provider_status = deployment["deploymentId"], deployment["status"]
         deadline = time.monotonic() + rollout_policy.TIMEOUT_SECONDS
         while True:
-            state, started_at = rollout_tasks._update_state(app_name)
-            # An earlier update can report a terminal state while this submission is still queued.
-            current_update = started_at != "" and started_at != prior_started_at
+            state, started_at, stamp = observe_update()
+            current_update = bool(started_at and started_at != prior_started_at)
+            owned_update = current_update and forward_starts.get(deployment_id) == started_at and (
+                stamp == deployment_id or state in {"rollback_started", "rollback_completed"}
+            )
             if current_update and state in {"completed", "rollback_completed"}:
-                if not rollout_tasks._owned_terminal_update(app_name, state, started_at, deployment_id):
+                if not owned_update:
                     raise RuntimeError("terminal Swarm update did not match the submitted deployment")
                 pending.unlink()
                 if state == "completed" and provider_status == "done":
                     break
-            if provider_status != "done":
+            if provider_status != "done" and not (owned_update and state in {"updating", "rollback_started"}):
                 raise withdrawals.StateError(f"stock Dokploy deployment ended in {provider_status}", provider_status)
             if current_update and state in {"paused", "rollback_paused", "rollback_completed"}:
                 raise withdrawals.StateError(

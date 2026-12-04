@@ -10,36 +10,21 @@ import verify_rollout as rollout
 from conftest import BASELINE, CANDIDATE, ELIGIBLE_NODES, REVISION, _healed_baseline_rows, _wire_verify_tasks, health
 
 
-@pytest.mark.parametrize("status", [
-    None,
-    {"State": "rollback_paused", "StartedAt": "2026-10-22T10:00:00.123456789Z"},
-])
-def test_update_state_reads_state_and_start_from_one_service_snapshot(monkeypatch, status):
-    def run(command, **_kwargs):
-        assert command == [
-            "docker", "service", "inspect", "crawl4ai", "--format", "{{json .UpdateStatus}}",
-        ]
-        return subprocess.CompletedProcess(command, 0, json.dumps(status) + "\n", "")
-
-    monkeypatch.setattr(rollout_tasks.subprocess, "run", run)
-
-    expected = (status["State"], status["StartedAt"]) if status else ("", "")
-    assert rollout_tasks._update_state("crawl4ai") == expected
-
-
-@pytest.mark.parametrize("state,owner_spec", [("completed", "Spec"), ("rollback_completed", "PreviousSpec")])
-def test_terminal_update_requires_stamp_of_owned_operation(monkeypatch, state, owner_spec):
-    started = "2026-10-22T10:00:00Z"
-    failed_or_current = {"TaskTemplate": {"ContainerSpec": {"Labels": {"dokploy.deployment.id": "submitted"}}}}
-    snapshot = {"UpdateStatus": {"State": state, "StartedAt": started}, owner_spec: failed_or_current}
+@pytest.mark.parametrize("state,stamp", [(None, "old"), ("updating", "submitted"), ("rollback_completed", "old")])
+def test_update_snapshot_reads_current_stamp_and_exact_start(monkeypatch, state, stamp):
+    started = "2026-10-22T10:00:00.123456789Z"
+    snapshot = {
+        "UpdateStatus": {"State": state, "StartedAt": started} if state else None,
+        "Spec": {"TaskTemplate": {"ContainerSpec": {"Labels": {"dokploy.deployment.id": stamp}}}},
+        "PreviousSpec": None,
+    }
 
     def run(command, **_kwargs):
+        assert command == ["docker", "service", "inspect", "crawl4ai", "--format", "{{json .}}"]
         return subprocess.CompletedProcess(command, 0, json.dumps(snapshot) + "\n", "")
 
     monkeypatch.setattr(rollout_tasks.subprocess, "run", run)
-    assert rollout_tasks._owned_terminal_update("crawl4ai", state, started, "submitted")
-    assert not rollout_tasks._owned_terminal_update("crawl4ai", state, started, "unrelated")
-    assert not rollout_tasks._owned_terminal_update("crawl4ai", state, "2026-10-22T09:00:00Z", "submitted")
+    assert rollout_tasks._update_snapshot("crawl4ai") == (state or "", started if state else "", stamp)
 
 
 def _node_commands(nodes):
