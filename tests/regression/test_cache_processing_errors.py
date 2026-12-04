@@ -7,11 +7,11 @@ from types import SimpleNamespace
 
 import pytest
 
-from crawl4ai import AsyncWebCrawler, CacheMode, CrawlerRunConfig, utils
+from crawl4ai import AsyncWebCrawler, CacheMode, CrawlerRunConfig, extraction_strategy, utils
 from crawl4ai.async_configs import LLMConfig
 from crawl4ai.async_crawler_strategy import AsyncHTTPCrawlerStrategy
 from crawl4ai.async_database import async_db_manager
-from crawl4ai.extraction_strategy import LLMExtractionStrategy
+from crawl4ai.extraction_strategy import LLMExtractionStrategy, _LLMExtractionError
 from crawl4ai.markdown_generation_strategy import CustomHTML2Text
 
 
@@ -275,3 +275,51 @@ def test_prefetch_result_is_not_cached_as_a_page(site, cache):
             await async_db_manager.cleanup()
 
     asyncio.run(run())
+
+
+def _llm_strategy(**kwargs):
+    return LLMExtractionStrategy(
+        llm_config=LLMConfig(
+            provider="openai/unused", api_token="test-token", base_url="http://127.0.0.1:9"
+        ),
+        **kwargs,
+    )
+
+
+def _reply(content):
+    return SimpleNamespace(
+        usage=SimpleNamespace(
+            completion_tokens=1, prompt_tokens=2, total_tokens=3,
+            completion_tokens_details=None, prompt_tokens_details=None,
+        ),
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")],
+    )
+
+
+UNUSABLE_REPLIES = {"prose": "Sorry, I cannot do that.", "truncated": '[{"answer": "ok'}
+
+
+@pytest.mark.parametrize("content", UNUSABLE_REPLIES.values(), ids=UNUSABLE_REPLIES.keys())
+def test_sync_extraction_marks_an_undecodable_reply_as_a_failure(monkeypatch, content):
+    monkeypatch.setattr(
+        extraction_strategy, "perform_completion_with_backoff", lambda *a, **k: _reply(content)
+    )
+    blocks = _llm_strategy(force_json_response=True).extract("http://x/", 0, "<p>hi</p>")
+    assert blocks and all(isinstance(block, _LLMExtractionError) for block in blocks)
+
+
+@pytest.mark.parametrize("content", UNUSABLE_REPLIES.values(), ids=UNUSABLE_REPLIES.keys())
+def test_async_extraction_marks_an_undecodable_reply_as_a_failure(monkeypatch, content):
+    async def completion(*args, **kwargs):
+        return _reply(content)
+
+    monkeypatch.setattr(utils, "aperform_completion_with_backoff", completion)
+    blocks = asyncio.run(_llm_strategy(force_json_response=True).aextract("http://x/", 0, "<p>hi</p>"))
+    assert blocks and all(isinstance(block, _LLMExtractionError) for block in blocks)
+
+
+def test_an_explicit_empty_json_list_is_a_valid_answer(monkeypatch):
+    monkeypatch.setattr(
+        extraction_strategy, "perform_completion_with_backoff", lambda *a, **k: _reply("[]")
+    )
+    assert _llm_strategy(force_json_response=True).extract("http://x/", 0, "<p>hi</p>") == []

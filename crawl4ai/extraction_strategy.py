@@ -718,6 +718,10 @@ class LLMExtractionStrategy(ExtractionStrategy):
                 blocks = parsed
                 if unparsed:
                     blocks.append(_LLMExtractionError(0, unparsed))
+                elif not blocks:
+                    # Nothing decodable came back (prose or a truncated reply);
+                    # an empty list here would be cached as a real answer.
+                    blocks.append(_LLMExtractionError(0, f"LLM reply was not valid JSON: {raw_content[:200]}"))
 
             if self.verbose:
                 print(
@@ -901,6 +905,10 @@ class LLMExtractionStrategy(ExtractionStrategy):
                 blocks = parsed
                 if unparsed:
                     blocks.append(_LLMExtractionError(0, unparsed))
+                elif not blocks:
+                    # Nothing decodable came back (prose or a truncated reply);
+                    # an empty list here would be cached as a real answer.
+                    blocks.append(_LLMExtractionError(0, f"LLM reply was not valid JSON: {raw_content[:200]}"))
 
             if self.verbose:
                 print(
