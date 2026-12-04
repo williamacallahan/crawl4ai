@@ -224,5 +224,65 @@ def test_cache_clear_lets_memory_changes_take_effect(monkeypatch):
     assert calculate_batch_size(_FakeDevice("mps")) == 256
 
 
+def test_model_loaders_reject_removed_transformers_v5_kwargs(monkeypatch):
+    """Transformers 5.x removed ``resume_download`` from ``from_pretrained``;
+    passing it forwards an unexpected keyword to the model constructor."""
+    from crawl4ai import model_loader
+
+    class _FakeModel:
+        config = types.SimpleNamespace(id2label={0: "label"})
+
+        def eval(self):
+            return self
+
+        def to(self, _device):
+            return self
+
+    class _StrictPretrained:
+        @classmethod
+        def from_pretrained(cls, _name, **kwargs):
+            if kwargs:
+                unexpected = ", ".join(sorted(kwargs))
+                raise TypeError(f"__init__() got an unexpected keyword argument: {unexpected}")
+            return _FakeModel()
+
+    fake_torch = _install_fake_torch(monkeypatch)
+    fake_torch.cuda = types.SimpleNamespace(is_available=lambda: False)
+    fake_torch.device = lambda name: _FakeDevice(name)
+    fake_transformers = types.ModuleType("transformers")
+    for attr in (
+        "BertTokenizer",
+        "BertModel",
+        "AutoTokenizer",
+        "AutoModel",
+        "AutoModelForSequenceClassification",
+    ):
+        setattr(fake_transformers, attr, _StrictPretrained)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    for fn in (
+        model_loader.get_device,
+        model_loader.load_bert_base_uncased,
+        model_loader.load_HF_embedding_model,
+        model_loader.load_text_multilabel_classifier,
+    ):
+        fn.cache_clear()
+
+    try:
+        model_loader.load_bert_base_uncased()
+        model_loader.load_HF_embedding_model()
+        classifier, device = model_loader.load_text_multilabel_classifier()
+        assert callable(classifier)
+        assert device.type == "cpu"
+    finally:
+        for fn in (
+            model_loader.get_device,
+            model_loader.load_bert_base_uncased,
+            model_loader.load_HF_embedding_model,
+            model_loader.load_text_multilabel_classifier,
+        ):
+            fn.cache_clear()
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-xvs"]))
