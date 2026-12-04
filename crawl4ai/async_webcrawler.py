@@ -274,6 +274,7 @@ class AsyncWebCrawler:
             async_response: AsyncCrawlResponse = None
             cached_result: CrawlResult = None
             html = ""
+            html_original_bytes: Optional[int] = None
             try:
                 self.logger.verbose = config.verbose
 
@@ -350,9 +351,13 @@ class AsyncWebCrawler:
                     cached_result = None
 
                 if cached_result:
-                    oversized = self._html_size_failure(url, cached_result.html, config, cached_result)
+                    cached_result.html, cached_original_bytes, oversized = self._bound_html(
+                        url, cached_result.html, config, cached_result)
                     if oversized is not None:
                         return CrawlResultContainer(oversized)
+                    if cached_original_bytes is not None:
+                        cached_result.html_truncated = True
+                        cached_result.html_original_bytes = cached_original_bytes
                     html = sanitize_input_encode(cached_result.html)
                     extracted_content = sanitize_input_encode(
                         cached_result.extracted_content or ""
@@ -498,7 +503,8 @@ class AsyncWebCrawler:
                                     async_response = await self.crawler_strategy.crawl(
                                         url, config=config)
 
-                                    oversized = self._html_size_failure(url, async_response.html, config, async_response)
+                                    async_response.html, html_original_bytes, oversized = self._bound_html(
+                                        url, async_response.html, config, async_response)
                                     if oversized is not None:
                                         return CrawlResultContainer(oversized)
                                     html = sanitize_input_encode(async_response.html)
@@ -634,7 +640,8 @@ class AsyncWebCrawler:
                             try:
                                 _fallback_html = await _fallback_fn(url)
                                 if _fallback_html:
-                                    oversized = self._html_size_failure(url, _fallback_html, config)
+                                    _fallback_html, html_original_bytes, oversized = self._bound_html(
+                                        url, _fallback_html, config)
                                     if oversized is not None:
                                         return CrawlResultContainer(oversized)
                                     _sanitized_html = sanitize_input_encode(_fallback_html)
@@ -726,6 +733,10 @@ class AsyncWebCrawler:
                         )
                         crawl_result.crawl_stats = _crawl_stats
 
+                    if crawl_result and html_original_bytes is not None:
+                        crawl_result.html_truncated = True
+                        crawl_result.html_original_bytes = html_original_bytes
+
                     # Compute head fingerprint for cache validation
                     if crawl_result and crawl_result.html:
                         head_end = crawl_result.html.lower().find('</head>')
@@ -780,6 +791,7 @@ class AsyncWebCrawler:
                         and not bool(cached_result)
                         and crawl_result.success
                         and not crawl_result._processing_failed
+                        and not crawl_result.html_truncated
                     ):
                         await async_db_manager.acache_url(crawl_result)
 
@@ -816,26 +828,47 @@ class AsyncWebCrawler:
                 )
 
     @staticmethod
-    def _html_size_failure(
+    def _bound_html(
         url: str, html: str, config: CrawlerRunConfig,
         observed: AsyncCrawlResponse | CrawlResult | None = None,
-    ) -> Optional[CrawlResult]:
-        # Count in chunks: a rejected page must not allocate another page-sized
+    ) -> tuple[str, Optional[int], Optional[CrawlResult]]:
+        """Enforce max_html_bytes; return (html, original_bytes_if_truncated, failure).
+
+        Under oversize_policy="reject" an oversized page yields a failed
+        result. Under "truncate" it yields the longest prefix within the limit,
+        cut back to its last ">" so no tag is left half-open.
+        """
+        # Count in chunks: an oversized page must not allocate another page-sized
         # UTF-8 buffer. Match sanitize_input_encode's handling of lone surrogates.
-        size = sum(
-            len(html[start:start + 65536].encode("utf-8", errors="ignore"))
-            for start in range(0, len(html), 65536)
+        chunk = 65536
+        limit = config.max_html_bytes
+        size = 0
+        cut = None
+        for start in range(0, len(html), chunk):
+            part = html[start:start + chunk]
+            part_size = len(part.encode("utf-8", errors="ignore"))
+            if cut is None and size + part_size > limit:
+                used = size
+                cut = start
+                for ch in part:
+                    used += len(ch.encode("utf-8", errors="ignore"))
+                    if used > limit:
+                        break
+                    cut += 1
+            size += part_size
+        if size <= limit:
+            return html, None, None
+        if config.oversize_policy == "truncate":
+            prefix = html[:cut]
+            return prefix[:prefix.rfind(">") + 1] or prefix, size, None
+        return html, None, CrawlResult(
+            url=url, html="", success=False,
+            error_message=f"html_too_large: {size} exceeds {limit}",
+            session_id=config.session_id,
+            **(observed.model_dump(include={
+                "status_code", "redirected_url", "redirected_status_code",
+            }) if observed is not None else {}),
         )
-        if size > config.max_html_bytes:
-            return CrawlResult(
-                url=url, html="", success=False,
-                error_message=f"html_too_large: {size} exceeds {config.max_html_bytes}",
-                session_id=config.session_id,
-                **(observed.model_dump(include={
-                    "status_code", "redirected_url", "redirected_status_code",
-                }) if observed is not None else {}),
-            )
-        return None
 
     async def _run_content_processing(self, operation, *args, **kwargs):
         # A cancelled request cannot stop a running thread. Keep this crawler's

@@ -158,3 +158,101 @@ async def test_scraping_failure_retains_observed_navigation(tmp_path, monkeypatc
     assert result.status_code == 302
     assert result.redirected_url == "https://publisher.test/article"
     assert result.redirected_status_code == 451
+
+
+@pytest.mark.asyncio
+async def test_truncate_policy_keeps_a_tag_aligned_prefix(tmp_path):
+    result = await _crawler(tmp_path).arun(
+        "raw:<p>" + "x" * 128 + "</p>",
+        config=CrawlerRunConfig(max_html_bytes=64, oversize_policy="truncate", word_count_threshold=0),
+    )
+
+    assert result.success is True, result.error_message
+    assert result.html_truncated is True
+    assert result.html_original_bytes == 135
+    assert len(result.html.encode("utf-8")) <= 64
+    assert result.html.endswith(">")
+
+
+@pytest.mark.asyncio
+async def test_truncate_policy_counts_multibyte_characters(tmp_path):
+    result = await _crawler(tmp_path).arun(
+        "raw:<p>" + "é" * 64 + "</p><b>tail</b>",
+        config=CrawlerRunConfig(max_html_bytes=40, oversize_policy="truncate", word_count_threshold=0),
+    )
+
+    assert result.success is True, result.error_message
+    assert result.html_truncated is True
+    assert len(result.html.encode("utf-8")) <= 40
+    assert result.html.endswith(">")
+
+
+@pytest.mark.asyncio
+async def test_page_within_limit_is_not_flagged_under_truncate(tmp_path):
+    result = await _crawler(tmp_path).arun(
+        "raw:<p>small page</p>",
+        config=CrawlerRunConfig(max_html_bytes=64, oversize_policy="truncate", word_count_threshold=0),
+    )
+
+    assert result.success is True
+    assert result.html_truncated is False
+    assert result.html_original_bytes is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["network", "cache", "fallback"])
+async def test_truncate_policy_bounds_every_html_source(tmp_path, monkeypatch, source):
+    crawler = _crawler(tmp_path)
+    html = "<p>" + "word " * 40 + "</p><p>" + "x" * 400 + "</p>"
+    config = CrawlerRunConfig(
+        max_html_bytes=256, oversize_policy="truncate", cache_mode=CacheMode.BYPASS, word_count_threshold=0
+    )
+    if source == "cache":
+        config.cache_mode = CacheMode.READ_ONLY
+        monkeypatch.setattr(
+            async_db_manager, "aget_cached_url",
+            AsyncMock(return_value=CrawlResult(url="https://example.test", html=html, success=True)),
+        )
+        crawl = AsyncMock(side_effect=AssertionError("cache hit refetched"))
+    elif source == "network":
+        crawl = AsyncMock(return_value=AsyncCrawlResponse(html=html, response_headers={}, status_code=200))
+    else:
+        crawl = AsyncMock(side_effect=TargetNavigationError("net::ERR_CONNECTION_REFUSED"))
+        config.fallback_fetch_function = AsyncMock(return_value=html)
+    monkeypatch.setattr(crawler.crawler_strategy, "crawl", crawl)
+
+    result = await crawler.arun("https://example.test", config=config)
+
+    assert result.success is True, result.error_message
+    assert result.html_truncated is True
+    assert result.html_original_bytes == len(html.encode("utf-8"))
+    assert len(result.html.encode("utf-8")) <= 256
+    assert result.html.endswith(">")
+
+
+@pytest.mark.asyncio
+async def test_truncated_page_is_not_written_to_the_cache(tmp_path, monkeypatch):
+    crawler = _crawler(tmp_path)
+    persist = AsyncMock()
+    monkeypatch.setattr(async_db_manager, "aget_cached_url", AsyncMock(return_value=None))
+    monkeypatch.setattr(async_db_manager, "acache_url", persist)
+    monkeypatch.setattr(crawler.crawler_strategy, "crawl", AsyncMock(return_value=AsyncCrawlResponse(
+        html="<p>" + "word " * 40 + "</p><p>" + "x" * 400 + "</p>", response_headers={}, status_code=200,
+    )))
+
+    result = await crawler.arun(
+        "https://example.test/",
+        CrawlerRunConfig(max_html_bytes=256, oversize_policy="truncate", cache_mode=CacheMode.ENABLED, word_count_threshold=0),
+    )
+
+    assert result.html_truncated is True
+    persist.assert_not_awaited()
+
+
+def test_oversize_policy_survives_round_trips_and_rejects_unknown_values():
+    config = CrawlerRunConfig(oversize_policy="truncate")
+    assert config.clone().oversize_policy == "truncate"
+    assert CrawlerRunConfig.load(config.dump()).oversize_policy == "truncate"
+    assert CrawlerRunConfig().oversize_policy == "reject"
+    with pytest.raises(ValueError, match="oversize_policy"):
+        CrawlerRunConfig(oversize_policy="clip")
