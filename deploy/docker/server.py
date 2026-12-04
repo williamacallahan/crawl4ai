@@ -715,7 +715,11 @@ async def _http_exception_handler(request: Request, exc: _StarletteHTTPException
         capture = markdown_capture(exc.result)
         payload.update(capture)
         landed_status = capture["redirected_status_code"]
-        if request.url.path == "/md" and 500 <= exc.status_code < 600 and landed_status in (401, 403):
+        route = request.scope.get("route")
+        landed_url = capture["redirected_url"]
+        # The egress proxy can generate a plain-HTTP 403 without a publisher response.
+        if (getattr(route, "path", None) == "/md" and 500 <= exc.status_code < 600
+                and landed_status in (401, 403) and landed_url and landed_url.startswith("https://")):
             headers = {**(headers or {}), "Crawl4AI-Target-Denial": str(landed_status)}
     return JSONResponse(
         payload,

@@ -456,21 +456,23 @@ def test_markdown_failure_header_reports_landed_denial_with_large_capture(
     assert "/private/internal-diagnostic" not in response.text
 
 
-@pytest.mark.parametrize("requested,first_hop,landed", [
-    ("https://example.com/", 403, 200),
-    ("https://example.com/", 200, 451),
-    ("https://example.com/", 200, None),
-    ("raw:<p>inline</p>", 200, 403),
+@pytest.mark.parametrize("requested,first_hop,landed_url,landed", [
+    ("https://example.com/", 403, "https://example.com/", 200),
+    ("https://example.com/", 200, "https://example.com/", 451),
+    ("https://example.com/", 200, None, None),
+    ("http://example.com/", 403, "http://example.com/", 403),
+    ("https://example.com/", 403, "about:blank", 403),
+    ("raw:<p>inline</p>", 200, "https://example.com/", 403),
 ])
 def test_markdown_failure_omits_target_denial_without_observed_denial(
-    stock_client, server_module, monkeypatch, requested, first_hop, landed
+    stock_client, server_module, monkeypatch, requested, first_hop, landed_url, landed
 ):
     from auth import create_access_token
 
     _install_markdown_crawler(monkeypatch, CrawlResult(
         url=requested, html="<p>captured</p>", success=False,
         error_message="Permission denied: /private/internal-diagnostic",
-        status_code=first_hop, redirected_status_code=landed,
+        status_code=first_hop, redirected_url=landed_url, redirected_status_code=landed,
         response_headers={"Crawl4AI-Target-Denial": "403"},
     ))
     token = create_access_token({"sub": "test@example.com"})

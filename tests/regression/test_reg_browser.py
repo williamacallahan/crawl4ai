@@ -49,6 +49,25 @@ async def test_js_navigation_updates_landed_status(local_server):
 
 @pytest.mark.browser
 @pytest.mark.asyncio
+async def test_document_without_http_response_does_not_reuse_previous_status(local_server):
+    async def navigate_to_blank(page, **_):
+        await page.goto("about:blank")
+        return page
+
+    async with AsyncWebCrawler(config=BrowserConfig(headless=True, verbose=False, extra_args=["--no-sandbox"])) as crawler:
+        crawler.crawler_strategy.set_hook("before_retrieve_html", navigate_to_blank)
+        result = await crawler.arun(
+            local_server + "/js-nav-target", config=CrawlerRunConfig(cache_mode=CacheMode.BYPASS),
+        )
+
+    assert not result.success  # The blank document still fails content admission.
+    assert result.status_code == 404
+    assert result.redirected_url == "about:blank"
+    assert result.redirected_status_code is None
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
 @pytest.mark.parametrize("status", [204, 205])
 async def test_no_content_navigation_keeps_committed_document_status(local_server, status):
     path = "/js-nav-no-content/" + str(status)

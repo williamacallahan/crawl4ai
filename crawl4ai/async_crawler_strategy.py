@@ -1003,7 +1003,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                         response = await page.goto(
                             url, wait_until=config.wait_until, timeout=config.page_timeout
                         )
-                        redirected_url = page.url
+                        redirected_url = response.url if response else page.url
                         redirected_status_code = response.status if response else None
                     except Error as e:
                         # Allow navigation to be aborted when downloading files
@@ -1389,9 +1389,13 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             # Snapshot the landed pair with the HTML, before export/hooks can
             # navigate again; site script may have replaced goto's document.
             if not url.startswith(("file://", "raw://", "raw:")):
-                redirected_url = page.url
+                landed_url = page.url
                 if document_response is not None:
+                    redirected_url = document_response.url
                     redirected_status_code = document_response.status
+                if urldefrag(redirected_url)[0] != urldefrag(landed_url)[0]:
+                    redirected_status_code = None
+                redirected_url = landed_url
 
             await self.execute_hook(
                 "before_return_html", page=page, html=html, context=context, config=config
