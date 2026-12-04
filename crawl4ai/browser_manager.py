@@ -721,12 +721,20 @@ class _CDPConnectionCache:
             return pw, browser
 
     @classmethod
-    async def release(cls, cdp_url: str):
-        """Decrement ref count; close connection when last user releases."""
+    async def release(cls, cdp_url: str, browser=None):
+        """Decrement ref count; close connection when last user releases.
+
+        Pass the browser the caller acquired: if acquire() already replaced it
+        as stale, the cached entry belongs to newer users and must not be
+        touched (acquire() stopped the stale driver already).
+        """
         async with cls._get_lock():
             if cdp_url not in cls._cache:
                 return
-            pw, browser, count = cls._cache[cdp_url]
+            pw, cached, count = cls._cache[cdp_url]
+            if browser is not None and cached is not browser:
+                return
+            browser = cached
             if count <= 1:
                 try:
                     await browser.close()
@@ -1036,7 +1044,7 @@ class BrowserManager:
             if self._using_cached_cdp:
                 # close() may fail before releasing our shared-cache reference.
                 try:
-                    await _CDPConnectionCache.release(self.config.cdp_url)
+                    await _CDPConnectionCache.release(self.config.cdp_url, self.browser)
                 except BaseException:
                     pass
                 self._using_cached_cdp = False
@@ -2731,7 +2739,7 @@ class BrowserManager:
                 await self._close_contexts()
                 if self._default_context_owned and self.default_context is not None:
                     await self._close_context_quietly(self.default_context)
-                await _CDPConnectionCache.release(self.config.cdp_url)
+                await _CDPConnectionCache.release(self.config.cdp_url, self.browser)
                 self.browser = None
                 self.playwright = None
                 self._using_cached_cdp = False
