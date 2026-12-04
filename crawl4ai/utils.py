@@ -30,6 +30,7 @@ import asyncio
 from lxml import etree, html as lhtml
 import sqlite3
 import hashlib
+import logging
 
 from urllib.robotparser import RobotFileParser
 import aiohttp
@@ -361,14 +362,17 @@ class RobotsParser:
                 
                 async with aiohttp.ClientSession() as session:
                     async with session.get(robots_url, timeout=2, ssl=False) as response:
-                        if response.status == 200:
-                            rules = await response.text()
-                            self._cache_rules(domain, rules)
-                        else:
+                        if response.status != 200:
                             return True
-            except Exception as _ex:
-                # On any error (timeout, connection failed, etc), allow access
+                        rules = await response.text()
+            except Exception:
                 return True
+            try:
+                self._cache_rules(domain, rules)
+            except sqlite3.Error as error:
+                logging.getLogger(__name__).warning(
+                    "Could not refresh cached robots.txt rules (%s)", type(error).__name__
+                )
 
         if not rules:
             return True
