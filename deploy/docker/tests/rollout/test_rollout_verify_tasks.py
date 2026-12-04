@@ -255,7 +255,7 @@ def test_uncapped_rollout_accepts_colocation_with_clean_withdrawals(monkeypatch,
 @pytest.mark.parametrize("converged", [False, True])
 def test_verify_tasks_rejects_a_current_task_on_an_unavailable_node(monkeypatch, converged):
     rows, runtimes = _healed_baseline_rows()
-    ready = frozenset(ELIGIBLE_NODES - {"haiku-18"})
+    ready = frozenset(ELIGIBLE_NODES - {"node-4"})
     _wire_verify_tasks(monkeypatch, rows, runtimes)
     with pytest.raises(RuntimeError, match="not on Ready eligible nodes"):
         rollout_tasks._verify_tasks(
@@ -267,7 +267,7 @@ def test_baseline_looks_past_a_rejection_on_an_eligible_node(monkeypatch):
     # A node that refuses a task leaves an attempt that never started, so it
     # withdrew nothing. The real predecessor behind it still has to confirm.
     rows, runtimes = _healed_baseline_rows()
-    rows.insert(3, {"ID": "reject2", "Name": "crawl4ai.2", "Node": "haiku-18",
+    rows.insert(3, {"ID": "reject2", "Name": "crawl4ai.2", "Node": "node-4",
                     "DesiredState": "Shutdown", "CurrentState": "Rejected 1h"})
     ready = HEALED_READY
     _wire_verify_tasks(monkeypatch, rows, runtimes)
@@ -282,7 +282,7 @@ def test_baseline_accepts_a_slot_placed_only_by_scheduler_recovery(monkeypatch):
     # Every attempt in the slot was refused before one finally ran, so there is
     # no earlier rollout whose withdrawal could be proved.
     rows, runtimes = _healed_baseline_rows()
-    rows[3] = {"ID": "reject2", "Name": "crawl4ai.2", "Node": "haiku-18",
+    rows[3] = {"ID": "reject2", "Name": "crawl4ai.2", "Node": "node-4",
                "DesiredState": "Shutdown", "CurrentState": "Rejected 1h"}
     ready = HEALED_READY
     _wire_verify_tasks(monkeypatch, rows, runtimes)

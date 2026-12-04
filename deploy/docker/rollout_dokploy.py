@@ -75,15 +75,10 @@ def _ensure_rollback_source(image: str) -> None:
 
     Dokploy's rollback-registry step runs `docker tag` against the *currently
     running* service image, on the Dokploy host, before it touches the service.
-    That image is only ever there by accident: whichever runner built it keeps a
-    copy, and `runs-on: [self-hosted, Linux, X64, williamacallahan]` can place
-    the X64 build on any eligible runner. When haiku-0 does not have it the tag
-    fails, the deployment ends `error`, and the Swarm service is never updated
-    (2026-09-02 tag v63, 2026-09-04 tag v75).
-
-    This job runs on canonical-haiku-0, which *is* the Dokploy host, so pulling
-    here puts the image exactly where the tag will look for it. The digest moves
-    with every rollout, so it cannot be seeded once and left alone.
+    The build can run elsewhere. If that digest is missing from the Dokploy
+    host, tagging fails before the Swarm service is updated. The deploy runner
+    shares the Dokploy Docker daemon, so pulling here gives it the exact image
+    it needs to tag.
     """
     present = subprocess.run(
         ["docker", "image", "inspect", image], capture_output=True, text=True

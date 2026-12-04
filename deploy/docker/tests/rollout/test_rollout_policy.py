@@ -12,7 +12,7 @@ def test_container_healthcheck_uses_liveness_and_public_proof_uses_readiness():
     assert rollout_policy.HEALTHCHECK["Test"] == [
         "CMD", "curl", "-f", "http://localhost:11235/health/live"
     ]
-    assert all(url.endswith("/health") for url in rollout_policy.HEALTH_URLS)
+    assert all(url.endswith("/health") for url in rollout_policy.health_urls())
 
 
 def redis_tasks(state="Running 19 hours ago", node=None):
@@ -20,14 +20,14 @@ def redis_tasks(state="Running 19 hours ago", node=None):
         {
             "ID": "redis1",
             "Name": "crawl4ai-redis.1",
-            "Node": node or rollout_policy.REDIS_NODE,
+            "Node": node or rollout_policy.redis_node(),
             "DesiredState": "Running",
             "CurrentState": state,
         },
         {
             "ID": "redis0",
             "Name": "crawl4ai-redis.1",
-            "Node": rollout_policy.REDIS_NODE,
+            "Node": rollout_policy.redis_node(),
             "DesiredState": "Shutdown",
             "CurrentState": "Shutdown 30 hours ago",
         },
@@ -47,7 +47,7 @@ def redis_spec():
                 },
             },
             "Placement": {
-                "Constraints": [f"node.hostname=={rollout_policy.REDIS_NODE}"],
+                "Constraints": [f"node.hostname=={rollout_policy.redis_node()}"],
                 "MaxReplicas": 1,
             },
         },
@@ -108,7 +108,7 @@ def test_redis_proof_rejects_durability_drift(monkeypatch):
     check(spec=relaxed)
 
     drifted = redis_spec()
-    drifted["TaskTemplate"]["Placement"]["Constraints"] = ["node.hostname==haiku-4"]
+    drifted["TaskTemplate"]["Placement"]["Constraints"] = ["node.hostname==node-10"]
     with pytest.raises(ValueError, match="placement"):
         check(spec=drifted)
 
@@ -121,7 +121,7 @@ def test_redis_proof_rejects_durability_drift(monkeypatch):
         check(tasks=redis_tasks(state="Preparing 2 seconds ago"))
 
     with pytest.raises(RuntimeError, match="did not converge"):
-        check(tasks=redis_tasks(node="haiku-4"))
+        check(tasks=redis_tasks(node="node-10"))
 
     second = dict(redis_tasks()[0], ID="redis2", Name="crawl4ai-redis.2")
     with pytest.raises(RuntimeError, match="did not converge"):
@@ -296,7 +296,7 @@ def test_drain_budget_ns_honors_leading_whitespace_the_containers_sleep_honors(
         assert sleep_exit == 0, f"container sleep rejected {drain!r} (exit {sleep_exit})"
     budget = rollout_policy._drain_budget_ns(
         f"LLM_PROVIDER={rollout_policy.LLM_PROVIDER}\n"
-        f"LLM_BASE_URL={rollout_policy.LLM_BASE_URL}\n"
+        f"LLM_BASE_URL={rollout_policy.llm_base_url()}\n"
         f"LLM_API_KEY=secret\nCRAWL4AI_DRAIN_DELAY_SECONDS={drain}"
     )
     assert budget == (360 + seconds) * 1_000_000_000
@@ -344,13 +344,13 @@ def test_policy_accepts_only_stock_docker_image_configuration():
 
     changed = application()
     changed["env"] = changed["env"].replace(
-        rollout_policy.LLM_BASE_URL, "https://attacker.invalid/v1"
+        rollout_policy.llm_base_url(), "https://attacker.invalid/v1"
     )
     with pytest.raises(ValueError, match="LLM_BASE_URL"):
         rollout_policy._policy(changed)
 
     changed = application()
-    changed["env"] += f"\nLLM_BASE_URL={rollout_policy.LLM_BASE_URL}"
+    changed["env"] += f"\nLLM_BASE_URL={rollout_policy.llm_base_url()}"
     with pytest.raises(ValueError, match="duplicate LLM_BASE_URL"):
         rollout_policy._policy(changed)
 
@@ -378,7 +378,7 @@ def test_running_spec_rejects_artifact_drift():
 
     changed = service_spec()
     changed["TaskTemplate"]["ContainerSpec"]["Env"].append(
-        f"LLM_BASE_URL={rollout_policy.LLM_BASE_URL}"
+        f"LLM_BASE_URL={rollout_policy.llm_base_url()}"
     )
     with pytest.raises(ValueError, match="duplicate LLM_BASE_URL"):
         rollout_policy._running_spec(changed, BASELINE, rollout_policy._labels("baseline"))

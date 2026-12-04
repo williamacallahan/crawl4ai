@@ -46,7 +46,7 @@ def _wire_real_verify_tasks_for_evidence(monkeypatch, tmp_path, rows, runtimes, 
     path.write_text(
         "\n".join(
             json.dumps({"ok": True, "url": url, "revision": revision, "instance": "container1"})
-            for url in rollout_policy.HEALTH_URLS
+            for url in rollout_policy.health_urls()
         )
         + "\n"
     )
@@ -63,7 +63,7 @@ def _wire_real_verify_tasks_for_evidence(monkeypatch, tmp_path, rows, runtimes, 
         "tasks": sorted(runtimes),
         "nodes": _running_nodes(rows),
         "instances": _containers(runtimes),
-        "publicInstances": {url: _containers(runtimes) for url in rollout_policy.HEALTH_URLS},
+        "publicInstances": {url: _containers(runtimes) for url in rollout_policy.health_urls()},
     }))
     monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: application(candidate, revision, placement))
     monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, HEALED_READY))
@@ -72,7 +72,7 @@ def _wire_real_verify_tasks_for_evidence(monkeypatch, tmp_path, rows, runtimes, 
     monkeypatch.setattr(
         rollout_tasks,
         "_verify_public",
-        lambda _revision, instances: {url: sorted(instances) for url in rollout_policy.HEALTH_URLS},
+        lambda _revision, instances: {url: sorted(instances) for url in rollout_policy.health_urls()},
     )
     _wire_verify_tasks(monkeypatch, rows, runtimes, revision=revision)
     _wire_withdrawal_journal(monkeypatch)
@@ -92,7 +92,7 @@ def _wire_final_evidence(monkeypatch, tasks):
         rollout_tasks,
         "_verify_public",
         lambda _revision, instances: {
-            url: sorted(instances) for url in rollout_policy.HEALTH_URLS
+            url: sorted(instances) for url in rollout_policy.health_urls()
         },
     )
     monkeypatch.setattr(rollout_tasks, "_verify_tasks", lambda *_args: tasks)
@@ -102,7 +102,7 @@ def test_evidence_requires_candidate_on_both_domains(monkeypatch, tmp_path, caps
     path = tmp_path / "evidence.jsonl"
     rows = [
         {"ok": True, "url": url, "revision": REVISION, "instance": INSTANCES[0]}
-        for url in rollout_policy.HEALTH_URLS
+        for url in rollout_policy.health_urls()
     ]
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
     monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(path))
@@ -114,7 +114,7 @@ def test_evidence_requires_candidate_on_both_domains(monkeypatch, tmp_path, caps
         "placement": copy.deepcopy(rollout_policy.PLACEMENT),
         **task_proof(),
         "publicInstances": {
-            url: INSTANCES[::-1] for url in rollout_policy.HEALTH_URLS
+            url: INSTANCES[::-1] for url in rollout_policy.health_urls()
         },
     }))
     monkeypatch.setenv("DOKPLOY_URL", "https://dokploy")
@@ -130,7 +130,7 @@ def test_evidence_requires_candidate_on_both_domains(monkeypatch, tmp_path, caps
     rollout_evidence.evidence()
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["publicInstances"] == {
-        url: sorted(INSTANCES) for url in rollout_policy.HEALTH_URLS
+        url: sorted(INSTANCES) for url in rollout_policy.health_urls()
     }
     rows[0]["revision"] = "baseline"
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
@@ -156,13 +156,13 @@ def test_evidence_rejects_public_instance_set_mismatch(monkeypatch, tmp_path, fa
     path = tmp_path / "evidence.jsonl"
     rows = [
         {"ok": True, "url": url, "revision": REVISION, "instance": INSTANCES[0]}
-        for url in rollout_policy.HEALTH_URLS
+        for url in rollout_policy.health_urls()
     ]
-    coverage = {url: INSTANCES for url in rollout_policy.HEALTH_URLS}
+    coverage = {url: INSTANCES for url in rollout_policy.health_urls()}
     if failure == "missing":
-        coverage[rollout_policy.HEALTH_URLS[0]] = INSTANCES[:-1]
+        coverage[rollout_policy.health_urls()[0]] = INSTANCES[:-1]
     elif failure == "unknown-proof":
-        coverage[rollout_policy.HEALTH_URLS[0]] = [*INSTANCES[:-1], "unknown"]
+        coverage[rollout_policy.health_urls()[0]] = [*INSTANCES[:-1], "unknown"]
     else:
         rows[0]["instance"] = "unknown"
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
@@ -203,7 +203,7 @@ def test_evidence_rejects_changes_after_deploy(monkeypatch, tmp_path, drift):
             json.dumps(
                 {"ok": True, "url": url, "revision": REVISION, "instance": INSTANCES[0]}
             )
-            for url in rollout_policy.HEALTH_URLS
+            for url in rollout_policy.health_urls()
         )
         + "\n"
     )
@@ -218,7 +218,7 @@ def test_evidence_rejects_changes_after_deploy(monkeypatch, tmp_path, drift):
         "baselineRevision": "baseline",
         "placement": copy.deepcopy(rollout_policy.PLACEMENT),
         **task_proof(),
-        "publicInstances": {url: INSTANCES for url in rollout_policy.HEALTH_URLS},
+        "publicInstances": {url: INSTANCES for url in rollout_policy.health_urls()},
     }))
     monkeypatch.setattr(
         rollout_dokploy, "_application", lambda *_args: application(
@@ -250,7 +250,7 @@ def test_evidence_noop_rerun_proves_healed_colocation_in_place(monkeypatch, tmp_
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["publicFailures"] == 0
     assert receipt["publicInstances"] == {
-        url: _containers(runtimes) for url in rollout_policy.HEALTH_URLS
+        url: _containers(runtimes) for url in rollout_policy.health_urls()
     }
 
 
@@ -293,7 +293,7 @@ def test_monitor_arms_only_after_both_domains_are_ready(monkeypatch, tmp_path):
     def ready(url, *_args, **_kwargs):
         assert not armed_path.exists()
         calls.append(url)
-        if len(calls) == len(rollout_policy.HEALTH_URLS):
+        if len(calls) == len(rollout_policy.health_urls()):
             stop_path.touch()
         return health()
 
@@ -301,7 +301,7 @@ def test_monitor_arms_only_after_both_domains_are_ready(monkeypatch, tmp_path):
     monkeypatch.setattr(rollout.time, "sleep", lambda _seconds: None)
     rollout_evidence.monitor()
     assert armed_path.exists()
-    assert len(evidence_path.read_text().splitlines()) == len(rollout_policy.HEALTH_URLS)
+    assert len(evidence_path.read_text().splitlines()) == len(rollout_policy.health_urls())
 
 
 @pytest.mark.parametrize("revision", ["baseline", REVISION])
@@ -340,8 +340,8 @@ def test_monitor_failure_sample_is_attributable(monkeypatch, tmp_path):
 
     def probe(url, *_args, **_kwargs):
         calls.append(url)
-        if len(calls) <= len(rollout_policy.HEALTH_URLS):
-            if len(calls) == len(rollout_policy.HEALTH_URLS):
+        if len(calls) <= len(rollout_policy.health_urls()):
+            if len(calls) == len(rollout_policy.health_urls()):
                 pass  # first round healthy: arms the monitor
             return health()
         (tmp_path / "stop").touch()
@@ -374,7 +374,7 @@ def test_monitor_timeout_sample_keeps_correlation_without_command_details(monkey
 
     def probe(url, *_args, **_kwargs):
         calls.append(url)
-        if len(calls) <= len(rollout_policy.HEALTH_URLS):
+        if len(calls) <= len(rollout_policy.health_urls()):
             return health()
         stop_path.touch()
         raise subprocess.TimeoutExpired(["curl", url], 20)

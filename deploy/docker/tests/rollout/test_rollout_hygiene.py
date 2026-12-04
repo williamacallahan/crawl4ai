@@ -39,3 +39,33 @@ def test_no_rollout_subcommand_is_usage_error():
     assert "rollout failure" not in result.stderr
     assert "Traceback" not in result.stderr
 
+
+@pytest.mark.parametrize(
+    ("subcommand", "setting", "configured_value"),
+    [
+        ("deploy", "CRAWL4AI_LLM_BASE_URL", None),
+        ("deploy", "CRAWL4AI_REDIS_NODE", " "),
+        ("deploy", "CRAWL4AI_REDIS_SERVICE", None),
+        ("deploy", "CRAWL4AI_HEALTH_URLS", None),
+        ("monitor", "CRAWL4AI_HEALTH_URLS", "https://crawler.example/health,"),
+        ("evidence", "CRAWL4AI_HEALTH_URLS", ""),
+    ],
+)
+def test_rollout_rejects_missing_configuration(subcommand, setting, configured_value):
+    command = Path(rollout_policy.__file__).with_name("verify_rollout.py")
+    env = {key: value for key, value in os.environ.items() if not key.startswith("DOKPLOY_")}
+    if configured_value is None:
+        env.pop(setting)
+    else:
+        env[setting] = configured_value
+
+    result = subprocess.run(
+        [sys.executable, str(command), subcommand], env=env,
+        capture_output=True, text=True, timeout=10,
+    )
+
+    assert result.returncode == 1
+    public_error, *_ = result.stderr.splitlines()
+    assert public_error.startswith(f"rollout failure: command={subcommand} ")
+    assert f'reason="{setting} ' in public_error
+    assert "https://crawler.example" not in public_error

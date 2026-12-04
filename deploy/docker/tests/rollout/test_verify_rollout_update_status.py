@@ -112,7 +112,7 @@ def _wire_update_outcome(monkeypatch, tmp_path, prior_state="completed"):
     monkeypatch.setattr(rollout_tasks, "_verify_tasks", verify_tasks)
     monkeypatch.setattr(
         rollout_tasks, "_verify_public",
-        lambda _revision, instances: {url: instances for url in rollout_policy.HEALTH_URLS},
+        lambda _revision, instances: {url: instances for url in rollout_policy.health_urls()},
     )
 
     def request_json(url, *_args):
@@ -137,7 +137,7 @@ def test_deploy_proves_baseline_after_a_terminal_prior_update(monkeypatch, tmp_p
         rollout.deploy()
 
     assert ("tasks", BASELINE) in events
-    assert all(("health", url) in events for url in rollout_policy.HEALTH_URLS)
+    assert all(("health", url) in events for url in rollout_policy.health_urls())
 
 
 @pytest.mark.parametrize("state", ["paused", "rollback_paused"])
@@ -184,7 +184,7 @@ def test_deploy_waits_past_stale_terminal_until_a_new_completed_update(
     assert receipt["deploymentId"] == "new"
     assert receipt["image"] == CANDIDATE
     assert receipt["publicInstances"] == {
-        url: INSTANCES for url in rollout_policy.HEALTH_URLS
+        url: INSTANCES for url in rollout_policy.health_urls()
     }
     assert events.index("application.deploy") < events.index("waited for current update")
     assert events.index("waited for current update") < events.index(("tasks", CANDIDATE))
@@ -283,7 +283,7 @@ def test_deploy_accepts_a_new_completed_update_when_prior_status_was_absent(
     assert receipt["image"] == CANDIDATE
     assert ("tasks", CANDIDATE) in events
     assert receipt["publicInstances"] == {
-        url: INSTANCES for url in rollout_policy.HEALTH_URLS
+        url: INSTANCES for url in rollout_policy.health_urls()
     }
 
 

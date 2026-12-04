@@ -284,7 +284,7 @@ def _public_coverage(direct_instance: dict[str, str], deadline: float) -> int:
     if not direct_instance:
         return 0
     observed = []
-    for url in rollout_policy.HEALTH_URLS:
+    for url in rollout_policy.health_urls():
         seen = set()
         for _ in range(rollout_policy.PUBLIC_PROOF_ATTEMPTS):
             if time.monotonic() >= deadline:

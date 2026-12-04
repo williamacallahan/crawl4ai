@@ -65,6 +65,14 @@ case "$action" in
         service_name=${CRAWL4AI_SWARM_SERVICE:?set CRAWL4AI_SWARM_SERVICE}
         bind=${CRAWL4AI_OBSERVER_BIND:?set CRAWL4AI_OBSERVER_BIND}
         port=${CRAWL4AI_OBSERVER_PORT:-9476}
+        health_urls=${CRAWL4AI_HEALTH_URLS:?set CRAWL4AI_HEALTH_URLS}
+        # The release environment is read by both systemd and the shell.
+        case "$health_urls" in
+            *[!A-Za-z0-9_.,:/\ -]*)
+                echo "CRAWL4AI_HEALTH_URLS contains unsupported characters" >&2
+                exit 64
+                ;;
+        esac
         case "$service_name$bind$port" in
             *[!A-Za-z0-9_.:-]*)
                 echo "observer settings contain unsupported characters" >&2
@@ -96,6 +104,7 @@ case "$action" in
         chmod 0600 "$environment"
         {
             printf 'CRAWL4AI_SWARM_SERVICE=%s\n' "$service_name"
+            printf 'CRAWL4AI_HEALTH_URLS="%s"\n' "$health_urls"
             printf 'CRAWL4AI_OBSERVER_BIND=%s\n' "$bind"
             printf 'CRAWL4AI_OBSERVER_PORT=%s\n' "$port"
             printf 'CRAWL4AI_OBSERVER_STATE_PATH=/var/lib/crawl4ai-swarm-observer/episode.state\n'

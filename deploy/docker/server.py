@@ -874,10 +874,12 @@ async def get_markdown(
             error.correlation_id,
         )
         raise
+    capture = markdown_capture(result)
+    original_bytes = capture["html_original_bytes"]
     response = JSONResponse(
         {
             "url": body.url,
-            **markdown_capture(result),
+            **capture,
             "filter": body.f,
             "query": body.q,
             "cache": body.c,
@@ -885,8 +887,8 @@ async def get_markdown(
             "success": True,
         },
         headers=(
-            {"X-Crawl4ai-Html-Truncated": str(result.html_original_bytes)}
-            if result.html_truncated
+            {"X-Crawl4ai-Html-Truncated": str(original_bytes)}
+            if capture["html_truncated"] and original_bytes is not None
             else None
         ),
     )

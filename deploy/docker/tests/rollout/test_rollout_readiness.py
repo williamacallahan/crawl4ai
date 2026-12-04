@@ -25,7 +25,7 @@ def _wire_evidence_for_rows(monkeypatch, tmp_path, rows):
         "baselineRevision": "baseline",
         "placement": copy.deepcopy(rollout_policy.PLACEMENT),
         **task_proof(),
-        "publicInstances": {url: INSTANCES[::-1] for url in rollout_policy.HEALTH_URLS},
+        "publicInstances": {url: INSTANCES[::-1] for url in rollout_policy.health_urls()},
     }))
     monkeypatch.setenv("DOKPLOY_URL", "https://dokploy")
     monkeypatch.setenv("DOKPLOY_API_KEY", "key")

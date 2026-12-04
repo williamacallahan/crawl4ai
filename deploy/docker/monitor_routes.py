@@ -335,7 +335,7 @@ async def websocket_endpoint(websocket: WebSocket):
                 # A send on an already-closed socket raises RuntimeError, not
                 # WebSocketDisconnect, so the retry re-raised it every 2s and
                 # spammed a traceback for the whole stop-grace window on every
-                # rollout (observed 2026-08-31, haiku-18). A closed socket is
+                # rollout. A closed socket is
                 # terminal: stop instead of retrying.
                 if websocket.application_state is not WebSocketState.CONNECTED:
                     logger.info("WebSocket closed during update: %s", e)

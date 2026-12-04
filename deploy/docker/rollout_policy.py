@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import re
 import math
+import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,11 +18,6 @@ PARALLELISM = 2
 # Placement needs at least three Ready eligible nodes before any rollout.
 MIN_READY_NODES = 3
 LLM_PROVIDER = yaml.safe_load(Path(__file__).with_name("config.yml").read_text())["llm"]["provider"]
-LLM_BASE_URL = "https://api.llm-gateway.iocloudhost.net/v1"
-HEALTH_URLS = (
-    "https://crawl4ai.haiku.host/health",
-    "https://crawl4ai.iocloudhost.net/health",
-)
 HEALTHCHECK = {
     # A Redis outage must not restart every app replica and its browsers.
     "Test": ["CMD", "curl", "-f", "http://localhost:11235/health/live"],
@@ -60,9 +56,7 @@ PUBLIC_PROOF_ATTEMPTS = REPLICAS * 8
 # Crawl4AI's durable job queue and task state live in this one external Redis.
 # Nothing in the deploy path proved its wiring, so a lost volume, an unpinned
 # or duplicated replica, or a reintroduced appendfsync=always would first
-# surface as a production incident. The appName is immutable in Dokploy.
-REDIS_SERVICE = "crawl4ai-redis-8xt08u"
-REDIS_NODE = "haiku-18"
+# surface as a production incident. The service name comes from CRAWL4AI_REDIS_SERVICE.
 
 
 # everysec, never always: appendfsync=always was half of the 2026-08-28 fleet
@@ -97,6 +91,34 @@ REDIS_HEALTHCHECK_FLOORS = {
     "StartPeriod": 10_000_000_000,
     "Retries": 3,
 }
+
+
+def llm_base_url() -> str:
+    url = os.environ.get("CRAWL4AI_LLM_BASE_URL", "").strip()
+    if not url:
+        raise ValueError("CRAWL4AI_LLM_BASE_URL is required")
+    return url
+
+
+def health_urls() -> tuple[str, ...]:
+    urls = tuple(url.strip() for url in os.environ.get("CRAWL4AI_HEALTH_URLS", "").split(","))
+    if not all(urls):
+        raise ValueError("CRAWL4AI_HEALTH_URLS must contain comma-separated health URLs")
+    return urls
+
+
+def redis_node() -> str:
+    node = os.environ.get("CRAWL4AI_REDIS_NODE", "").strip()
+    if not node:
+        raise ValueError("CRAWL4AI_REDIS_NODE is required")
+    return node
+
+
+def redis_service() -> str:
+    service = os.environ.get("CRAWL4AI_REDIS_SERVICE", "").strip()
+    if not service:
+        raise ValueError("CRAWL4AI_REDIS_SERVICE is required")
+    return service
 
 
 def placement_capacity(ready_nodes: int, placement: dict[str, Any]) -> float:
@@ -140,7 +162,7 @@ def _verify_llm_environment(environment: Any) -> None:
     values = _environment_values(environment)
     if values.get("LLM_PROVIDER") != LLM_PROVIDER:
         raise ValueError("LLM_PROVIDER drifted")
-    if values.get("LLM_BASE_URL") != LLM_BASE_URL:
+    if values.get("LLM_BASE_URL") != llm_base_url():
         raise ValueError("LLM_BASE_URL drifted")
     if not values.get("LLM_API_KEY", "").strip():
         raise ValueError("LLM_API_KEY is empty")

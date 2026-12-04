@@ -59,7 +59,7 @@ def test_deploy_uses_only_stock_update_and_deploy(monkeypatch, tmp_path, capsys,
     monkeypatch.setattr(
         rollout_tasks,
         "_verify_public",
-        lambda _revision, instances: {url: instances for url in rollout_policy.HEALTH_URLS},
+        lambda _revision, instances: {url: instances for url in rollout_policy.health_urls()},
     )
     monkeypatch.setattr(
         rollout_http,
@@ -69,7 +69,7 @@ def test_deploy_uses_only_stock_update_and_deploy(monkeypatch, tmp_path, capsys,
     rollout.deploy()
     receipt = json.loads(capsys.readouterr().out)
     assert receipt["publicInstances"] == {
-        url: INSTANCES for url in rollout_policy.HEALTH_URLS
+        url: INSTANCES for url in rollout_policy.health_urls()
     }
     # The Redis proof must precede the first write, not merely happen.
     assert events == ["verify_redis", "application.update", "application.deploy"]
@@ -82,7 +82,7 @@ def test_deploy_uses_only_stock_update_and_deploy(monkeypatch, tmp_path, capsys,
     assert "expectedDockerImage" not in posts[0][1]
     proof = json.loads(rollout_tasks._task_proof_path().read_text())
     assert proof["instances"] == INSTANCES
-    assert set(proof["publicInstances"]) == set(rollout_policy.HEALTH_URLS)
+    assert set(proof["publicInstances"]) == set(rollout_policy.health_urls())
     assert proof["placement"] == placement
 
     state = application(placement=placement)
@@ -144,7 +144,7 @@ def test_deploy_proves_an_already_deployed_candidate_without_resubmitting(
     monkeypatch.setattr(
         rollout_tasks,
         "_verify_public",
-        lambda _revision, instances: {url: instances for url in rollout_policy.HEALTH_URLS},
+        lambda _revision, instances: {url: instances for url in rollout_policy.health_urls()},
     )
     monkeypatch.setattr(rollout_http, "_request_json", lambda *_args: health(revision=REVISION))
 
@@ -155,11 +155,11 @@ def test_deploy_proves_an_already_deployed_candidate_without_resubmitting(
     assert receipt["image"] == candidate
     assert receipt["revision"] == REVISION
     assert receipt["publicInstances"] == {
-        url: INSTANCES for url in rollout_policy.HEALTH_URLS
+        url: INSTANCES for url in rollout_policy.health_urls()
     }
 
 
-@pytest.mark.parametrize("down_node", ["haiku-9", "haiku-6"])
+@pytest.mark.parametrize("down_node", ["node-3", "node-2"])
 def test_deploy_proves_an_already_deployed_candidate_with_a_non_redis_spare_down(
     monkeypatch, tmp_path, capsys, down_node
 ):
@@ -198,14 +198,14 @@ def test_deploy_proves_an_already_deployed_candidate_with_a_non_redis_spare_down
     monkeypatch.setattr(
         rollout_tasks,
         "_verify_public",
-        lambda _revision, instances: {url: instances for url in rollout_policy.HEALTH_URLS},
+        lambda _revision, instances: {url: instances for url in rollout_policy.health_urls()},
     )
     monkeypatch.setattr(rollout_http, "_request_json", lambda *_args: health(revision=REVISION))
 
     rollout.deploy()
 
     assert len(ready) == rollout_policy.REPLICAS
-    assert down_node not in ready and rollout_policy.REDIS_NODE in ready
+    assert down_node not in ready and rollout_policy.redis_node() in ready
     assert rollout_policy.placement_capacity(len(ready), placement) < (
         rollout_policy.REPLICAS + rollout_policy.PARALLELISM
     )
@@ -214,7 +214,7 @@ def test_deploy_proves_an_already_deployed_candidate_with_a_non_redis_spare_down
     assert receipt["image"] == candidate
     assert receipt["revision"] == REVISION
     assert receipt["publicInstances"] == {
-        url: INSTANCES for url in rollout_policy.HEALTH_URLS
+        url: INSTANCES for url in rollout_policy.health_urls()
     }
 
 
@@ -259,7 +259,7 @@ def test_deploy_real_rollout_passes_strict_converged_to_the_candidate_proof(
     monkeypatch.setattr(
         rollout_tasks,
         "_verify_public",
-        lambda _revision, instances: {url: instances for url in rollout_policy.HEALTH_URLS},
+        lambda _revision, instances: {url: instances for url in rollout_policy.health_urls()},
     )
     monkeypatch.setattr(
         rollout_http, "_request_json",

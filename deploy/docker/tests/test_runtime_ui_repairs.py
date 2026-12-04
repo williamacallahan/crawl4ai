@@ -759,7 +759,7 @@ async def test_monitor_websocket_stops_instead_of_looping_on_a_closed_socket(
     """A send on a closed socket raises RuntimeError, not WebSocketDisconnect.
 
     The old handler retried every 2s, so one rollout logged the same traceback
-    for the whole 390s stop-grace window (observed 2026-08-31 on haiku-18).
+    for the whole 390s stop-grace window.
     """
     import monitor_routes
     from starlette.websockets import WebSocketState

@@ -38,7 +38,7 @@ def _wire_noop_deploy_with_real_verify_tasks(monkeypatch, tmp_path, rows, runtim
     monkeypatch.setattr(
         rollout_tasks,
         "_verify_public",
-        lambda _revision, instances: {url: instances for url in rollout_policy.HEALTH_URLS},
+        lambda _revision, instances: {url: instances for url in rollout_policy.health_urls()},
     )
     _wire_verify_tasks(monkeypatch, rows, runtimes, revision=REVISION)
 
@@ -84,7 +84,7 @@ def test_deploy_noop_rerun_still_requires_replicas_ready_nodes(
     monkeypatch.setattr(
         rollout_tasks,
         "_verify_public",
-        lambda _revision, instances: {url: instances for url in rollout_policy.HEALTH_URLS},
+        lambda _revision, instances: {url: instances for url in rollout_policy.health_urls()},
     )
     monkeypatch.setattr(rollout_http, "_request_json", lambda *_args: health(revision=REVISION))
 
@@ -115,7 +115,7 @@ def test_deploy_noop_rerun_proves_healed_colocation_in_place(monkeypatch, tmp_pa
     assert receipt["image"] == CANDIDATE
     assert receipt["revision"] == REVISION
     # The lenient proof accepted the healed co-location: two replicas sit on
-    # haiku-5. A strict converged proof would have raised before reaching here.
+    # node-1. A strict converged proof would have raised before reaching here.
     assert receipt["nodes"] == _running_nodes(rows)
     assert len(receipt["nodes"]) == rollout_policy.REPLICAS - 1
 
@@ -184,7 +184,7 @@ def test_deploy_noop_rerun_passes_lenient_converged_to_the_candidate_proof(
     monkeypatch.setattr(
         rollout_tasks,
         "_verify_public",
-        lambda _revision, instances: {url: instances for url in rollout_policy.HEALTH_URLS},
+        lambda _revision, instances: {url: instances for url in rollout_policy.health_urls()},
     )
     monkeypatch.setattr(rollout_http, "_request_json", lambda *_args: health(revision=REVISION))
 

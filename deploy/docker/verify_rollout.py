@@ -21,6 +21,10 @@ import rollout_tasks
 
 
 def _deploy() -> None:
+    health_urls = rollout_policy.health_urls()
+    rollout_policy.llm_base_url()
+    rollout_policy.redis_node()
+    rollout_policy.redis_service()
     base = os.environ["DOKPLOY_URL"]
     api_key = os.environ["DOKPLOY_API_KEY"]
     application_id = os.environ["APPLICATION_ID"]
@@ -90,7 +94,7 @@ def _deploy() -> None:
     baseline_proof = rollout_tasks._verify_tasks(
         app_name, baseline, baseline_revision, eligibility, False, placement
     )
-    for url in rollout_policy.HEALTH_URLS:
+    for url in health_urls:
         if not rollout_tasks._exact_health(rollout_http._request_json(f"{url}?baseline={uuid.uuid4()}"), baseline_revision):
             raise RuntimeError("public Crawl4AI baseline is not ready")
     prior_deployments = rollout_dokploy._deployments(base, api_key, application_id)

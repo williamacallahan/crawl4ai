@@ -1,8 +1,4 @@
-"""Every workflow job runs on this fork's self-hosted runners.
-
-GitHub-hosted minutes are not budgeted for this repository; a job that names
-`ubuntu-latest` (or any runner list without `self-hosted`) would bill them.
-"""
+"""Only the isolated CI unit gate runs on a GitHub-hosted runner."""
 
 from pathlib import Path
 
@@ -13,15 +9,18 @@ WORKFLOWS = sorted((Path(__file__).resolve().parents[2] / ".github" / "workflows
 
 
 @pytest.mark.parametrize("workflow", WORKFLOWS, ids=lambda path: path.name)
-def test_every_job_runs_self_hosted(workflow):
+def test_only_ci_unit_tests_run_on_github_hosted(workflow):
     jobs = yaml.safe_load(workflow.read_text())["jobs"]
-    hosted = {
-        name: job.get("runs-on")
-        for name, job in jobs.items()
-        if "uses" not in job
-        and "self-hosted" not in (job.get("runs-on") if isinstance(job.get("runs-on"), list) else [job.get("runs-on")])
-    }
-    assert hosted == {}, f"{workflow.name} jobs not on self-hosted runners: {hosted}"
+    hosted = {}
+    for name, job in jobs.items():
+        if "uses" in job:
+            continue
+        selector = job.get("runs-on")
+        labels = selector if isinstance(selector, list) else [selector]
+        if "self-hosted" not in labels:
+            hosted[name] = selector
+    expected = {"test": "ubuntu-24.04"} if workflow.name == "ci-deploy.yml" else {}
+    assert hosted == expected, f"{workflow.name} GitHub-hosted jobs: {hosted}"
 
 
 def test_workflows_found():

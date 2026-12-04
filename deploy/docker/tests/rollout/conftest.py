@@ -22,11 +22,20 @@ CANDIDATE = "registry.example/crawl4ai@sha256:candidate"
 REVISION = "a" * 40
 
 
-ELIGIBLE_NODES = frozenset({"haiku-5", "haiku-6", "haiku-9", "haiku-18"})
-# Extra nodes let a one-per-node cap hold every replica plus one start-first batch.
-ELIGIBLE_NODES |= {
-    f"node-{n}" for n in range(rollout_policy.REPLICAS + rollout_policy.PARALLELISM - len(ELIGIBLE_NODES))
-}
+# Allow a one-per-node cap to hold every replica plus one start-first batch.
+ELIGIBLE_NODES = frozenset(
+    f"node-{n}" for n in range(1, rollout_policy.REPLICAS + rollout_policy.PARALLELISM + 1)
+)
+REDIS_NODE = "node-4"
+UNAVAILABLE_NODE = "node-2"
+
+
+@pytest.fixture(autouse=True)
+def rollout_environment(monkeypatch):
+    monkeypatch.setenv("CRAWL4AI_LLM_BASE_URL", "https://gateway.example/v1")
+    monkeypatch.setenv("CRAWL4AI_HEALTH_URLS", "https://crawler.example/health, https://crawler-alt.example/health")
+    monkeypatch.setenv("CRAWL4AI_REDIS_NODE", REDIS_NODE)
+    monkeypatch.setenv("CRAWL4AI_REDIS_SERVICE", "crawl4ai-redis-test")
 
 
 SLOTS = range(1, rollout_policy.REPLICAS + 1)
@@ -78,7 +87,7 @@ def application(image=BASELINE, revision="baseline", placement=rollout_policy.PL
         "labelsSwarm": rollout_policy._labels(revision),
         "env": (
             f"LLM_PROVIDER={rollout_policy.LLM_PROVIDER}\n"
-            f"LLM_BASE_URL={rollout_policy.LLM_BASE_URL}\n"
+            f"LLM_BASE_URL={rollout_policy.llm_base_url()}\n"
             "LLM_API_KEY=secret"
         ),
         "replicas": rollout_policy.REPLICAS,
@@ -117,7 +126,7 @@ def service_spec(image=BASELINE, revision="baseline", placement=rollout_policy.P
                 "Labels": rollout_policy._labels(revision),
                 "Env": [
                     f"LLM_PROVIDER={rollout_policy.LLM_PROVIDER}",
-                    f"LLM_BASE_URL={rollout_policy.LLM_BASE_URL}",
+                    f"LLM_BASE_URL={rollout_policy.llm_base_url()}",
                     "LLM_API_KEY=secret",
                 ],
                 "Healthcheck": copy.deepcopy(rollout_policy.HEALTHCHECK),
@@ -176,12 +185,12 @@ def _healed_baseline_rows():
     # Every other slot runs on its own Ready node beside its withdrawn
     # predecessor on the next one, leaving one Ready node spare.
     rows = [
-        {"ID": "task1", "Name": "crawl4ai.1", "Node": rollout_policy.REDIS_NODE,
+        {"ID": "task1", "Name": "crawl4ai.1", "Node": rollout_policy.redis_node(),
          "DesiredState": "Running", "CurrentState": "Running 1m"},
-        {"ID": "ghost1", "Name": "crawl4ai.1", "Node": "haiku-6",
+        {"ID": "ghost1", "Name": "crawl4ai.1", "Node": UNAVAILABLE_NODE,
          "DesiredState": "Shutdown", "CurrentState": "Running 12 hours ago"},
     ]
-    nodes = sorted(ELIGIBLE_NODES - {rows[1]["Node"], rollout_policy.REDIS_NODE})
+    nodes = sorted(ELIGIBLE_NODES - {rows[1]["Node"], rollout_policy.redis_node()})
     for slot in SLOTS[1:]:
         rows += [
             {"ID": f"task{slot}", "Name": f"crawl4ai.{slot}", "Node": nodes[slot - 2],
@@ -201,8 +210,7 @@ def _healed_baseline_rows():
     return rows, runtimes
 
 
-# The Ready set after slot 1's node died; the healed baseline runs on it.
-HEALED_READY = ELIGIBLE_NODES - {_healed_baseline_rows()[0][1]["Node"]}
+HEALED_READY = ELIGIBLE_NODES - {UNAVAILABLE_NODE}
 
 
 def _healed_colocation_rows():

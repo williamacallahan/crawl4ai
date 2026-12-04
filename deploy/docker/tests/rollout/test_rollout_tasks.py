@@ -60,11 +60,11 @@ def route(
         "http": {
             "routers": {
                 "one": {
-                    "rule": "Host(`crawl4ai.haiku.host`)",
+                    "rule": "Host(`crawler.example`)",
                     "service": "missing@internal" if wrong_router else "one",
                 },
                 "two": {
-                    "rule": "Host(`crawl4ai.iocloudhost.net`)",
+                    "rule": "Host(`crawler-alt.example`)",
                     "service": "two",
                 },
             },
@@ -220,17 +220,17 @@ def test_ingress_host_uses_fixed_read_only_docker_projections(monkeypatch):
 def test_public_proof_observes_every_authoritative_instance_in_any_order(monkeypatch):
     instances = ["one", "two", "three"]
     responses = {
-        rollout_policy.HEALTH_URLS[0]: iter(["three", "one", "two"]),
-        rollout_policy.HEALTH_URLS[1]: iter(["two", "three", "one"]),
+        rollout_policy.health_urls()[0]: iter(["three", "one", "two"]),
+        rollout_policy.health_urls()[1]: iter(["two", "three", "one"]),
     }
 
     def request(url, *_args):
-        route_url = next(route for route in rollout_policy.HEALTH_URLS if url.startswith(route))
+        route_url = next(route for route in rollout_policy.health_urls() if url.startswith(route))
         return health(next(responses[route_url]))
 
     monkeypatch.setattr(rollout_http, "_request_json", request)
     assert rollout_tasks._verify_public(REVISION, instances) == {
-        url: sorted(instances) for url in rollout_policy.HEALTH_URLS
+        url: sorted(instances) for url in rollout_policy.health_urls()
     }
 
 
@@ -260,30 +260,30 @@ def test_public_proof_rejects_wrong_revision_or_unhealthy_response(monkeypatch, 
 def test_eligible_nodes_excludes_a_down_member_without_failing(monkeypatch):
     # Down nodes retain membership but cannot supply rollout capacity.
     monkeypatch.setattr(rollout.subprocess, "run", _node_commands([
-        ("haiku-0", False, "ready", "active"),
+        ("node-9", False, "ready", "active"),
         *(
-            (node, True, "down", "drain") if node == rollout_policy.REDIS_NODE else (node, True, "ready", "active")
+            (node, True, "down", "drain") if node == rollout_policy.redis_node() else (node, True, "ready", "active")
             for node in sorted(ELIGIBLE_NODES)
         ),
     ]))
     assert rollout_tasks._eligible_nodes() == (
-        ELIGIBLE_NODES, ELIGIBLE_NODES - {rollout_policy.REDIS_NODE}
+        ELIGIBLE_NODES, ELIGIBLE_NODES - {rollout_policy.redis_node()}
     )
 
 
 def test_eligible_nodes_tracks_live_label_membership(monkeypatch):
     monkeypatch.setattr(rollout.subprocess, "run", _node_commands([
-        ("haiku-4", True, "ready", "active"),
-        ("haiku-5", True, "ready", "active"),
-        ("haiku-9", True, "ready", "active"),
+        ("node-10", True, "ready", "active"),
+        ("node-1", True, "ready", "active"),
+        ("node-3", True, "ready", "active"),
     ]))
-    labeled = frozenset({"haiku-4", "haiku-5", "haiku-9"})
+    labeled = frozenset({"node-10", "node-1", "node-3"})
     assert rollout_tasks._eligible_nodes() == (labeled, labeled)
 
 
 def test_task_proof_rejects_a_node_without_the_live_eligibility_label(monkeypatch):
     rows, runtimes = _healed_baseline_rows()
     _wire_verify_tasks(monkeypatch, rows, runtimes)
-    labeled = ELIGIBLE_NODES - {"haiku-18"}
+    labeled = ELIGIBLE_NODES - {"node-4"}
     with pytest.raises(RuntimeError, match="not on eligible nodes"):
         rollout_tasks._verify_tasks("crawl4ai", BASELINE, "baseline", (labeled, labeled), False)

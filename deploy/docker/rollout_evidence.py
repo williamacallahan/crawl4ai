@@ -59,6 +59,7 @@ def assess_samples(samples: list[dict[str, Any]]) -> tuple[int, int]:
 
 
 def monitor() -> None:
+    health_urls = rollout_policy.health_urls()
     evidence = Path(os.environ["ROLLOUT_MONITOR_PATH"])
     armed = Path(os.environ["ROLLOUT_MONITOR_ARMED_PATH"])
     stop = Path(os.environ["ROLLOUT_MONITOR_STOP_PATH"])
@@ -67,7 +68,7 @@ def monitor() -> None:
     first_round = True
     with evidence.open("a") as output:
         while not stop.exists():
-            for url in rollout_policy.HEALTH_URLS:
+            for url in health_urls:
                 probe_id = str(uuid.uuid4())
                 started_at = time.time()
                 started_monotonic = time.monotonic()
@@ -136,6 +137,8 @@ def monitor() -> None:
 
 
 def evidence() -> None:
+    health_urls = set(rollout_policy.health_urls())
+    rollout_policy.llm_base_url()
     rows = [
         json.loads(line)
         for line in Path(os.environ["ROLLOUT_MONITOR_PATH"])
@@ -158,8 +161,8 @@ def evidence() -> None:
         or len(expected) != rollout_policy.REPLICAS
     ):
         raise RuntimeError("authoritative task proof does not match the candidate")
-    if set(public_instances) != set(rollout_policy.HEALTH_URLS) or any(
-        set(public_instances.get(url, [])) != expected for url in rollout_policy.HEALTH_URLS
+    if set(public_instances) != health_urls or any(
+        set(public_instances.get(url, [])) != expected for url in health_urls
     ):
         raise RuntimeError("each public domain must observe every authoritative task")
     base = os.environ["DOKPLOY_URL"]
@@ -218,7 +221,7 @@ def evidence() -> None:
             raise RuntimeError("public rollout evidence contains an unknown candidate instance")
         if row.get("ok"):
             observed_urls.add(row.get("url"))
-    if not set(rollout_policy.HEALTH_URLS) <= observed_urls:
+    if not health_urls <= observed_urls:
         raise RuntimeError("each public domain must observe the candidate revision")
     print(
         json.dumps(

@@ -19,8 +19,7 @@
 # This lives here rather than in a Dokploy scheduled task because Dokploy's
 # schedules do not execute: both `scheduleType: server` and `dokploy-server`
 # accept a command, return HTTP 200 from schedule.create and schedule.runManually
-# and then run nothing (probed 2026-09-04 with a marker file on haiku-5 and on
-# the Dokploy host; neither appeared).
+# and then run nothing.
 name: crawl4ai recycle
 
 on:
@@ -32,8 +31,8 @@ concurrency:
   # A recycle and a deploy both roll the same Swarm service, and a second roller
   # trips verify_rollout's overlap gate. Each workflow keeps its own lane so a
   # recycle never replaces a queued deploy; the overlap is prevented by
-  # placement instead: this job and ci-deploy.yml's deploy job both require the
-  # canonical-haiku-0 label, which exactly one runner carries.
+  # placement instead: this job and the deploy job require the same manager
+  # label, which must be assigned to exactly one runner.
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: false
 
@@ -42,19 +41,19 @@ permissions:
 
 jobs:
   recycle:
-    # canonical-haiku-0 is a Swarm manager, which `docker service` requires.
-    runs-on: [self-hosted, Linux, X64, williamacallahan, canonical-haiku-0]
+    runs-on: [self-hosted, Linux, X64, williamacallahan, "${{ vars.CRAWL4AI_SWARM_MANAGER_LABEL }}"]
     timeout-minutes: 75
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           clean: false
           persist-credentials: false
       - name: Recycle crawl4ai replicas two at a time
         env:
-          SERVICE: crawl4ai-yq1svi
+          SERVICE: ${{ secrets.CRAWL4AI_SWARM_SERVICE }}
         run: |
           set -euo pipefail
+          : "${SERVICE:?set CRAWL4AI_SWARM_SERVICE}"
           umask 077
           source deploy/docker/rollout_claim.sh
           evidence_dir="$HOME/.local/state/crawl4ai-rollouts/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -124,7 +123,7 @@ jobs:
                   if [ "$current" = completed ]; then
                     submitted=0
                     timeout 20 docker service ps "$SERVICE" --filter desired-state=running \
-                      --format '{{.Node}} {{.CurrentState}}' &
+                      --format '{{.ID}} {{.CurrentState}}' &
                     wait_rollout_child
                     exit 0
                   fi ;;

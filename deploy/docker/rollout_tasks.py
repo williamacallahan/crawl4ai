@@ -112,7 +112,9 @@ def _eligible_nodes() -> tuple[frozenset[str], frozenset[str]]:
 def _verify_redis() -> None:
     """Prove the external Redis is still durable, pinned and single before
     rolling anything that depends on it."""
-    spec = _service_spec(rollout_policy.REDIS_SERVICE)
+    redis_node = rollout_policy.redis_node()
+    redis_service = rollout_policy.redis_service()
+    spec = _service_spec(redis_service)
     task = spec.get("TaskTemplate") or {}
     container = task.get("ContainerSpec") or {}
     if container.get("Command") != rollout_policy.REDIS_COMMAND:
@@ -126,20 +128,20 @@ def _verify_redis() -> None:
         if int(healthcheck.get(field) or 0) < floor:
             raise ValueError(f"Crawl4AI Redis healthcheck {field} fell below its floor")
     if task.get("Placement") != {
-        "Constraints": [f"node.hostname=={rollout_policy.REDIS_NODE}"],
+        "Constraints": [f"node.hostname=={redis_node}"],
         "MaxReplicas": 1,
     }:
         raise ValueError("Crawl4AI Redis placement drifted")
     if spec.get("Mode") != {"Replicated": {"Replicas": 1}}:
         raise ValueError("Crawl4AI Redis must stay single-replica")
     running = [
-        row for row in _service_tasks(rollout_policy.REDIS_SERVICE)
+        row for row in _service_tasks(redis_service)
         if str(row.get("DesiredState", "")).lower() == "running"
     ]
     if (
         len(running) != 1
         or not str(running[0].get("CurrentState", "")).startswith("Running ")
-        or running[0].get("Node") != rollout_policy.REDIS_NODE
+        or running[0].get("Node") != redis_node
     ):
         raise RuntimeError("Crawl4AI Redis task did not converge on its pinned node")
 
@@ -162,7 +164,7 @@ def verify_route(base: str, api_key: str, application_id: str, app_name: str) ->
             raise ValueError("Dokploy route does not target the native Swarm VIP")
         if load_balancer.get("serversTransport"):
             raise ValueError("Dokploy route uses a custom transport")
-    hosts = tuple(urllib.parse.urlparse(url).hostname for url in rollout_policy.HEALTH_URLS)
+    hosts = tuple(urllib.parse.urlparse(url).hostname for url in rollout_policy.health_urls())
     for router in routers.values():
         rule = str(router.get("rule"))
         if (
@@ -174,7 +176,7 @@ def verify_route(base: str, api_key: str, application_id: str, app_name: str) ->
         not any(f"`{host}`" in str(router.get("rule")) for router in routers.values())
         for host in hosts
     ):
-        raise ValueError("Dokploy does not own both Crawl4AI domains")
+        raise ValueError("Dokploy does not own every configured Crawl4AI domain")
 
 
 def _exact_health(health: Any, revision: str | None = None) -> bool:
@@ -366,7 +368,7 @@ def _verify_tasks(
 
 def _verify_public(revision: str, instances: list[str]) -> dict[str, list[str]]:
     expected = set(instances)
-    observed = {url: set() for url in rollout_policy.HEALTH_URLS}
+    observed = {url: set() for url in rollout_policy.health_urls()}
     # Client connection churn alone does not control Traefik's upstream reuse;
     # the gate passes only after each route returns every authoritative identity.
     for url, seen in observed.items():
