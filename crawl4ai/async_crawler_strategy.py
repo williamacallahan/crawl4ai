@@ -14,7 +14,7 @@ from functools import partial
 from io import BytesIO
 from types import MappingProxyType
 from typing import Any, AsyncGenerator, Callable, Dict, Final, List, Optional, Union
-from urllib.parse import urldefrag, urlparse
+from urllib.parse import quote, urldefrag, urlparse
 
 import aiofiles
 import aiohttp
@@ -2740,6 +2740,8 @@ class AsyncHTTPCrawlerStrategy(AsyncCrawlerStrategy):
 
         if username and password:
             # Insert credentials into URL: http://user:pass@host:port
+            username = quote(username, safe='')
+            password = quote(password, safe='')
             if '://' in server:
                 protocol, rest = server.split('://', 1)
                 return f"{protocol}://{username}:{password}@{rest}"
