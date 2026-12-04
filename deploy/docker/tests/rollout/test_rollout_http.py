@@ -231,3 +231,20 @@ def test_request_json_rejects_an_invalid_network_namespace_pid(
             "http://10.0.1.38:11235/health",
             network_namespace_pid=network_namespace_pid,
         )
+
+
+def test_probe_503_keeps_its_identity_payload_without_curl_fail(monkeypatch):
+    invocation = []
+    body = json.dumps({"status": "unhealthy", "revision": "r1", "instance": "i1"})
+    marker = rollout_http._PROBE_TIMING_MARKER
+
+    def run(command, **kwargs):
+        invocation.append(command)
+        return subprocess.CompletedProcess(command, 0, f"{body}{marker}503|0.001|0.002|0.003|0.004|0.005|", "")
+
+    monkeypatch.setattr(rollout.subprocess, "run", run)
+    probe = {"probe_id": "11111111-1111-4111-8111-111111111111"}
+    with pytest.raises(rollout_http.HttpStatusError) as caught:
+        rollout_http._request_json("https://example.test/health", probe=probe)
+    assert "--fail" not in invocation[0]
+    assert (caught.value.status, caught.value.payload["instance"]) == (503, "i1")
