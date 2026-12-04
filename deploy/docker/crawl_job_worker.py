@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 from archive_budget import ArchiveBudgetSpent
+from crawl4ai import CacheMode
 from crawl_job_consumers import reap_idle_consumers
 from crawl_job_queue import (
     CrawlJobAttempt,
@@ -37,6 +38,21 @@ _REDIS_BACKOFF_INITIAL_SECONDS = 1.0
 _REDIS_BACKOFF_CAP_SECONDS = 30.0
 
 CrawlCallable = Callable[[dict], Awaitable[dict]]
+
+
+def _replayable_crawler_config(crawler_config: dict) -> dict:
+    """Keep an accepted payload's old meaning for an unknown scalar cache_mode.
+
+    Before cache_mode strings were converted to the enum, an unknown scalar was
+    kept as given and neither read nor wrote the cache. New submissions refuse
+    it, but Redis can still hold jobs accepted that way; replay them as bypass
+    instead of failing them as bad input.
+    """
+    params = crawler_config.get("params")
+    cache_mode = params.get("cache_mode") if isinstance(params, dict) else None
+    if isinstance(cache_mode, str) and cache_mode.lower() not in {mode.value for mode in CacheMode}:
+        return {**crawler_config, "params": {**params, "cache_mode": CacheMode.BYPASS.value}}
+    return crawler_config
 
 
 class CrawlJobWorker:
@@ -394,7 +410,7 @@ class CrawlJobWorker:
         return await handle_crawl_request(
             urls=payload["urls"],
             browser_config=payload["browser_config"],
-            crawler_config=payload["crawler_config"],
+            crawler_config=_replayable_crawler_config(payload["crawler_config"]),
             config=self.config,
             result_fields=payload.get("result_fields"),
             redis=self.queue.redis,
