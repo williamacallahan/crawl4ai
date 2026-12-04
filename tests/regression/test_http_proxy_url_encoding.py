@@ -1,4 +1,7 @@
+from urllib.parse import quote
+
 import pytest
+from aiohttp import BasicAuth
 from yarl import URL
 
 from crawl4ai.async_configs import ProxyConfig
@@ -14,3 +17,22 @@ def test_proxy_url_roundtrips_credentials(password):
     assert url.port == 8080
     assert url.user == "us:er"
     assert url.password == password
+
+
+@pytest.mark.parametrize("password", ["p@ss", "p%41ss", "pa/ss", "p#ss"])
+def test_url_form_proxy_sends_same_basic_auth_as_raw_credentials(password):
+    """A proxy URL carries percent-encoded userinfo; the Proxy-Authorization it yields must
+    match the credentials typed raw, not an encoding of the encoding."""
+    strategy = AsyncHTTPCrawlerStrategy()
+    encoded = quote(password, safe="")
+    from_url = ProxyConfig.from_string(f"http://user:{encoded}@proxy.example:8080")
+    raw = ProxyConfig(server="http://proxy.example:8080", username="user", password=password)
+
+    sent = BasicAuth.from_url(URL(strategy._format_proxy_url(from_url)))
+    assert sent.encode() == BasicAuth("user", password).encode()
+    assert sent.encode() == BasicAuth.from_url(URL(strategy._format_proxy_url(raw))).encode()
+
+
+def test_colon_form_proxy_credentials_are_not_decoded():
+    config = ProxyConfig.from_string("proxy.example:8080:user:p%40ss")
+    assert (config.username, config.password) == ("user", "p%40ss")
