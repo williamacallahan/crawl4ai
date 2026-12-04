@@ -710,12 +710,17 @@ async def _http_exception_handler(request: Request, exc: _StarletteHTTPException
         payload = {"error": "Internal server error", "correlation_id": cid}
     else:
         payload = {"detail": exc.detail}
+    headers = getattr(exc, "headers", None)
     if isinstance(exc, MarkdownFailure):
-        payload.update(markdown_capture(exc.result))
+        capture = markdown_capture(exc.result)
+        payload.update(capture)
+        landed_status = capture["redirected_status_code"]
+        if request.url.path == "/md" and 500 <= exc.status_code < 600 and landed_status in (401, 403):
+            headers = {**(headers or {}), "Crawl4AI-Target-Denial": str(landed_status)}
     return JSONResponse(
         payload,
         status_code=exc.status_code,
-        headers=getattr(exc, "headers", None),
+        headers=headers,
     )
 
 
