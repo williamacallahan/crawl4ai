@@ -664,7 +664,15 @@ async def clone_runtime_state(
 
 
 
-class _CDPConnectionCache:
+class _CDPConnectionLoopState(type):
+    """Exposes the running event loop's cache as ``_CDPConnectionCache._cache``."""
+
+    @property
+    def _cache(cls) -> Dict[str, Tuple]:
+        return cls._loop_state()[0]
+
+
+class _CDPConnectionCache(metaclass=_CDPConnectionLoopState):
     """
     Class-level cache for Playwright + CDP browser connections.
 
@@ -672,19 +680,24 @@ class _CDPConnectionCache:
     BrowserManager instances connecting to the same cdp_url will share
     a single Playwright subprocess and CDP WebSocket. Reference-counted;
     the connection is closed when the last user releases it.
+
+    A Playwright driver is bound to the event loop that started it, so entries
+    and their lock belong to one loop: cdp_url -> (playwright, browser, ref_count).
     """
 
-    _cache: Dict[str, Tuple] = {}  # cdp_url -> (playwright, browser, ref_count)
-    _lock: Optional[asyncio.Lock] = None  # lazy-init to avoid event loop issues
-    _lock_loop: Optional[asyncio.AbstractEventLoop] = None
+    _states: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+
+    @classmethod
+    def _loop_state(cls) -> Tuple[Dict[str, Tuple], asyncio.Lock]:
+        loop = asyncio.get_running_loop()
+        state = cls._states.get(loop)
+        if state is None:
+            state = cls._states[loop] = ({}, asyncio.Lock())
+        return state
 
     @classmethod
     def _get_lock(cls) -> asyncio.Lock:
-        loop = asyncio.get_running_loop()
-        if cls._lock is None or cls._lock_loop is not loop:
-            cls._lock = asyncio.Lock()
-            cls._lock_loop = loop
-        return cls._lock
+        return cls._loop_state()[1]
 
     @classmethod
     async def acquire(cls, cdp_url: str, use_undetected: bool = False):
@@ -721,20 +734,19 @@ class _CDPConnectionCache:
             return pw, browser
 
     @classmethod
-    async def release(cls, cdp_url: str, browser=None):
+    async def release(cls, cdp_url: str, browser):
         """Decrement ref count; close connection when last user releases.
 
-        Pass the browser the caller acquired: if acquire() already replaced it
-        as stale, the cached entry belongs to newer users and must not be
-        touched (acquire() stopped the stale driver already).
+        ``browser`` is the one the caller acquired: if acquire() already
+        replaced it as stale, the cached entry belongs to newer users and must
+        not be touched (acquire() stopped the stale driver already).
         """
         async with cls._get_lock():
             if cdp_url not in cls._cache:
                 return
             pw, cached, count = cls._cache[cdp_url]
-            if browser is not None and cached is not browser:
+            if cached is not browser:
                 return
-            browser = cached
             if count <= 1:
                 try:
                     await browser.close()
@@ -820,6 +832,9 @@ class BrowserManager:
         self.managed_browser = None
         self.playwright = None
         self._using_cached_cdp = False
+        # Serializes this manager's shared-connection release so overlapping
+        # closes and a start rollback give back its one reference once.
+        self._cdp_release_lock = asyncio.Lock()
         self._launched_persistent = False  # True when using launch_persistent_context
         # True when self.default_context was created by this manager via
         # create_browser_context() (rather than reused from connect_over_cdp's
@@ -1044,7 +1059,7 @@ class BrowserManager:
             if self._using_cached_cdp:
                 # close() may fail before releasing our shared-cache reference.
                 try:
-                    await _CDPConnectionCache.release(self.config.cdp_url, self.browser)
+                    await self._release_cached_cdp()
                 except BaseException:
                     pass
                 self._using_cached_cdp = False
@@ -1059,17 +1074,27 @@ class BrowserManager:
             self.browser = None
             raise
 
+    async def _release_cached_cdp(self):
+        """Give back this manager's one shared-connection reference, once."""
+        async with self._cdp_release_lock:
+            if not self._using_cached_cdp:
+                return
+            if self.browser is not None:
+                await _CDPConnectionCache.release(self.config.cdp_url, self.browser)
+            self._using_cached_cdp = False
+
     async def _start_impl(self):
         if self.playwright is not None:
             await self.close()
 
         # Use cached CDP connection if enabled and cdp_url is set
         if self.config.cache_cdp_connection and self.config.cdp_url:
-            self._using_cached_cdp = True
             self.config.use_managed_browser = True
             self.playwright, self.browser = await _CDPConnectionCache.acquire(
                 self.config.cdp_url, self.use_undetected
             )
+            # Only after acquire() returns does this manager hold a reference.
+            self._using_cached_cdp = True
         else:
             self._using_cached_cdp = False
             if self.use_undetected:
@@ -2739,10 +2764,9 @@ class BrowserManager:
                 await self._close_contexts()
                 if self._default_context_owned and self.default_context is not None:
                     await self._close_context_quietly(self.default_context)
-                await _CDPConnectionCache.release(self.config.cdp_url, self.browser)
+                await self._release_cached_cdp()
                 self.browser = None
                 self.playwright = None
-                self._using_cached_cdp = False
                 self.default_context = None
                 self._default_context_owned = False
                 return
