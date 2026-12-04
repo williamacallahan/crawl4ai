@@ -5,7 +5,8 @@ from unittest.mock import AsyncMock
 import pytest
 
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig
-from crawl4ai.async_crawler_strategy import TargetNavigationError
+from crawl4ai.async_crawler_strategy import TargetNavigationError, RendererResourceLimitError
+from crawl4ai.browser_manager import RendererKill
 from crawl4ai.async_dispatcher import SemaphoreDispatcher
 from crawl4ai.async_webcrawler import async_db_manager
 from crawl4ai.cache_context import CacheMode
@@ -212,17 +213,20 @@ async def test_page_within_limit_is_not_flagged_under_truncate(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_block_check_reads_the_bounded_prefix(tmp_path, monkeypatch):
+@pytest.mark.parametrize("challenge", [False, True])
+async def test_block_check_uses_bounded_evidence_before_markdown_cut(tmp_path, monkeypatch, challenge):
     crawler = _crawler(tmp_path)
+    page = LONG_PARAGRAPH_PAGE + ("<title>Just a moment</title>" if challenge else "")
     monkeypatch.setattr(crawler.crawler_strategy, "crawl", AsyncMock(return_value=AsyncCrawlResponse(
-        html=LONG_PARAGRAPH_PAGE, response_headers={}, status_code=200,
+        html=page, response_headers={}, status_code=200,
     )))
 
     # A 60-byte prefix alone would classify as near-empty content.
     result = await crawler.arun("https://example.test/", _truncating(60, cache_mode=CacheMode.BYPASS), truncate_html=True)
 
-    assert result.success is False
-    assert "Blocked" in result.error_message
+    assert result.success is (not challenge), result.error_message
+    if challenge:
+        assert "Cloudflare interstitial" in result.error_message
     assert result.html_truncated is True
 
 
@@ -309,7 +313,8 @@ async def test_truncated_page_is_not_written_to_the_cache(tmp_path, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_failed_retry_keeps_the_first_attempts_own_metadata(tmp_path, monkeypatch):
+@pytest.mark.parametrize("partial", [False, True])
+async def test_failed_retry_keeps_the_first_attempts_own_metadata(tmp_path, monkeypatch, partial):
     crawler = _crawler(tmp_path)
     persist = AsyncMock()
     monkeypatch.setattr(async_db_manager, "aget_cached_url", AsyncMock(return_value=None))
@@ -318,7 +323,7 @@ async def test_failed_retry_keeps_the_first_attempts_own_metadata(tmp_path, monk
         AsyncCrawlResponse(html=LONG_PARAGRAPH_PAGE, response_headers={}, status_code=429),
         AsyncCrawlResponse(html="<p>" + "short ok page " * 10 + "</p>", response_headers={}, status_code=200),
     ]))
-    config = _truncating(256, cache_mode=CacheMode.ENABLED, max_retries=1)
+    config = _truncating(256 if partial else 8192, cache_mode=CacheMode.ENABLED, max_retries=1)
     real_scrape = config.scraping_strategy.ascrap
     calls = []
 
@@ -330,12 +335,12 @@ async def test_failed_retry_keeps_the_first_attempts_own_metadata(tmp_path, monk
 
     monkeypatch.setattr(config.scraping_strategy, "ascrap", scrape_once_then_fail)
 
-    result = await crawler.arun("https://example.test/", config, truncate_html=True)
+    result = await crawler.arun("https://example.test/", config, truncate_html=partial)
 
     assert len(calls) == 2
     assert result.success is False
-    assert result.html_truncated is True
-    assert result.html_original_bytes == len(LONG_PARAGRAPH_PAGE.encode("utf-8"))
+    assert result.html_truncated is partial
+    assert result.html_original_bytes == (len(LONG_PARAGRAPH_PAGE.encode("utf-8")) if partial else None)
     assert "429" in result.error_message
     persist.assert_not_awaited()
 
@@ -363,3 +368,17 @@ async def test_processing_failure_returns_markers_with_its_partial_capture(tmp_p
     assert not result.success
     assert "alpha" in result.html
     assert result.html_truncated and result.html_original_bytes == len(LONG_PARAGRAPH_PAGE)
+
+
+@pytest.mark.asyncio
+async def test_renderless_kill_does_not_publish_discarded_capture(tmp_path, monkeypatch):
+    crawler = _crawler(tmp_path)
+    kill = RendererResourceLimitError(RendererKill(10, "rss", 42, 1234, 900000000, 805306368))
+    monkeypatch.setattr(crawler.crawler_strategy, "crawl", AsyncMock(side_effect=[
+        AsyncCrawlResponse(html=LONG_PARAGRAPH_PAGE, response_headers={}, status_code=429), kill,
+    ]))
+    cfg = _truncating(256, cache_mode=CacheMode.DISABLED, max_retries=1)
+    result = await crawler.arun("https://example.test/", cfg, truncate_html=True)
+    assert not result.success and "renderer_memory_limit" in result.error_message
+    assert result.html == "" and result.status_code is None
+    assert not result.html_truncated and result.html_original_bytes is None

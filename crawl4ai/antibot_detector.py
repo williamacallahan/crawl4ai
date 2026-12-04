@@ -22,6 +22,8 @@ from typing import Optional, Tuple
 from lxml import etree, html as lxml_html
 
 
+BLOCK_EVIDENCE_CHARS = 500_000
+
 _CF_CHALLENGE_OPTIONS_RE = re.compile(r"window\._cf_chl_opt\s*=", re.IGNORECASE)
 _CF_INTERSTITIAL_TITLE_RE = re.compile(r"<title>\s*Just\s+a\s+moment", re.IGNORECASE)
 _FASTLY_CHALLENGE_SCRIPT_RE = re.compile(
@@ -344,9 +346,9 @@ def is_blocked(
 
     # Fastly's HTTP 200 interstitial can exceed both size-based tiers. Require
     # its actual title AND challenge script, not article text or quoted markup.
-    if _FASTLY_CHALLENGE_SCRIPT_RE.search(html[:500000]):
+    if _FASTLY_CHALLENGE_SCRIPT_RE.search(html[:BLOCK_EVIDENCE_CHARS]):
         try:
-            document = lxml_html.document_fromstring(html[:500000])
+            document = lxml_html.document_fromstring(html[:BLOCK_EVIDENCE_CHARS])
             title = document.find(".//title")
             if (
                 title is not None
@@ -372,7 +374,7 @@ def is_blocked(
 
     # Large-page deep scan: strip scripts/styles and re-check tier 1
     if html_len > 15000:
-        _stripped_for_t1 = _SCRIPT_BLOCK_RE.sub('', html[:500000])
+        _stripped_for_t1 = _SCRIPT_BLOCK_RE.sub('', html[:BLOCK_EVIDENCE_CHARS])
         _stripped_for_t1 = _STYLE_TAG_RE.sub('', _stripped_for_t1)
         _deep_snippet = _stripped_for_t1[:30000]
         for pattern, reason in _TIER1_PATTERNS:
@@ -386,7 +388,7 @@ def is_blocked(
     # KPSDK.scriptStart) are deliberately excluded so legitimate large 200
     # pages on PerimeterX/DataDome/Kasada-protected sites keep their existing
     # false-positive guard.
-    for _blk in _SCRIPT_BLOCK_RE.finditer(html[:500000]):
+    for _blk in _SCRIPT_BLOCK_RE.finditer(html[:BLOCK_EVIDENCE_CHARS]):
         _blob = _blk.group(0)
         if (
             _PX_CAPTCHA_RE.search(_blob)
@@ -408,7 +410,7 @@ def is_blocked(
         # actual content (Reddit hides it under 180KB of inline CSS).
         # Check tier 2 patterns regardless of page size.
         if html_len > _TIER2_MAX_SIZE:
-            _stripped = _SCRIPT_BLOCK_RE.sub('', html[:500000])
+            _stripped = _SCRIPT_BLOCK_RE.sub('', html[:BLOCK_EVIDENCE_CHARS])
             _stripped = _STYLE_TAG_RE.sub('', _stripped)
             _check_snippet = _stripped[:30000]
         else:

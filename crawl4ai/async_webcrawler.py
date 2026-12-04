@@ -57,7 +57,7 @@ from .utils import (
     join_base_href,
 )
 from .cache_validator import CacheValidator, CacheValidationResult
-from .antibot_detector import is_blocked
+from .antibot_detector import BLOCK_EVIDENCE_CHARS, is_blocked
 
 
 def _default_dispatcher(config: CrawlerRunConfig) -> MemoryAdaptiveDispatcher:
@@ -509,14 +509,17 @@ class AsyncWebCrawler:
                                     async_response = await self.crawler_strategy.crawl(
                                         url, config=config)
 
-                                    async_response.html, original_bytes, oversized = await self._bound_html(
+                                    bounded_html, original_bytes, oversized = await self._bound_html(
                                         url, async_response.html, config, async_response, truncate_html)
                                     if oversized is not None:
                                         return CrawlResultContainer(oversized)
                                     if original_bytes is not None:
-                                        # The browser's delayed getter closes over the full capture.
+                                        # The markdown cut can remove a challenge script or make an
+                                        # article look empty. Inspect the detector's own bounded window.
+                                        evidence = async_response.html[:BLOCK_EVIDENCE_CHARS]
+                                        async_response.html = bounded_html
                                         async_response.get_delayed_content = None
-                                    html = sanitize_input_encode(async_response.html)
+                                    html = sanitize_input_encode(bounded_html)
                                     screenshot_data = async_response.screenshot
                                     pdf_data = async_response.pdf_data
                                     js_execution_result = async_response.js_execution_result
@@ -526,7 +529,9 @@ class AsyncWebCrawler:
                                         _block_reason = ""
                                     else:
                                         _blocked, _block_reason = is_blocked(
-                                            async_response.status_code, html)
+                                            async_response.status_code, evidence if original_bytes is not None else html)
+                                    if original_bytes is not None:
+                                        del evidence
                                     _target_outcome = _blocked
                                     _block_reason_for_result = _block_reason
 
@@ -571,10 +576,8 @@ class AsyncWebCrawler:
                                     crawl_result.cache_status = "miss"
 
                                     crawl_result.html_original_bytes = original_bytes
-                                    if truncate_html:
-                                        # A later attempt can throw after classification. Its verdict
-                                        # must not be paired with this successfully processed excerpt.
-                                        selected_verdict = _blocked, _block_reason, async_response.placeholder_html
+                                    # A later attempt can throw before it produces a replacement result.
+                                    selected_verdict = _blocked, _block_reason, async_response.placeholder_html
 
                                     _crawl_stats["proxies_used"].append({
                                         "proxy": _proxy.server if _proxy else None,
@@ -604,7 +607,8 @@ class AsyncWebCrawler:
                                         # but allow the configured fallback below.
                                         _resource_limit_error = _crawl_err
                                         _block_reason = str(_crawl_err)
-                                        crawl_result = None
+                                        crawl_result = async_response = selected_verdict = None
+                                        html, original_bytes = "", None
                                         break
                                     if not _target_outcome:
                                         self.logger.error_status(
@@ -642,8 +646,7 @@ class AsyncWebCrawler:
                         _needs_fallback = (
                             crawl_result is None and not _tls_refusal  # All proxies threw exceptions
                         ) or (
-                            crawl_result is not None
-                            and is_blocked(crawl_result.status_code, crawl_result.html or "")[0]
+                            selected_verdict is not None and selected_verdict[0]
                         )
                         if _needs_fallback:
                             self.logger.warning(
