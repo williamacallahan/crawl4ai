@@ -106,6 +106,21 @@ async def test_current_cache_is_still_served(tmp_path):
     assert await _seed(seeder) == ["https://example.com/cached"]
 
 
+@pytest.mark.asyncio
+async def test_undecodable_gzip_root_is_logged_once_and_common_crawl_still_runs(tmp_path, monkeypatch):
+    seeder = _seeder(tmp_path, {ROOT: b"\x1f\x8b" + b"not a gzip stream"})
+    logged = []
+    monkeypatch.setattr(seeder, "_log", lambda level, message, **kw: logged.append((level, message)))
+
+    async def common_crawl(domain, pattern, force):
+        yield "https://example.com/from-cc"
+
+    monkeypatch.setattr(seeder, "_from_cc", common_crawl)
+
+    assert await _seed(seeder, "sitemap+cc") == ["https://example.com/from-cc"]
+    assert [m for lvl, m in logged if "decode" in m] == ["Cannot decode gzipped sitemap {url}: {error}"]
+
+
 CHILD = "https://example.com/posts.xml.gz"
 
 
