@@ -1,6 +1,5 @@
 import asyncio
 import json
-from pathlib import Path
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from threading import Thread
@@ -12,7 +11,7 @@ from crawl4ai import AsyncWebCrawler, CacheMode, CrawlerRunConfig, extraction_st
 from crawl4ai.async_configs import LLMConfig
 from crawl4ai.async_crawler_strategy import AsyncHTTPCrawlerStrategy
 from crawl4ai.async_database import async_db_manager
-from crawl4ai.extraction_strategy import LLMExtractionStrategy
+from crawl4ai.extraction_strategy import LLMExtractionStrategy, _LLMExtractionError
 from crawl4ai.markdown_generation_strategy import CustomHTML2Text
 
 
@@ -258,7 +257,69 @@ def test_empty_llm_content_is_retried_instead_of_replayed(site, cache, monkeypat
     asyncio.run(run())
 
 
-def test_llm_error_blocks_all_use_the_marker():
-    # A plain {"error": True, ...} dict would be cached as a success (#2520).
-    source = Path(extraction_strategy.__file__).read_text(encoding="utf-8")
-    assert '"error": True' not in source
+def test_prefetch_result_is_not_cached_as_a_page(site, cache):
+    """Prefetch returns links only; a stored empty page must not answer a normal crawl."""
+
+    async def run():
+        await async_db_manager.ainit_db()
+        await async_db_manager.update_db_schema()
+        try:
+            async with AsyncWebCrawler(
+                crawler_strategy=AsyncHTTPCrawlerStrategy(), verbose=False
+            ) as crawler:
+                await crawl(crawler, site, prefetch=True)
+                full = await crawl(crawler, site)
+                assert full.cache_status == "miss"
+                assert "A real page" in full.markdown
+        finally:
+            await async_db_manager.cleanup()
+
+    asyncio.run(run())
+
+
+def _llm_strategy(**kwargs):
+    return LLMExtractionStrategy(
+        llm_config=LLMConfig(
+            provider="openai/unused", api_token="test-token", base_url="http://127.0.0.1:9"
+        ),
+        **kwargs,
+    )
+
+
+def _reply(content):
+    return SimpleNamespace(
+        usage=SimpleNamespace(
+            completion_tokens=1, prompt_tokens=2, total_tokens=3,
+            completion_tokens_details=None, prompt_tokens_details=None,
+        ),
+        choices=[SimpleNamespace(message=SimpleNamespace(content=content), finish_reason="stop")],
+    )
+
+
+UNUSABLE_REPLIES = {"prose": "Sorry, I cannot do that.", "truncated": '[{"answer": "ok'}
+
+
+@pytest.mark.parametrize("content", UNUSABLE_REPLIES.values(), ids=UNUSABLE_REPLIES.keys())
+def test_sync_extraction_marks_an_undecodable_reply_as_a_failure(monkeypatch, content):
+    monkeypatch.setattr(
+        extraction_strategy, "perform_completion_with_backoff", lambda *a, **k: _reply(content)
+    )
+    blocks = _llm_strategy(force_json_response=True).extract("http://x/", 0, "<p>hi</p>")
+    assert blocks and all(isinstance(block, _LLMExtractionError) for block in blocks)
+
+
+@pytest.mark.parametrize("content", UNUSABLE_REPLIES.values(), ids=UNUSABLE_REPLIES.keys())
+def test_async_extraction_marks_an_undecodable_reply_as_a_failure(monkeypatch, content):
+    async def completion(*args, **kwargs):
+        return _reply(content)
+
+    monkeypatch.setattr(utils, "aperform_completion_with_backoff", completion)
+    blocks = asyncio.run(_llm_strategy(force_json_response=True).aextract("http://x/", 0, "<p>hi</p>"))
+    assert blocks and all(isinstance(block, _LLMExtractionError) for block in blocks)
+
+
+def test_an_explicit_empty_json_list_is_a_valid_answer(monkeypatch):
+    monkeypatch.setattr(
+        extraction_strategy, "perform_completion_with_backoff", lambda *a, **k: _reply("[]")
+    )
+    assert _llm_strategy(force_json_response=True).extract("http://x/", 0, "<p>hi</p>") == []

@@ -26,3 +26,4 @@ def test_document_relative_base_href_is_resolved_against_the_page():
 
 def test_no_base_href_still_resolves_against_the_page():
     assert _internal_hrefs("") == ["https://example.com/app/page.html"]
+

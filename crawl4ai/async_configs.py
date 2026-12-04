@@ -807,6 +807,13 @@ def from_serializable_dict(data: Any, provenance: "Provenance" = None) -> Any:
         if cls is not None:
             # Handle Enum
             if issubclass(cls, Enum):
+                if provenance == Provenance.UNTRUSTED:
+                    try:
+                        return cls(data["params"])
+                    except ValueError as error:
+                        raise UntrustedConfigError(
+                            f"invalid value for untrusted type '{type_name}'"
+                        ) from error
                 return cls(data["params"])
 
             if "params" in data:

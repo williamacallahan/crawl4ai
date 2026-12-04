@@ -140,6 +140,7 @@ class HTML2Text(html.parser.HTMLParser):
         # Stack of abbreviations to write later
         self.abbr_list: Dict[str, str] = {}
         self.baseurl = baseurl
+        self._base_applied = False
         self.stressed = False
         self.preceding_stressed = False
         self.preceding_data = ""
@@ -320,8 +321,13 @@ class HTML2Text(html.parser.HTMLParser):
         # Handle <base> tag to update base URL for relative links
         if tag == "base" and start:
             href = attrs.get("href")
-            if href:
-                self.baseurl = urlparse.urljoin(self.baseurl, href)
+            # Only the first <base> counts, and an unusable one is ignored.
+            if href and not self._base_applied:
+                self._base_applied = True
+                try:
+                    self.baseurl = urlparse.urljoin(self.baseurl, href)
+                except ValueError:
+                    pass
 
         # first thing inside the anchor tag is another tag
         # that produces some output
