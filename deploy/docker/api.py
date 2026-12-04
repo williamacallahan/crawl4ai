@@ -309,6 +309,9 @@ def apply_server_crawler_defaults(loaded_config, request_config, config):
     loaded_config.verbose = False
     limits = CrawlResourceSettings.from_config(config)
     loaded_config.max_iframes = min(loaded_config.max_iframes, limits.max_iframes)
+    server_html_limit = config["crawler"]["base_config"].get("max_html_bytes")
+    if server_html_limit is not None:
+        loaded_config.max_html_bytes = min(loaded_config.max_html_bytes, server_html_limit)
     loaded_config.page_termination_timeout = min(
         loaded_config.page_termination_timeout, limits.page_termination_timeout
     )

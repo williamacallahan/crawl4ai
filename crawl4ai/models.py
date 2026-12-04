@@ -131,6 +131,9 @@ class CrawlResult(BaseModel):
     head_fingerprint: Optional[str] = None
     cached_at: Optional[float] = None
     cache_status: Optional[str] = None  # "hit", "hit_validated", "hit_fallback", "miss"
+    # Set when oversize_policy="truncate" cut the HTML to max_html_bytes
+    html_truncated: bool = False
+    html_original_bytes: Optional[int] = None
     # Anti-bot retry/proxy usage stats
     crawl_stats: Optional[Dict[str, Any]] = None
 
