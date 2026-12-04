@@ -73,3 +73,22 @@ def test_end_anchor_rules_apply_to_the_exact_end(path, expected, tmp_path):
 @pytest.mark.parametrize("path, expected", [("/", True), ("/page", False)])
 def test_end_anchor_without_wildcard(path, expected, tmp_path):
     assert _can_fetch("User-agent: *\nAllow: /$\nDisallow: /\n", path, tmp_path) is expected
+
+
+@pytest.mark.parametrize(
+    "rule, path, expected",
+    [
+        ("Disallow: /price%24", "/price", True),
+        ("Disallow: /price%24", "/price$", False),
+        ("Disallow: /price%24", "/price%24", False),
+        ("Disallow: /*/price%24", "/shop/price", True),
+        ("Disallow: /2%2A2", "/2x2", True),
+        ("Disallow: /2%2A2", "/2*2", False),
+        ("Disallow: /2%2a2", "/2*2/more", False),
+        ("Disallow: /*/2%2a2$", "/calc/2*2", False),
+        ("Disallow: /*/2%2a2$", "/calc/2x2", True),
+    ],
+)
+def test_percent_encoded_specials_stay_literal(rule, path, expected, tmp_path):
+    """An encoded %24 or %2A names a literal '$' or '*' (upstream d59718d5)."""
+    assert _can_fetch(f"User-agent: *\n{rule}\n", path, tmp_path) is expected
