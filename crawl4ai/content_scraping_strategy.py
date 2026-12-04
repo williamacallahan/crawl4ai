@@ -1,5 +1,4 @@
 import re
-from urllib.parse import urljoin
 from itertools import chain
 from abc import ABC, abstractmethod
 from typing import Dict, Any, Optional
@@ -20,6 +19,7 @@ from .utils import (
     extract_page_context,
     calculate_link_intrinsic_score,
     unwrap_orphaned_noscript,
+    join_base_href,
 )
 from lxml import etree
 from lxml import html as lhtml
@@ -180,7 +180,7 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
                 if base_href:
                     # <base href> may be relative to the page URL; resolve it so
                     # links stay absolute, like the no-<base> path.
-                    url = urljoin(url, base_href)
+                    url = join_base_href(url, base_href)
         except Exception as e:
             self._log("error", f"Error extracting base URL: {str(e)}", "SCRAPE")
             pass

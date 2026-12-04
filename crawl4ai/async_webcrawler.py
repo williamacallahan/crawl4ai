@@ -1,7 +1,6 @@
 from .__version__ import __version__ as crawl4ai_version
 import os
 import re
-from urllib.parse import urljoin
 import sys
 import time
 from pathlib import Path
@@ -53,6 +52,8 @@ from .utils import (
     RobotsParser,
     preprocess_html_for_schema,
     compute_head_fingerprint,
+    first_base_href,
+    join_base_href,
 )
 from .cache_validator import CacheValidator, CacheValidationResult
 from .antibot_detector import is_blocked
@@ -1054,11 +1055,11 @@ class AsyncWebCrawler:
         # Extract <base href> from raw HTML before it gets stripped by cleaning.
         # This ensures relative URLs resolve correctly even with cleaned_html.
         base_url = params.get("base_url") or params.get("redirected_url") or url
-        base_tag_match = re.search(r'<base\s[^>]*href\s*=\s*["\']([^"\']+)["\']', html, re.IGNORECASE)
+        base_href = first_base_href(html)
         # Skip it when the markdown input still has the tag: html2text applies
         # it itself, and applying a relative <base> twice doubles its path.
-        if base_tag_match and not re.search(r'<base\s', markdown_input_html, re.IGNORECASE):
-            base_url = urljoin(base_url, base_tag_match.group(1))
+        if base_href and first_base_href(markdown_input_html) is None:
+            base_url = join_base_href(base_url, base_href)
 
         markdown_result: MarkdownGenerationResult = await self._run_content_processing(
             asyncio.to_thread, markdown_generator.generate_markdown,

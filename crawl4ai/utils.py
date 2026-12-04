@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from bs4 import BeautifulSoup, Comment, element, Tag, NavigableString
 import json
 import html
+from html import parser as html_parser
 import lxml
 import re
 import os
@@ -315,6 +316,41 @@ class VersionManager:
         """Mark the one-time blob->hash migration as complete."""
         self.home_dir.mkdir(parents=True, exist_ok=True)
         self.migration_marker.write_text("done")
+
+
+class _FirstBaseHref(html_parser.HTMLParser):
+    """Collect the href of the first <base> tag, quoted or not."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.href = None
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "base" and self.href is None:
+            href = dict(attrs).get("href")
+            if href and href.strip():
+                self.href = href.strip()
+
+
+def first_base_href(document: str) -> Optional[str]:
+    """Return the href of the document's first <base> tag, or None."""
+    parser = _FirstBaseHref()
+    try:
+        parser.feed(document)
+        parser.close()
+    except Exception:
+        pass
+    return parser.href
+
+
+def join_base_href(page_url: str, base_href: Optional[str]) -> str:
+    """Resolve a <base href> against the page URL; an unusable one keeps the page URL."""
+    if not base_href:
+        return page_url
+    try:
+        return urljoin(page_url, base_href)
+    except ValueError:
+        return page_url
 
 
 def _preserve_bare_query(rules_text: str) -> str:
