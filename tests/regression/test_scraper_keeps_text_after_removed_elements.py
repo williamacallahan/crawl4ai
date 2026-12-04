@@ -96,3 +96,16 @@ def test_process_element_keeps_tail(strategy, removed, options):
     out = lhtml.tostring(root, encoding="unicode")
     assert "Before  after it." in out
     assert "GONE" not in out
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ("<p>Before <b>bold</b> after it.</p>", "Before <span>bold</span> after it."),
+        ("<p><b>Bold</b><style>.x{}</style> then text.</p>", "<span>Bold</span> then text."),
+    ],
+    ids=["tail_of_replaced_element", "tail_moved_onto_replaced_previous_sibling"],
+)
+def test_only_text_keeps_text_after_replaced_element(strategy, body, expected):
+    result = strategy._scrap(URL, f"<html><body><article>{body}</article></body></html>", only_text=True)
+    assert expected in result["cleaned_html"]

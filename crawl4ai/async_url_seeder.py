@@ -17,6 +17,7 @@ from __future__ import annotations
 import aiofiles
 import asyncio
 import gzip
+import zlib
 import hashlib
 import io
 import json
@@ -124,6 +125,17 @@ class _QpsLimiter:
         return False
 
 
+GZIP_DECODE_ERRORS = (OSError, EOFError, zlib.error)
+
+
+def _sitemap_xml(content: bytes) -> bytes:
+    """Return sitemap XML, gunzipping a body that starts with the gzip magic bytes.
+
+    Raises one of GZIP_DECODE_ERRORS for a body that claims to be gzip but is not.
+    """
+    return gzip.decompress(content) if content[:2] == b"\x1f\x8b" else content
+
+
 def _parse_sitemap_lastmod(xml_content: bytes) -> Optional[str]:
     """Extract the most recent lastmod from sitemap XML."""
     try:
@@ -175,7 +187,8 @@ def _is_cache_valid(
         # Check lastmod
         if validate_lastmod and current_lastmod:
             cached_lastmod = data.get("sitemap_lastmod")
-            if cached_lastmod and current_lastmod > cached_lastmod:
+            # An entry stored without a timestamp cannot prove it is current.
+            if not cached_lastmod or current_lastmod > cached_lastmod:
                 return False
 
         # Check URL count (sanity check - if 0, likely corrupted)
@@ -1007,6 +1020,7 @@ class AsyncUrlSeeder:
         sitemap_url = None
         sitemap_lastmod = None
         sitemap_content = None
+        sitemap_unreadable = False
 
         schemes = ('https', 'http')
         for scheme in schemes:
@@ -1019,8 +1033,12 @@ class AsyncUrlSeeder:
                     try:
                         r = await self.client.get(sitemap_url, timeout=15, follow_redirects=True)
                         if 200 <= r.status_code < 300:
-                            sitemap_content = r.content
+                            sitemap_content = _sitemap_xml(r.content)
                             sitemap_lastmod = _parse_sitemap_lastmod(sitemap_content)
+                    except GZIP_DECODE_ERRORS as e:
+                        sitemap_unreadable = True
+                        self._log("warning", "Cannot decode gzipped sitemap {url}: {error}",
+                                  params={"url": sitemap_url, "error": str(e)}, tag="URL_SEED")
                     except Exception:
                         pass
                     break
@@ -1053,7 +1071,7 @@ class AsyncUrlSeeder:
                     discovered_urls.append(u)
                     if _match(u, pattern):
                         yield u
-        elif sitemap_url:
+        elif sitemap_url and not sitemap_unreadable:
             # We have a sitemap URL but no content (fetch failed earlier), try again
             self._log("info", "Found sitemap at {url}", params={"url": sitemap_url}, tag="URL_SEED")
             async with aclosing(self._iter_sitemap(sitemap_url)) as stream:
@@ -1092,8 +1110,8 @@ class AsyncUrlSeeder:
                       params={"count": len(discovered_urls), "d": domain}, tag="URL_SEED")
 
     async def _iter_sitemap_content(self, url: str, content: bytes):
-        """Parse sitemap from already-fetched content."""
-        data = gzip.decompress(content) if content[:2] == b"\x1f\x8b" else content
+        """Parse sitemap XML that the caller already fetched and gunzipped."""
+        data = content
         base_url = url
 
         def _normalize_loc(raw: Optional[str]) -> Optional[str]:
@@ -1223,7 +1241,12 @@ class AsyncUrlSeeder:
                       params={"url": url, "error": str(e)}, tag="URL_SEED")
             return
 
-        data = gzip.decompress(r.content) if r.content[:2] == b"\x1f\x8b" else r.content
+        try:
+            data = _sitemap_xml(r.content)
+        except GZIP_DECODE_ERRORS as e:
+            self._log("warning", "Cannot decode gzipped sitemap {url}: {error}",
+                      params={"url": url, "error": str(e)}, tag="URL_SEED")
+            return
         base_url = str(r.url)
 
         def _on_allowed_host(candidate: str) -> bool:
