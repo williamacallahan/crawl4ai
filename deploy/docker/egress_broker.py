@@ -28,6 +28,7 @@ import asyncio
 import ipaddress
 import os
 import socket
+import unicodedata
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
@@ -44,6 +45,48 @@ _BLOCKED_HOSTNAMES = {
     "localhost", "metadata.google.internal", "metadata",
     "kubernetes.default", "kubernetes.default.svc",
 }
+
+
+def _listed(value: str) -> list[str]:
+    return [item.strip() for item in value.split(",") if item.strip()]
+
+
+def parse_host_suffixes(value: str) -> tuple[str, ...]:
+    """Comma-separated zone names, lowercased, without surrounding dots."""
+    return tuple(item.strip(".").lower() for item in _listed(value) if item.strip("."))
+
+
+# Operator refusals, set at deploy. A host whose access control trusts this
+# server's egress address resolves to a global address, so the is_global rule
+# admits it; the operator names such zones, and any networks it owns, here.
+# A malformed network fails startup instead of silently refusing nothing.
+_BLOCKED_HOST_SUFFIXES = parse_host_suffixes(os.environ.get("CRAWL4AI_BLOCKED_HOST_SUFFIXES", ""))
+_BLOCKED_NETWORKS = tuple(
+    ipaddress.ip_network(item, strict=False)
+    for item in _listed(os.environ.get("CRAWL4AI_BLOCKED_NETWORKS", ""))
+)
+
+
+def _ascii_host(host: str) -> str:
+    """The name the resolver and the browser will use: IDNA folds fullwidth
+    letters and the ideographic dots onto their ASCII forms."""
+    folded = unicodedata.normalize("NFKC", host).lower()
+    try:
+        folded = folded.encode("idna").decode("ascii")
+    except UnicodeError:
+        folded = folded.replace("。", ".").replace("｡", ".")
+    return folded.rstrip(".")
+
+
+def in_operator_zone(host: str) -> bool:
+    """True for a name inside a zone the operator refuses, whatever it resolves to."""
+    low = _ascii_host(host)
+    return any(low == suffix or low.endswith("." + suffix) for suffix in _BLOCKED_HOST_SUFFIXES)
+
+
+def _is_internal_name(host: str) -> bool:
+    low = _ascii_host(host)
+    return low in _BLOCKED_HOSTNAMES or low.startswith("host.docker.internal")
 
 
 class EgressBlocked(Exception):
@@ -96,7 +139,10 @@ def is_forbidden_ip(ip_str: str) -> bool:
         ip = ipaddress.ip_address(ip_str)
     except ValueError:
         return True
-    return any(not form.is_global for form in _embedded_v4_forms(ip))
+    return any(
+        not form.is_global or any(form in network for network in _BLOCKED_NETWORKS)
+        for form in _embedded_v4_forms(ip)
+    )
 
 
 def _resolve(host: str, port: int):
@@ -110,12 +156,12 @@ def _resolve(host: str, port: int):
 
 def assert_host_allowed(host: str, port: int = 0) -> None:
     """Resolve `host` and reject if ANY answer is non-global. Opaque on failure."""
+    # The internal-address escape hatch never opens an operator-refused zone.
+    if host and in_operator_zone(host):
+        raise EgressBlocked()
     if ALLOW_INTERNAL:
         return
-    if not host:
-        raise EgressBlocked()
-    low = host.lower()
-    if low in _BLOCKED_HOSTNAMES or low.startswith("host.docker.internal"):
+    if not host or _is_internal_name(host):
         raise EgressBlocked()
     for *_, sockaddr in _resolve(host, port):
         if is_forbidden_ip(sockaddr[0]):
@@ -137,13 +183,16 @@ def resolve_and_pin(url: str) -> PinnedTarget:
         raise EgressBlocked()
     port = parsed.port or (443 if scheme == "https" else 80)
 
+    # The internal-address escape hatch never opens an operator-refused zone.
+    if in_operator_zone(host):
+        raise EgressBlocked()
+
     if ALLOW_INTERNAL:
         # Still resolve so we can pin, but skip the global check.
         answers = _resolve(host, port)
         return PinnedTarget(scheme, host, port, answers[0][4][0])
 
-    low = host.lower()
-    if low in _BLOCKED_HOSTNAMES or low.startswith("host.docker.internal"):
+    if _is_internal_name(host):
         raise EgressBlocked()
 
     answers = _resolve(host, port)

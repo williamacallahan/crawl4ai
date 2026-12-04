@@ -86,6 +86,78 @@ class TestResolveAndPin:
             resolve_and_pin("http://mixed.example/")
 
 
+class TestOperatorRefusals:
+    """Zones and networks the operator names are refused although they resolve
+    to global addresses (a control plane that trusts this server's egress)."""
+
+    @pytest.fixture
+    def refused_zone(self, monkeypatch):
+        import egress_broker
+        monkeypatch.setattr(egress_broker, "_BLOCKED_HOST_SUFFIXES", ("internal.example",))
+
+        def no_lookup(*args, **kwargs):
+            raise AssertionError("a refused zone must not be resolved")
+
+        monkeypatch.setattr(socket, "getaddrinfo", no_lookup)
+
+    @pytest.mark.parametrize("url", [
+        "https://app.internal.example/",
+        "https://INTERNAL.example./login",
+        "http://internal.example:8080/",
+        "https://deep.app.internal.example/x?y=1",
+        "https://app.ｉｎｔｅｒｎａｌ.example/",       # fullwidth letters fold to ASCII
+        "https://app.internal。example/",          # ideographic dot is a label separator
+    ])
+    def test_zone_refused_without_resolving(self, refused_zone, url):
+        with pytest.raises(EgressBlocked) as refusal:
+            resolve_and_pin(url)
+        assert refusal.value.reason == "URL blocked"
+
+    def test_zone_refused_for_redirects_and_bare_hosts(self, refused_zone):
+        from egress_broker import assert_host_allowed
+        with pytest.raises(EgressBlocked):
+            check_redirect("https://app.internal.example/after-redirect")
+        with pytest.raises(EgressBlocked):
+            assert_host_allowed("app.internal.example", 443)
+
+    def test_escape_hatch_keeps_zone_refused(self, refused_zone, monkeypatch):
+        import egress_broker
+        monkeypatch.setattr(egress_broker, "ALLOW_INTERNAL", True)
+        with pytest.raises(EgressBlocked):
+            resolve_and_pin("https://app.internal.example/")
+        with pytest.raises(EgressBlocked):
+            egress_broker.assert_host_allowed("app.internal.example", 443)
+
+    def test_lookalike_name_outside_zone_is_pinned(self, offline_dns, monkeypatch):
+        import egress_broker
+        monkeypatch.setattr(egress_broker, "_BLOCKED_HOST_SUFFIXES", ("internal.example",))
+        for host in ("notinternal.example", "internal.example.org"):
+            offline_dns.set(host, "93.184.216.34")
+            assert resolve_and_pin(f"https://{host}/").ip == "93.184.216.34"
+
+    def test_operator_network_refused(self, offline_dns, monkeypatch):
+        import ipaddress
+
+        import egress_broker
+        monkeypatch.setattr(
+            egress_broker, "_BLOCKED_NETWORKS",
+            (ipaddress.ip_network("93.184.216.32/28"), ipaddress.ip_network("2606:2800:220::/48")),
+        )
+        offline_dns.set("legacy-name.example", "93.184.216.34")
+        with pytest.raises(EgressBlocked):
+            resolve_and_pin("https://legacy-name.example/")
+        with pytest.raises(EgressBlocked):
+            resolve_and_pin("https://93.184.216.40/")
+        assert is_forbidden_ip("2606:2800:220:1::1") is True
+        assert is_forbidden_ip("::ffff:93.184.216.34") is True
+        offline_dns.set("neighbor.example", "93.184.216.50")
+        assert resolve_and_pin("https://neighbor.example/").ip == "93.184.216.50"
+
+    def test_suffix_setting_is_normalized(self):
+        from egress_broker import parse_host_suffixes
+        assert parse_host_suffixes(" .Internal.Example., ,ops.test ,.") == ("internal.example", "ops.test")
+
+
 class TestDnsRebinding:
     def test_pins_first_answer_never_reresolves_internal(self, rebinding_dns):
         r = rebinding_dns("rebind.example", "93.184.216.34", "169.254.169.254")
