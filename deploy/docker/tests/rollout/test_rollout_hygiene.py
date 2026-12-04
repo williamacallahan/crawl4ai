@@ -47,6 +47,8 @@ def test_no_rollout_subcommand_is_usage_error():
         ("deploy", "CRAWL4AI_REDIS_NODE", " "),
         ("deploy", "CRAWL4AI_REDIS_SERVICE", None),
         ("deploy", "CRAWL4AI_HEALTH_URLS", None),
+        ("deploy", "CRAWL4AI_HEALTH_URLS", "https://crawler.example/health"),
+        ("deploy", "CRAWL4AI_HEALTH_URLS", "https://crawler.example/health,https://crawler.example/health"),
         ("monitor", "CRAWL4AI_HEALTH_URLS", "https://crawler.example/health,"),
         ("evidence", "CRAWL4AI_HEALTH_URLS", ""),
     ],

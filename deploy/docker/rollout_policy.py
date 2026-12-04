@@ -102,8 +102,10 @@ def llm_base_url() -> str:
 
 def health_urls() -> tuple[str, ...]:
     urls = tuple(url.strip() for url in os.environ.get("CRAWL4AI_HEALTH_URLS", "").split(","))
-    if not all(urls):
-        raise ValueError("CRAWL4AI_HEALTH_URLS must contain comma-separated health URLs")
+    if not all(urls) or len(set(urls)) < 2:
+        raise ValueError(
+            "CRAWL4AI_HEALTH_URLS must contain at least two distinct comma-separated health URLs"
+        )
     return urls
 
 

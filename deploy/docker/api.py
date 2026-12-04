@@ -442,8 +442,8 @@ def markdown_capture(result: CrawlResult) -> dict:
         "html", "status_code", "redirected_url", "redirected_status_code",
     })
     capture.update(
-        html_truncated=getattr(result, "html_truncated", False),
-        html_original_bytes=getattr(result, "html_original_bytes", None),
+        html_truncated=result.html_truncated,
+        html_original_bytes=result.html_original_bytes,
     )
     if result.url.startswith(("raw:", "raw://")):
         capture.update(status_code=None, redirected_url=None, redirected_status_code=None)
@@ -459,8 +459,8 @@ class MarkdownFailure(HTTPException):
         super().__init__(status_code=error.status_code, detail=error.detail, headers=error.headers)
         self.correlation_id = error.detail.correlation_id if isinstance(error.detail, CorrelatedError) else None
         self.result = result
-        original_bytes = getattr(result, "html_original_bytes", None)
-        if getattr(result, "html_truncated", False) and original_bytes is not None:
+        original_bytes = result.html_original_bytes
+        if result.html_truncated and original_bytes is not None:
             self.headers = {**(self.headers or {}), "X-Crawl4ai-Html-Truncated": str(original_bytes)}
 
 
