@@ -186,7 +186,8 @@ async def test_large_crawl_serialization_keeps_heartbeat(server_module, monkeypa
 @pytest.mark.parametrize("path,payload", [
     ("/crawl/stream", {}), ("/crawl", {"crawler_config": {"stream": True}}),
 ])
-async def test_ndjson_arrives_before_next_result(server_module, monkeypatch, path, payload):
+@pytest.mark.parametrize("fields", [None, ["url"]])
+async def test_ndjson_arrives_before_next_result(server_module, monkeypatch, path, payload, fields):
     # ASGI send observes actual chunks; httpx ASGITransport buffers streams.
     next_result = asyncio.Event()
     first_line = asyncio.Event()
@@ -201,7 +202,7 @@ async def test_ndjson_arrives_before_next_result(server_module, monkeypatch, pat
         server_module, "handle_stream_crawl_request",
         AsyncMock(return_value=(None, results(), None, None)),
     )
-    request_body = json.dumps({"urls": ["https://example.com"], **payload}).encode()
+    request_body = json.dumps({"urls": ["https://example.com"], "result_fields": fields, **payload}).encode()
     request_sent = False
 
     async def receive():
@@ -233,7 +234,14 @@ async def test_ndjson_arrives_before_next_result(server_module, monkeypatch, pat
         next_result.set()
         await asyncio.wait_for(task, 1)
         body = b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
-        assert json.loads(body.splitlines()[1])["url"] == "https://example.com/2"
+        first, second, terminal = (json.loads(line) for line in body.splitlines())
+        assert first["url"] == "https://example.com/1"
+        assert second["url"] == "https://example.com/2"
+        if fields:
+            assert set(first) == set(second) == {"url", "server_memory_mb"}
+        else:
+            assert (first["html"], second["html"]) == ("one", "two")
+        assert terminal == {"status": "completed"}
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
