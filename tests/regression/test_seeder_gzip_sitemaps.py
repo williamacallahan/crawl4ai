@@ -1,5 +1,6 @@
 """Gzipped sitemaps are decoded once and read for <lastmod>, URLs, and cache freshness."""
 import gzip
+import json
 import sys
 from types import SimpleNamespace
 
@@ -9,7 +10,7 @@ import pytest
 sys.modules.setdefault("rank_bm25", SimpleNamespace(BM25Okapi=lambda corpus: None))
 
 from crawl4ai.async_configs import SeedingConfig
-from crawl4ai.async_url_seeder import AsyncUrlSeeder
+from crawl4ai.async_url_seeder import AsyncUrlSeeder, _write_cache
 
 ROOT = "https://example.com/sitemap.xml"
 URLSET = """<?xml version="1.0"?>
@@ -66,11 +67,43 @@ async def _seed(seeder, source="sitemap"):
     return sorted(item["url"] for item in await seeder.urls("example.com", _config(source)))
 
 
+def _cache_file(seeder):
+    (path,) = seeder.cache_dir.glob("sitemap_example.com_*.json")
+    return path
+
+
 @pytest.mark.asyncio
 async def test_urls_reads_a_prefetched_gzip_root(tmp_path):
     seeder = _seeder(tmp_path, {ROOT: gzip.compress(URLSET.encode())})
 
     assert await _seed(seeder) == ["https://example.com/posts/1", "https://example.com/posts/2"]
+
+
+@pytest.mark.asyncio
+async def test_gzip_root_lastmod_is_cached_for_freshness(tmp_path):
+    seeder = _seeder(tmp_path, {ROOT: gzip.compress(URLSET.encode())})
+    await _seed(seeder)
+
+    assert json.loads(_cache_file(seeder).read_text())["sitemap_lastmod"] == "2026-12-03"
+
+
+@pytest.mark.asyncio
+async def test_cache_without_timestamp_is_refreshed_when_sitemap_has_one(tmp_path):
+    seeder = _seeder(tmp_path, {ROOT: gzip.compress(URLSET.encode())})
+    # Cache a stale URL list the way an earlier run stored it: no sitemap timestamp.
+    await _seed(seeder)
+    _write_cache(_cache_file(seeder), ["https://example.com/stale"], ROOT, None)
+
+    assert await _seed(seeder) == ["https://example.com/posts/1", "https://example.com/posts/2"]
+
+
+@pytest.mark.asyncio
+async def test_current_cache_is_still_served(tmp_path):
+    seeder = _seeder(tmp_path, {ROOT: gzip.compress(URLSET.encode())})
+    await _seed(seeder)
+    _write_cache(_cache_file(seeder), ["https://example.com/cached"], ROOT, "2026-12-03")
+
+    assert await _seed(seeder) == ["https://example.com/cached"]
 
 
 CHILD = "https://example.com/posts.xml.gz"

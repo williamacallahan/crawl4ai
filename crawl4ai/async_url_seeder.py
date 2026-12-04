@@ -124,6 +124,11 @@ class _QpsLimiter:
         return False
 
 
+def _sitemap_xml(content: bytes) -> bytes:
+    """Return sitemap XML, gunzipping a body that starts with the gzip magic bytes."""
+    return gzip.decompress(content) if content[:2] == b"\x1f\x8b" else content
+
+
 def _parse_sitemap_lastmod(xml_content: bytes) -> Optional[str]:
     """Extract the most recent lastmod from sitemap XML."""
     try:
@@ -175,7 +180,8 @@ def _is_cache_valid(
         # Check lastmod
         if validate_lastmod and current_lastmod:
             cached_lastmod = data.get("sitemap_lastmod")
-            if cached_lastmod and current_lastmod > cached_lastmod:
+            # An entry stored without a timestamp cannot prove it is current.
+            if not cached_lastmod or current_lastmod > cached_lastmod:
                 return False
 
         # Check URL count (sanity check - if 0, likely corrupted)
@@ -1019,7 +1025,7 @@ class AsyncUrlSeeder:
                     try:
                         r = await self.client.get(sitemap_url, timeout=15, follow_redirects=True)
                         if 200 <= r.status_code < 300:
-                            sitemap_content = r.content
+                            sitemap_content = _sitemap_xml(r.content)
                             sitemap_lastmod = _parse_sitemap_lastmod(sitemap_content)
                     except Exception:
                         pass
@@ -1092,8 +1098,8 @@ class AsyncUrlSeeder:
                       params={"count": len(discovered_urls), "d": domain}, tag="URL_SEED")
 
     async def _iter_sitemap_content(self, url: str, content: bytes):
-        """Parse sitemap from already-fetched content."""
-        data = gzip.decompress(content) if content[:2] == b"\x1f\x8b" else content
+        """Parse sitemap XML that the caller already fetched and gunzipped."""
+        data = content
         base_url = url
 
         def _normalize_loc(raw: Optional[str]) -> Optional[str]:
@@ -1223,7 +1229,7 @@ class AsyncUrlSeeder:
                       params={"url": url, "error": str(e)}, tag="URL_SEED")
             return
 
-        data = gzip.decompress(r.content) if r.content[:2] == b"\x1f\x8b" else r.content
+        data = _sitemap_xml(r.content)
         base_url = str(r.url)
 
         def _on_allowed_host(candidate: str) -> bool:
