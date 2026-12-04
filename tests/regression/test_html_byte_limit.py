@@ -382,3 +382,18 @@ async def test_renderless_kill_does_not_publish_discarded_capture(tmp_path, monk
     assert not result.success and "renderer_memory_limit" in result.error_message
     assert result.html == "" and result.status_code is None
     assert not result.html_truncated and result.html_original_bytes is None
+
+
+@pytest.mark.asyncio
+async def test_navigation_refusal_after_a_scrape_error_has_no_render(tmp_path, monkeypatch):
+    crawler = _crawler(tmp_path)
+    cfg = _truncating(256, cache_mode=CacheMode.DISABLED, max_retries=1)
+    monkeypatch.setattr(cfg.scraping_strategy, "ascrap", AsyncMock(side_effect=ValueError("scrape failed")))
+    monkeypatch.setattr(crawler.crawler_strategy, "crawl", AsyncMock(side_effect=[
+        AsyncCrawlResponse(html=LONG_PARAGRAPH_PAGE, response_headers={}, status_code=200),
+        TargetNavigationError("net::ERR_CONNECTION_REFUSED"),
+    ]))
+    result = await crawler.arun("https://example.test/", cfg, truncate_html=True)
+    assert not result.success and "ERR_CONNECTION_REFUSED" in result.error_message
+    assert result.html == "" and result.status_code is None
+    assert not result.html_truncated and result.html_original_bytes is None

@@ -997,3 +997,12 @@ def test_script_block_pass_ignores_sensor_only_script():
     assert 'orchestrate' not in page
     assert is_blocked(200, page) == (False, "")
 
+
+
+def test_script_observations_survive_an_evidence_window_ending_inside_script():
+    from crawl4ai.antibot_detector import BLOCK_EVIDENCE_CHARS
+
+    article = "<html><body><p>" + "API reference text. " * 1000 + "</p>"
+    document = article + "<script>window._cf_chl_opt = {};" + " " * BLOCK_EVIDENCE_CHARS + "</script></body></html>"
+    blocked, reason = is_blocked(200, document)
+    assert blocked and "script" in reason.lower()

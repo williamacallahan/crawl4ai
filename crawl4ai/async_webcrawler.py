@@ -499,6 +499,9 @@ class AsyncWebCrawler:
                                 config.proxy_config = _proxy
                                 _crawl_stats["attempts"] += 1
 
+                                # A failed fetch has no capture. Only crawl_result and its
+                                # selected verdict survive from a completed earlier attempt.
+                                async_response, html, original_bytes = None, "", None
                                 try:
                                     t1 = time.perf_counter()
 
@@ -509,7 +512,7 @@ class AsyncWebCrawler:
                                     async_response = await self.crawler_strategy.crawl(
                                         url, config=config)
 
-                                    bounded_html, original_bytes, oversized = await self._bound_html(
+                                    html, original_bytes, oversized = await self._bound_html(
                                         url, async_response.html, config, async_response, truncate_html)
                                     if oversized is not None:
                                         return CrawlResultContainer(oversized)
@@ -517,9 +520,9 @@ class AsyncWebCrawler:
                                         # The markdown cut can remove a challenge script or make an
                                         # article look empty. Inspect the detector's own bounded window.
                                         evidence = async_response.html[:BLOCK_EVIDENCE_CHARS]
-                                        async_response.html = bounded_html
+                                        async_response.html = html
                                         async_response.get_delayed_content = None
-                                    html = sanitize_input_encode(bounded_html)
+                                    html = sanitize_input_encode(html)
                                     screenshot_data = async_response.screenshot
                                     pdf_data = async_response.pdf_data
                                     js_execution_result = async_response.js_execution_result

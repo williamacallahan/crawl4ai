@@ -21,6 +21,8 @@ from typing import Optional, Tuple
 
 from lxml import etree, html as lxml_html
 
+from .html_prefix import raw_element_end
+
 
 BLOCK_EVIDENCE_CHARS = 500_000
 
@@ -117,8 +119,7 @@ _CONTENT_ELEMENTS_RE = re.compile(
     r'<(?:p|h[1-6]|article|section|li|td|a|pre)\b', re.IGNORECASE
 )
 _SCRIPT_TAG_RE = re.compile(r'<script\b', re.IGNORECASE)
-_STYLE_TAG_RE = re.compile(r'<style\b[\s\S]*?</style>', re.IGNORECASE)
-_SCRIPT_BLOCK_RE = re.compile(r'<script\b[\s\S]*?</script>', re.IGNORECASE)
+_INLINE_OPEN_RE = re.compile(r"<(script|style)(?=[ \t\n\r\f/>])", re.IGNORECASE | re.ASCII)
 _TAG_RE = re.compile(r'<[^>]+>')
 
 # Block-page-only Tier 1 markers that live exclusively inside <script> tags.
@@ -126,7 +127,7 @@ _TAG_RE = re.compile(r'<[^>]+>')
 # pattern list (a deliberate false-positive guard for the site-wide sensors
 # window._pxAppId / captcha-delivery.com / KPSDK.scriptStart on legitimate
 # large 200 articles). That strip also deletes these block-page-only
-# markers, so a second pass iterates the script blocks themselves and searches
+# markers, so the same pass examines the script blocks themselves and searches
 # their content for just these. Site-wide markers are deliberately excluded
 # here so the false-positive guard keeps working for legitimate articles.
 _PX_CAPTCHA_RE = re.compile(r"captcha\.px-cdn\.net", re.IGNORECASE)
@@ -139,6 +140,26 @@ _CF_ORCHESTRATE_RE = re.compile(r'/cdn-cgi/challenge-platform/\S+orchestrate', r
 _INLINE_HIDDEN_RE = re.compile(
     r'display\s*:\s*none|visibility\s*:\s*hidden', re.IGNORECASE
 )
+
+
+def _inline_evidence(html: str) -> tuple[str, bool]:
+    """Separate inline code and visible markup in one forward pass over the window."""
+    pos = 0
+    markup = []
+    challenge = False
+    while opener := _INLINE_OPEN_RE.search(html, pos):
+        name = opener[1].lower()
+        end = raw_element_end(html, name, opener.end(), len(html))
+        if end == -1:
+            end = len(html)
+        markup.append(html[pos:opener.start()])
+        if name == "script" and not challenge:
+            challenge = any(pattern.search(html, opener.start(), end) for pattern in (
+                _PX_CAPTCHA_RE, _CF_ORCHESTRATE_RE, _CF_CHALLENGE_OPTIONS_RE,
+            ))
+        pos = end
+    markup.append(html[pos:])
+    return "".join(markup), challenge
 
 
 class _BodyStartFinder(HTMLParser):
@@ -288,8 +309,7 @@ def _structural_integrity_check(html: str) -> Tuple[bool, str]:
         # Unparseable markup: regex fallback without hidden-element exclusion.
         body_match = re.search(r'<body\b[^>]*>([\s\S]*)</body>', html, re.IGNORECASE)
         body_content = body_match.group(1) if body_match else html
-        stripped = _SCRIPT_BLOCK_RE.sub('', body_content)
-        stripped = _STYLE_TAG_RE.sub('', stripped)
+        stripped, _ = _inline_evidence(body_content)
         visible_len = len(_TAG_RE.sub('', stripped).strip())
     if visible_len < 50:
         signals.append("minimal_text")
@@ -372,30 +392,15 @@ def is_blocked(
             if pattern.search(snippet):
                 return True, reason
 
-    # Large-page deep scan: strip scripts/styles and re-check tier 1
+    # Do not treat a site-wide sensor inside script code as visible challenge
+    # text. Only block-specific script markers count inside the removed spans.
+    markup, script_challenge = _inline_evidence(html[:BLOCK_EVIDENCE_CHARS])
     if html_len > 15000:
-        _stripped_for_t1 = _SCRIPT_BLOCK_RE.sub('', html[:BLOCK_EVIDENCE_CHARS])
-        _stripped_for_t1 = _STYLE_TAG_RE.sub('', _stripped_for_t1)
-        _deep_snippet = _stripped_for_t1[:30000]
         for pattern, reason in _TIER1_PATTERNS:
-            if pattern.search(_deep_snippet):
+            if pattern.search(markup, 0, 30000):
                 return True, reason
-
-    # Block-page-only markers live inside <script> tags, which the strip above
-    # destroys. Iterate the script blocks at any page size and search their
-    # content for those markers only, so prose quoting them is never a block.
-    # Site-wide sensor markers (window._pxAppId, captcha-delivery.com,
-    # KPSDK.scriptStart) are deliberately excluded so legitimate large 200
-    # pages on PerimeterX/DataDome/Kasada-protected sites keep their existing
-    # false-positive guard.
-    for _blk in _SCRIPT_BLOCK_RE.finditer(html[:BLOCK_EVIDENCE_CHARS]):
-        _blob = _blk.group(0)
-        if (
-            _PX_CAPTCHA_RE.search(_blob)
-            or _CF_ORCHESTRATE_RE.search(_blob)
-            or _CF_CHALLENGE_OPTIONS_RE.search(_blob)
-        ):
-            return True, "Anti-bot script marker in <script>"
+    if script_challenge:
+        return True, "Anti-bot script marker in <script>"
 
     # --- HTTP 403/503 — always blocked for non-data HTML responses ---
     # Rationale: 403/503 are never the content the user wants. Modern block pages
@@ -410,9 +415,7 @@ def is_blocked(
         # actual content (Reddit hides it under 180KB of inline CSS).
         # Check tier 2 patterns regardless of page size.
         if html_len > _TIER2_MAX_SIZE:
-            _stripped = _SCRIPT_BLOCK_RE.sub('', html[:BLOCK_EVIDENCE_CHARS])
-            _stripped = _STYLE_TAG_RE.sub('', _stripped)
-            _check_snippet = _stripped[:30000]
+            _check_snippet = markup[:30000]
         else:
             _check_snippet = snippet
         for pattern, reason in _TIER2_PATTERNS:
