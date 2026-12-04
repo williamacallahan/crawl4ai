@@ -32,7 +32,7 @@ import sqlite3
 import hashlib
 import logging
 
-from urllib.robotparser import RobotFileParser
+from .robots_rules import robots_allows
 import aiohttp
 from functools import lru_cache
 
@@ -51,71 +51,6 @@ from urllib.parse import (
 )
 import inspect
 
-
-# Monkey patch to fix wildcard handling in urllib.robotparser
-import re
-# Python 3.14 rewrote robotparser with native wildcard, '$' and RFC 9309
-# longest-match support, and its applies_to returns a match *length* used to
-# rank rules. Patching it there returns a bool, which collapses every wildcard
-# rule to the lowest priority and breaks Allow: overrides -- so only patch the
-# older implementation, which has no wildcard support at all.
-import sys
-
-if sys.version_info < (3, 14):
-    from urllib.robotparser import RuleLine
-
-    # RobotFileParser.parse unquotes rule paths before RuleLine quotes them
-    # again, which collapses raw '*'/'$' and percent-encoded '%2A'/'%24' into
-    # the same '%2A'/'%24' tokens. Mark percent-encoded '%2A' and '%24' before
-    # parse() unquotes the line so they stay literal instead of acting as a
-    # wildcard or end anchor.
-    _LITERAL_STAR = "%EE%80%80"
-    _LITERAL_DOLLAR = "%EE%80%81"
-    original_parse = RobotFileParser.parse
-    original_applies_to = RuleLine.applies_to
-
-    def _escape_encoded_specials(line: str) -> str:
-        body, hash_sep, comment = line.partition("#")
-        key, sep, value = body.partition(":")
-        if sep and key.strip().lower() in ("allow", "disallow"):
-            value = re.sub(
-                r"%([0-9A-Fa-f]{2})",
-                lambda m: (
-                    "\ue000"
-                    if m.group(1).upper() == "2A"
-                    else ("\ue001" if m.group(1) == "24" else m.group(0))
-                ),
-                value,
-            )
-            return f"{key}:{value}" + (f"#{comment}" if hash_sep else "")
-        return line
-
-    def patched_parse(self, lines):
-        return original_parse(self, (_escape_encoded_specials(line) for line in lines))
-
-    def patched_applies_to(self, filename):
-        if "*" in self.path or "%2A" in self.path or self.path.endswith("%24"):
-            pattern = self.path.replace("%2A", "*")
-            pattern = "^" + re.escape(pattern).replace("\\*", ".*")
-            if pattern.endswith("%24"):
-                pattern = pattern[:-3] + "$"
-            pattern = pattern.replace(_LITERAL_STAR, "%2A").replace(
-                _LITERAL_DOLLAR, "%24"
-            )
-            try:
-                return bool(re.match(pattern, filename))
-            except re.error:
-                return original_applies_to(self, filename)
-        if _LITERAL_STAR in self.path or _LITERAL_DOLLAR in self.path:
-            path = self.path.replace(_LITERAL_STAR, "%2A").replace(
-                _LITERAL_DOLLAR, "%24"
-            )
-            return filename.startswith(path)
-        return original_applies_to(self, filename)
-
-    RobotFileParser.parse = patched_parse
-    RuleLine.applies_to = patched_applies_to
-# Monkey patch ends
 
 def chunk_documents(
     documents: Iterable[str],
@@ -317,22 +252,6 @@ class VersionManager:
         self.migration_marker.write_text("done")
 
 
-def _preserve_bare_query(rules_text: str) -> str:
-    """Append '*' to Allow/Disallow values ending in a bare '?' (e.g. '/*?').
-
-    '/*?' and '/*?*' allow/deny exactly the same URLs; the rewrite only
-    survives parsers that would otherwise drop the trailing '?'.
-    """
-    fixed = []
-    for raw_line in rules_text.splitlines():
-        body, _, _ = raw_line.partition("#")
-        key, sep, value = body.partition(":")
-        if sep and key.strip().lower() in ("allow", "disallow") and value.strip().endswith("?"):
-            raw_line = f"{key.strip()}: {value.strip()}*"
-        fixed.append(raw_line)
-    return "\n".join(fixed)
-
-
 class RobotsParser:
     # Default 7 days cache TTL
     CACHE_TTL = 7 * 24 * 60 * 60
@@ -435,20 +354,7 @@ class RobotsParser:
         if not rules:
             return True
 
-        # Create parser for this check
-        parser = RobotFileParser()
-        # Below 3.14, rewrite rules ending in a bare '?' so they survive path
-        # normalization. From 3.14 the stdlib handles them, and the rewrite
-        # would skew its longest-match ranking.
-        if sys.version_info < (3, 14):
-            rules = _preserve_bare_query(rules)
-        parser.parse(rules.splitlines())
-        
-        # If parser can't read rules, allow access
-        if not parser.mtime():
-            return True
-            
-        return parser.can_fetch(user_agent, url)
+        return robots_allows(rules, user_agent, url)
 
     def clear_cache(self):
         """Clear all cached robots.txt entries"""
