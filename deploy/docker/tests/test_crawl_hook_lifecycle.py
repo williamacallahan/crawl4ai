@@ -852,7 +852,7 @@ def test_streamed_crawl_is_recorded_on_the_monitor(monkeypatch):
             ["https://example.com"], {}, {}, crawl_config()
         )
         assert request_id in fake.active_requests
-        async for _chunk in api.stream_results(crawler, results, request_id):
+        async for _chunk in api.stream_results(crawler, results, request_id, result_fields=["url"]):
             pass
 
     run(exercise())
@@ -898,7 +898,7 @@ def test_streamed_success_and_setup_rejection_are_recorded(monkeypatch):
         crawler, results, _hooks, request_id = await api.handle_stream_crawl_request(
             ["https://example.com"], {}, {}, crawl_config()
         )
-        async for _chunk in api.stream_results(crawler, results, request_id):
+        async for _chunk in api.stream_results(crawler, results, request_id, result_fields=["url"]):
             pass
 
     run(exercise())

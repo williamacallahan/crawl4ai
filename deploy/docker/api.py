@@ -1466,6 +1466,8 @@ async def stream_results(
     from utils import datetime_handler
     any_url_succeeded = False
     first_error: Optional[str] = None
+    if result_fields:
+        result_fields = list(dict.fromkeys(result_fields))
     # Cleared only when the completion marker is produced: a consumer that
     # closes the generator early (client gone while parked on a write) must
     # not be recorded as a success.
