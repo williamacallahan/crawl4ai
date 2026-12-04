@@ -316,24 +316,18 @@ class RobotsParser:
             return rules, (time.time() - fetch_time) < self.cache_ttl
 
     def _cache_rules(self, domain: str, content: str):
-        """Cache robots.txt content with hash for change detection"""
+        """Renew freshness after every successful robots.txt fetch."""
         hash_val = hashlib.md5(content.encode()).hexdigest()
         with sqlite3.connect(self.db_path) as conn:
-            # Check if content actually changed
-            cursor = conn.execute(
-                "SELECT hash FROM robots_cache WHERE domain = ?", 
-                (domain,)
+            conn.execute(
+                """INSERT INTO robots_cache (domain, rules, fetch_time, hash)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(domain) DO UPDATE SET
+                       rules = excluded.rules,
+                       fetch_time = excluded.fetch_time,
+                       hash = excluded.hash""",
+                (domain, content, int(time.time()), hash_val),
             )
-            result = cursor.fetchone()
-            
-            # Only update if hash changed or no previous entry
-            if not result or result[0] != hash_val:
-                conn.execute(
-                    """INSERT OR REPLACE INTO robots_cache 
-                       (domain, rules, fetch_time, hash) 
-                       VALUES (?, ?, ?, ?)""",
-                    (domain, content, int(time.time()), hash_val)
-                )
 
     async def can_fetch(self, url: str, user_agent: str = "*") -> bool:
         """
