@@ -29,7 +29,7 @@ import pytest
 from crawl4ai.async_configs import CrawlerRunConfig
 from crawl4ai.async_webcrawler import AsyncWebCrawler, async_db_manager
 from crawl4ai.cache_context import CacheMode
-from crawl4ai.models import AsyncCrawlResponse, CrawlResult
+from crawl4ai.models import AsyncCrawlResponse, CrawlResult, MarkdownGenerationResult
 
 URL = "https://example.com"
 
@@ -115,7 +115,12 @@ def _make_crawler(tmp_path, response=None, error=None, process_html=None):
     else:
 
         def _echo(url, html, **kwargs):
-            return CrawlResult(url=url, html=html, success=True)
+            # A processed page carries generated markdown; the cache gate needs it.
+            result = CrawlResult(url=url, html=html, success=True)
+            result.markdown = MarkdownGenerationResult(
+                raw_markdown="page", markdown_with_citations="page", references_markdown=""
+            )
+            return result
 
         crawler.aprocess_html = AsyncMock(side_effect=_echo)
     return crawler, logger
