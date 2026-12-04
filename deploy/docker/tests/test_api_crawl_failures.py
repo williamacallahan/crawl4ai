@@ -93,6 +93,7 @@ def test_markdown_preserves_requested_url_and_observed_landing(
     assert payload["status_code"] == (302 if landed else 200)
     assert payload["redirected_status_code"] == (404 if landed else 200)
     assert payload["success"] is True
+    assert "Crawl4AI-Target-Denial" not in response.headers
 
 
 @pytest.mark.parametrize("error_message,expected_detail", [
@@ -415,5 +416,78 @@ def test_post_render_llm_failure_keeps_capture_and_safe_http_error(
             "permit": "LLM capacity busy", "empty": "LLM markdown filter returned no content",
             "timeout": "Crawl exceeded the time limit",
         }[failure]
+    assert "Crawl4AI-Target-Denial" not in response.headers
     if failure == "permit":
         assert response.headers["Retry-After"] == "30"
+
+
+@pytest.mark.parametrize("first_hop,landed", [(200, 401), (302, 403)])
+def test_markdown_failure_header_reports_landed_denial_with_large_capture(
+    stock_client, server_module, monkeypatch, first_hop, landed
+):
+    from auth import create_access_token
+
+    requested = "https://tracker.example/article"
+    captured_html = "<p>" + "x" * 200_100 + "</p>"
+    _install_markdown_crawler(monkeypatch, CrawlResult(
+        url=requested, html=captured_html, success=False,
+        error_message="Permission denied: /private/internal-diagnostic",
+        status_code=first_hop, redirected_url="https://publisher.example/article",
+        redirected_status_code=landed,
+        response_headers={"Crawl4AI-Target-Denial": "451", "X-Publisher-Secret": "secret"},
+    ))
+    token = create_access_token({"sub": "test@example.com"})
+    response = stock_client.post(
+        "/md", json={"url": requested, "f": "raw"},
+        headers={"Authorization": f"Bearer {token}", "Crawl4AI-Target-Denial": "451"},
+    )
+
+    assert response.status_code == 502
+    assert response.headers.get_list("Crawl4AI-Target-Denial") == [str(landed)]
+    assert "X-Publisher-Secret" not in response.headers
+    assert response.content.index(b'"redirected_status_code"') > 200_000
+    payload = response.json()
+    assert payload["html"] == captured_html
+    assert payload["raw_markdown"] is None
+    assert payload["status_code"] == first_hop
+    assert payload["redirected_url"] == "https://publisher.example/article"
+    assert payload["redirected_status_code"] == landed
+    assert re.fullmatch(r"Crawl failed \(correlation_id=[0-9a-f]{12}\)", payload["detail"])
+    assert "/private/internal-diagnostic" not in response.text
+
+
+@pytest.mark.parametrize("requested,first_hop,landed", [
+    ("https://example.com/", 403, 200),
+    ("https://example.com/", 200, 451),
+    ("https://example.com/", 200, None),
+    ("raw:<p>inline</p>", 200, 403),
+])
+def test_markdown_failure_omits_target_denial_without_observed_denial(
+    stock_client, server_module, monkeypatch, requested, first_hop, landed
+):
+    from auth import create_access_token
+
+    _install_markdown_crawler(monkeypatch, CrawlResult(
+        url=requested, html="<p>captured</p>", success=False,
+        error_message="Permission denied: /private/internal-diagnostic",
+        status_code=first_hop, redirected_status_code=landed,
+        response_headers={"Crawl4AI-Target-Denial": "403"},
+    ))
+    token = create_access_token({"sub": "test@example.com"})
+    response = stock_client.post(
+        "/md", json={"url": requested, "f": "raw"},
+        headers={"Authorization": f"Bearer {token}", "Crawl4AI-Target-Denial": "403"},
+    )
+
+    assert response.status_code == 502
+    assert "Crawl4AI-Target-Denial" not in response.headers
+    assert response.json()["redirected_status_code"] == (None if requested.startswith("raw:") else landed)
+
+
+def test_markdown_auth_failure_does_not_report_target_denial(stock_client, server_module):
+    response = stock_client.post(
+        "/md", json={"url": "https://example.com/", "f": "raw"},
+        headers={"Crawl4AI-Target-Denial": "403"},
+    )
+    assert response.status_code in (401, 403)
+    assert "Crawl4AI-Target-Denial" not in response.headers
