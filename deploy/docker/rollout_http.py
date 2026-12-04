@@ -23,6 +23,15 @@ class CurlError(RuntimeError):
         self.curl_exit = curl_exit
 
 
+class HttpStatusError(CurlError):
+    """A probed endpoint answered with a 4xx/5xx; payload is its bounded JSON body, if any."""
+
+    def __init__(self, message: str, status: int, payload: Any):
+        super().__init__(message, 22)
+        self.status = status
+        self.payload = payload
+
+
 _PROBE_TIMING_MARKER = "\n__crawl4ai_probe_timing__"
 _PROBE_TIMING_FIELDS = (
     "response_code",
@@ -107,7 +116,8 @@ def _request_json(
             escaped = api_key.replace("\\", "\\\\").replace('"', '\\"')
             config = f'header = "x-api-key: {escaped}"\n'
         command = [
-            "curl", "--silent", "--show-error", "--fail",
+            "curl", "--silent", "--show-error",
+            *(() if probe is not None else ("--fail",)),
             "--connect-timeout", "5", "--max-time", "15",
             "--max-filesize", "65536", "--config", "-", url,
         ]
@@ -158,6 +168,15 @@ def _request_json(
         )
     if ingress_container is not None and len(response.stdout.encode()) > 65536:
         raise ValueError("ingress health response exceeds 65536 bytes")
+    if probe is not None and isinstance(probe.get("response_code"), int) and probe["response_code"] >= 400:
+        # Probes run without --fail so a 503 readiness answer keeps its identity payload.
+        try:
+            payload = json.loads(stdout) if stdout else None
+        except ValueError:
+            payload = None
+        raise HttpStatusError(
+            f"HTTP request failed: curl status {probe['response_code']}", probe["response_code"], payload
+        )
     return json.loads(stdout) if stdout else None
 
 

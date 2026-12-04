@@ -911,6 +911,8 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
                         if element.text:
                             new_text = lhtml.Element("span")
                             new_text.text = element.text_content()
+                            # replace() drops the text that follows the element
+                            new_text.tail = element.tail
                             if element.getparent() is not None:
                                 element.getparent().replace(element, new_text)
 

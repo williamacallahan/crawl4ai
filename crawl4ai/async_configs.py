@@ -6,6 +6,7 @@ import math
 import os
 import warnings
 from enum import Enum
+from urllib.parse import unquote
 from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Union
 
 import requests
@@ -952,10 +953,12 @@ class ProxyConfig:
             protocol, credentials = auth_part.split("://", 1)
             if ":" in credentials:
                 username, password = credentials.split(":", 1)
+                # Userinfo in a URL is percent-encoded; the fields hold the
+                # decoded credentials, which the HTTP strategy encodes again.
                 return ProxyConfig(
                     server=f"{protocol}://{server_part}",
-                    username=username,
-                    password=password,
+                    username=unquote(username),
+                    password=unquote(password),
                 )
         # URL without credentials (keep scheme)
         if "://" in s and "@" not in s:

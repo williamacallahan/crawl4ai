@@ -22,14 +22,22 @@ MAX_CONSECUTIVE_READINESS_FAILURES = 3
 MAX_READINESS_FAILURE_RATE = 0.001
 
 
-def _readiness_failure(sample: dict[str, Any]) -> bool:
-    """A 4xx/5xx answer (curl 22) or a timeout: the replica was reachable but not ready."""
-    return sample.get("curl_exit") in (22, 28) or str(sample.get("error", "")).startswith("TimeoutExpired")
+def _admitted_miss(sample: dict[str, Any]) -> bool:
+    """A readiness miss is an HTTP 503 whose own payload names a revision and
+    instance, with a verified probe echo. Timeouts and every other status are
+    not readiness evidence."""
+    return (
+        sample.get("http_status") == 503
+        and not sample.get("correlation_error")
+        and not sample.get("timing_error")
+        and bool(sample.get("revision"))
+        and bool(sample.get("instance"))
+    )
 
 
-def assess_samples(samples: list[dict[str, Any]]) -> None:
-    """Fail on any sample that is not a transient readiness miss, on a run of
-    consecutive misses from one route, or on too many misses overall."""
+def assess_samples(samples: list[dict[str, Any]]) -> tuple[int, int]:
+    """Return (successes, admitted misses); fail on any other non-ok sample, on
+    three consecutive misses from one route, or on more than 0.1% misses."""
     streaks: dict[str, int] = {}
     misses = 0
     for sample in samples:
@@ -37,7 +45,7 @@ def assess_samples(samples: list[dict[str, Any]]) -> None:
         if sample.get("ok"):
             streaks[key] = 0
             continue
-        if not _readiness_failure(sample):
+        if not _admitted_miss(sample):
             raise RuntimeError("public rollout monitor recorded a non-readiness failure")
         misses += 1
         streaks[key] = streaks.get(key, 0) + 1
@@ -47,6 +55,7 @@ def assess_samples(samples: list[dict[str, Any]]) -> None:
             )
     if misses > len(samples) * MAX_READINESS_FAILURE_RATE:
         raise RuntimeError(f"public rollout monitor recorded {misses} failures in {len(samples)} samples")
+    return len(samples) - misses, misses
 
 
 def monitor() -> None:
@@ -78,6 +87,18 @@ def monitor() -> None:
                         ),
                         "revision": health.get("revision"),
                         "instance": health.get("instance"),
+                    }
+                except rollout_http.HttpStatusError as error:
+                    payload = error.payload if isinstance(error.payload, dict) else {}
+                    if payload.get("revision") == os.environ.get("GITHUB_SHA") and not probe.get("correlation_verified"):
+                        probe.setdefault("correlation_error", "candidate probe echo missing")
+                    sample = {
+                        "ok": False,
+                        "error": "HttpStatusError",
+                        "curl_exit": 22,
+                        "http_status": error.status,
+                        "revision": payload.get("revision"),
+                        "instance": payload.get("instance"),
                     }
                 except subprocess.TimeoutExpired:
                     sample = {
@@ -124,7 +145,7 @@ def evidence() -> None:
     ]
     if not rows:
         raise RuntimeError("public rollout evidence contains a failure")
-    assess_samples(rows)
+    successes, misses = assess_samples(rows)
     revision = os.environ["GITHUB_SHA"]
     task_proof = json.loads(rollout_tasks._task_proof_path().read_text())
     expected = set(task_proof.get("instances", []))
@@ -195,14 +216,15 @@ def evidence() -> None:
             continue
         if row.get("instance") not in expected:
             raise RuntimeError("public rollout evidence contains an unknown candidate instance")
-        observed_urls.add(row.get("url"))
+        if row.get("ok"):
+            observed_urls.add(row.get("url"))
     if not set(rollout_policy.HEALTH_URLS) <= observed_urls:
         raise RuntimeError("each public domain must observe the candidate revision")
     print(
         json.dumps(
             {
-                "publicSuccesses": len(rows),
-                "publicFailures": 0,
+                "publicSuccesses": successes,
+                "publicFailures": misses,
                 "publicInstances": current_public_instances,
             },
             separators=(",", ":"),
