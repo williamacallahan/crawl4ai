@@ -74,7 +74,10 @@ def test_markdown_uses_server_render_readiness_default(monkeypatch):
 
     async def arun(_crawler, *args, **kwargs):
         captured["config"] = kwargs["config"]
-        return SimpleNamespace(success=True, markdown=markdown_result, redirected_url=None)
+        return SimpleNamespace(
+            success=True, markdown=markdown_result, redirected_url=None,
+            html_truncated=False, html_original_bytes=None,
+        )
 
     async def get_crawler(_browser_config):
         return object()
@@ -117,6 +120,8 @@ def test_llm_markdown_uses_one_async_provider_call(monkeypatch):
         AsyncMock(
             return_value=SimpleNamespace(
                 success=True,
+                html_truncated=False,
+                html_original_bytes=None,
                 cleaned_html="<h1>Example</h1>",
                 redirected_url=None,
                 markdown=SimpleNamespace(
@@ -169,6 +174,8 @@ def test_quick_llm_uses_server_render_readiness_default(monkeypatch):
     captured = {}
     crawl_result = SimpleNamespace(
         success=True,
+        html_truncated=False,
+        html_original_bytes=None,
         markdown=SimpleNamespace(
             fit_markdown="context",
             raw_markdown="context",
@@ -323,6 +330,8 @@ def test_concurrent_llm_request_fails_without_calling_provider(monkeypatch):
         AsyncMock(
             return_value=SimpleNamespace(
                 success=True,
+                html_truncated=False,
+                html_original_bytes=None,
                 markdown=SimpleNamespace(
                     fit_markdown="context",
                     raw_markdown="context",
@@ -441,6 +450,8 @@ def test_handle_llm_qa_returns_result_when_permit_release_fails(monkeypatch):
     async def arun(_crawler, *args, **kwargs):
         return SimpleNamespace(
             success=True,
+            html_truncated=False,
+            html_original_bytes=None,
             markdown=SimpleNamespace(
                 fit_markdown="context",
                 raw_markdown="context",

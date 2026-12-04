@@ -101,7 +101,10 @@ def test_markdown_preserves_requested_url_and_observed_landing(
     ("Permission denied: /app/private/cache.db", "Crawl failed"),
 ])
 def test_crawl_failure_is_reported_as_sanitized_bad_gateway(error_message, expected_detail):
-    result = SimpleNamespace(success=False, error_message=error_message)
+    result = SimpleNamespace(
+        success=False, error_message=error_message,
+        html_truncated=False, html_original_bytes=None,
+    )
 
     with pytest.raises(HTTPException) as raised:
         _raise_for_crawl_failure(result)

@@ -67,6 +67,8 @@ def _config():
 def _patch_crawl_path(monkeypatch):
     crawl_result = SimpleNamespace(
         success=True,
+        html_truncated=False,
+        html_original_bytes=None,
         markdown=SimpleNamespace(fit_markdown="ctx", raw_markdown="ctx"),
     )
 
@@ -152,6 +154,8 @@ def test_qa_temperature_reaches_litellm(monkeypatch, caller_temp, server_temp, e
 def _patch_md_response(monkeypatch, captured):
     crawl_result = SimpleNamespace(
         success=True,
+        html_truncated=False,
+        html_original_bytes=None,
         cleaned_html="<h1>Example</h1>",
         markdown=SimpleNamespace(raw_markdown="# Example", fit_markdown=""),
         redirected_url=None,

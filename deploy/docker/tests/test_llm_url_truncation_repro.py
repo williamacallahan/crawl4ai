@@ -142,6 +142,8 @@ def _patch_boundaries(monkeypatch, captured, *, crawl_markdown="ctx", server_mod
         captured["post_slice_urls"].append(kwargs.get("url"))
         return SimpleNamespace(
             success=True,
+            html_truncated=False,
+            html_original_bytes=None,
             markdown=SimpleNamespace(
                 fit_markdown=crawl_markdown, raw_markdown=crawl_markdown
             ),
@@ -381,6 +383,8 @@ def test_convention_a_fused_form_non_regression(stock_client, server_module, mon
         captured.setdefault("post_slice_urls", []).append(kwargs.get("url"))
         return SimpleNamespace(
             success=True,
+            html_truncated=False,
+            html_original_bytes=None,
             markdown=SimpleNamespace(fit_markdown="ctx", raw_markdown="ctx"),
         )
 

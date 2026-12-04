@@ -139,7 +139,10 @@ def test_hangup_during_llm_markdown_releases_the_cluster_llm_permit(
         started = asyncio.Event()
 
         async def arun(*_args, **_kwargs):
-            return SimpleNamespace(success=True, cleaned_html="<p>page text</p>")
+            return SimpleNamespace(
+                success=True, cleaned_html="<p>page text</p>",
+                html_truncated=False, html_original_bytes=None,
+            )
 
         async def hanging_completion(**_kwargs):
             started.set()

@@ -29,6 +29,7 @@ import crawler_pool
 import egress_broker
 import llm_broker
 import pytest
+from crawl4ai.models import CrawlResult
 from utils import load_config
 
 
@@ -95,6 +96,8 @@ def _patch_boundaries(monkeypatch, release_mock, *, crawl_result):
 def _qa_crawl_result():
     return SimpleNamespace(
         success=True,
+        html_truncated=False,
+        html_original_bytes=None,
         markdown=SimpleNamespace(fit_markdown="context", raw_markdown="context"),
     )
 
@@ -102,6 +105,8 @@ def _qa_crawl_result():
 def _md_crawl_result():
     return SimpleNamespace(
         success=True,
+        html_truncated=False,
+        html_original_bytes=None,
         cleaned_html="<h1>Example</h1>",
         markdown=SimpleNamespace(raw_markdown="# Example", fit_markdown=""),
         redirected_url="https://publisher.example/article",
@@ -172,6 +177,8 @@ def test_handle_llm_qa_releases_crawler_on_crawl_failure(monkeypatch):
     release = AsyncMock()
     failed = SimpleNamespace(
         success=False,
+        html_truncated=False,
+        html_original_bytes=None,
         error_message="boom",
         markdown=SimpleNamespace(fit_markdown="", raw_markdown=""),
     )
@@ -246,12 +253,7 @@ def test_handle_markdown_llm_releases_crawler_exactly_once(monkeypatch):
 def test_handle_markdown_llm_releases_crawler_on_crawl_failure(monkeypatch):
     """``/md?f=llm``: a failed crawl releases exactly once in ``finally``."""
     release = AsyncMock()
-    failed = SimpleNamespace(
-        success=False,
-        error_message="boom",
-        cleaned_html="",
-        markdown=SimpleNamespace(raw_markdown="", fit_markdown=""),
-    )
+    failed = CrawlResult(url="https://example.com", html="", success=False, error_message="boom")
     _patch_boundaries(monkeypatch, release, crawl_result=failed)
     monkeypatch.setattr(
         api, "aperform_completion_with_backoff",
@@ -286,6 +288,8 @@ def test_markdown_non_llm_branches_release_in_finally_only(monkeypatch, filter_t
         monkeypatch, release,
         crawl_result=SimpleNamespace(
             success=True,
+            html_truncated=False,
+            html_original_bytes=None,
             cleaned_html="<h1>Example</h1>",
             markdown=SimpleNamespace(raw_markdown="# raw", fit_markdown="# fit"),
             redirected_url=None,
