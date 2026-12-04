@@ -142,7 +142,8 @@ security:
 # Crawler Configuration
 crawler:
   base_config:
-    max_html_bytes: 8388608  # 8 MiB UTF-8 HTML, rejected before scraping/markdown
+    max_html_bytes: 8388608  # 8 MiB UTF-8 HTML bound before scraping/markdown
+    oversize_policy: truncate  # keep the first 8 MiB of a larger page, flagged html_truncated
     # Give JavaScript application shells time to hydrate before validation.
     delay_before_return_html: 1.0
     max_iframes: 20

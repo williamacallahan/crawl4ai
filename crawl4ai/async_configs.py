@@ -6,7 +6,7 @@ import math
 import os
 import warnings
 from enum import Enum
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Union
+from typing import Any, Awaitable, Callable, Dict, List, Literal, Optional, Union
 
 import requests
 
@@ -1930,6 +1930,8 @@ class CrawlerRunConfig():
 
         max_html_bytes (int): Maximum UTF-8 HTML bytes before scraping/markdown.
                               Positive integer; defaults to 8 MiB.
+        oversize_policy (str): "reject" (default) fails a page over max_html_bytes;
+                               "truncate" keeps its longest prefix within the limit.
     """
     _UNWANTED_PROPS = {
         'disable_cache' : 'Instead, use cache_mode=CacheMode.DISABLED',
@@ -2063,6 +2065,7 @@ class CrawlerRunConfig():
         fallback_fetch_function: Optional[Callable[[str], Awaitable[str]]] = None,
         # Maximum UTF-8 HTML bytes accepted before content processing.
         max_html_bytes: int = 8 * 1024 * 1024,
+        oversize_policy: Literal["reject", "truncate"] = "reject",
     ):
         # TODO: Planning to set properties dynamically based on the __init__ signature
         self.url = url
@@ -2072,6 +2075,9 @@ class CrawlerRunConfig():
         if isinstance(max_html_bytes, bool) or not isinstance(max_html_bytes, int) or max_html_bytes <= 0:
             raise ValueError("max_html_bytes must be a positive integer")
         self.max_html_bytes = max_html_bytes
+        if oversize_policy not in ("reject", "truncate"):
+            raise ValueError("oversize_policy must be 'reject' or 'truncate'")
+        self.oversize_policy = oversize_policy
         self.word_count_threshold = word_count_threshold
         self.extraction_strategy = extraction_strategy
         self.chunking_strategy = chunking_strategy
@@ -2469,6 +2475,7 @@ class CrawlerRunConfig():
         return {
             "word_count_threshold": self.word_count_threshold,
             "max_html_bytes": self.max_html_bytes,
+            "oversize_policy": self.oversize_policy,
             "extraction_strategy": self.extraction_strategy,
             "chunking_strategy": self.chunking_strategy,
             "markdown_generator": self.markdown_generator,

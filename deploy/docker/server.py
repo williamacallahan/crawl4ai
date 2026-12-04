@@ -883,7 +883,12 @@ async def get_markdown(
             "cache": body.c,
             "markdown": markdown,
             "success": True,
-        }
+        },
+        headers=(
+            {"X-Crawl4ai-Html-Truncated": str(result.html_original_bytes)}
+            if result.html_truncated
+            else None
+        ),
     )
     _log_markdown_terminal(
         started_monotonic,
