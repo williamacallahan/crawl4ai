@@ -146,6 +146,7 @@ class TestOperatorRefusals:
         offline_dns.set("legacy-name.example", "93.184.216.34")
         with pytest.raises(EgressBlocked):
             resolve_and_pin("https://legacy-name.example/")
+        offline_dns.set("93.184.216.40", "93.184.216.40")
         with pytest.raises(EgressBlocked):
             resolve_and_pin("https://93.184.216.40/")
         assert is_forbidden_ip("2606:2800:220:1::1") is True
@@ -156,6 +157,22 @@ class TestOperatorRefusals:
     def test_suffix_setting_is_normalized(self):
         from egress_broker import parse_host_suffixes
         assert parse_host_suffixes(" .Internal.Example., ,ops.test ,.") == ("internal.example", "ops.test")
+        # A zone written in Unicode is stored in the ASCII form hostnames are compared in.
+        assert parse_host_suffixes("b\u00fccher.example") == ("xn--bcher-kva.example",)
+
+    @pytest.mark.parametrize("entry", ["https://internal.example/", "internal.example:443", "internal example"])
+    def test_suffix_setting_rejects_what_is_not_a_zone(self, entry):
+        from egress_broker import parse_host_suffixes
+        with pytest.raises(ValueError):
+            parse_host_suffixes(entry)
+
+    def test_network_setting_rejects_malformed_entry(self):
+        from egress_broker import parse_networks
+        assert [str(network) for network in parse_networks("93.184.216.32/28, 2606:2800:220::/48")] == [
+            "93.184.216.32/28", "2606:2800:220::/48",
+        ]
+        with pytest.raises(ValueError):
+            parse_networks("192.0.2.0/33")
 
 
 class TestDnsRebinding:

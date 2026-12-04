@@ -105,6 +105,31 @@ class TestPinningProxy:
         finally:
             await proxy.stop()
 
+    async def test_connect_to_operator_refused_zone_blocked(self, monkeypatch):
+        # The real rule, not a stub: the browser's CONNECT for a name in a
+        # refused zone is answered 403 before any lookup.
+        import socket
+
+        import egress_broker
+
+        def no_lookup(*args, **kwargs):
+            raise AssertionError("a refused zone must not be resolved")
+
+        monkeypatch.setattr(egress_broker, "_BLOCKED_HOST_SUFFIXES", ("internal.example",))
+        monkeypatch.setattr(socket, "getaddrinfo", no_lookup)
+
+        proxy = PinningProxy()
+        await proxy.start()
+        try:
+            r, w = await asyncio.open_connection(proxy.bound_host, proxy.bound_port)
+            w.write(b"CONNECT app.internal.example:443 HTTP/1.1\r\n\r\n")
+            await w.drain()
+            status = await asyncio.wait_for(r.readline(), timeout=5)
+            assert b"403" in status
+            w.close()
+        finally:
+            await proxy.stop()
+
     async def test_proxy_dials_pinned_ip_not_requested_host(self, monkeypatch):
         # resolve_and_pin returns a pinned ip distinct from the CONNECT host;
         # assert the proxy dials the pinned ip.

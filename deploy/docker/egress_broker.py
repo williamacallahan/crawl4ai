@@ -51,22 +51,6 @@ def _listed(value: str) -> list[str]:
     return [item.strip() for item in value.split(",") if item.strip()]
 
 
-def parse_host_suffixes(value: str) -> tuple[str, ...]:
-    """Comma-separated zone names, lowercased, without surrounding dots."""
-    return tuple(item.strip(".").lower() for item in _listed(value) if item.strip("."))
-
-
-# Operator refusals, set at deploy. A host whose access control trusts this
-# server's egress address resolves to a global address, so the is_global rule
-# admits it; the operator names such zones, and any networks it owns, here.
-# A malformed network fails startup instead of silently refusing nothing.
-_BLOCKED_HOST_SUFFIXES = parse_host_suffixes(os.environ.get("CRAWL4AI_BLOCKED_HOST_SUFFIXES", ""))
-_BLOCKED_NETWORKS = tuple(
-    ipaddress.ip_network(item, strict=False)
-    for item in _listed(os.environ.get("CRAWL4AI_BLOCKED_NETWORKS", ""))
-)
-
-
 def _ascii_host(host: str) -> str:
     """The name the resolver and the browser will use: IDNA folds fullwidth
     letters and the ideographic dots onto their ASCII forms."""
@@ -74,8 +58,39 @@ def _ascii_host(host: str) -> str:
     try:
         folded = folded.encode("idna").decode("ascii")
     except UnicodeError:
-        folded = folded.replace("。", ".").replace("｡", ".")
+        folded = folded.replace("\u3002", ".").replace("\uff61", ".")
     return folded.rstrip(".")
+
+
+def parse_host_suffixes(value: str) -> tuple[str, ...]:
+    """Comma-separated zone names, folded the way request hostnames are, so a
+    zone written in Unicode matches its ASCII form. A URL, a port or a space
+    in an entry is a configuration error, not a zone that never matches."""
+    zones = []
+    for item in _listed(value):
+        zone = _ascii_host(item.strip("."))
+        if not zone:
+            continue
+        if any(character in zone for character in "/:@ \t"):
+            raise ValueError(f"CRAWL4AI_BLOCKED_HOST_SUFFIXES entry is not a zone name: {item!r}")
+        zones.append(zone)
+    return tuple(zones)
+
+
+def parse_networks(value: str) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+    """Comma-separated CIDRs; a malformed entry raises."""
+    return tuple(ipaddress.ip_network(item, strict=False) for item in _listed(value))
+
+
+# Operator refusals, set at deploy. A host whose access control trusts this
+# server's egress address resolves to a global address, so the is_global rule
+# admits it; the operator names such zones, and any networks it owns, here.
+# A malformed entry fails startup instead of silently refusing nothing. These
+# govern crawl, redirect, browser and webhook targets, which all pass
+# resolve_and_pin; the archive client and the server's own service
+# connections (Redis, the model provider, Sentry) do not.
+_BLOCKED_HOST_SUFFIXES = parse_host_suffixes(os.environ.get("CRAWL4AI_BLOCKED_HOST_SUFFIXES", ""))
+_BLOCKED_NETWORKS = parse_networks(os.environ.get("CRAWL4AI_BLOCKED_NETWORKS", ""))
 
 
 def in_operator_zone(host: str) -> bool:
@@ -85,7 +100,7 @@ def in_operator_zone(host: str) -> bool:
 
 
 def _is_internal_name(host: str) -> bool:
-    low = _ascii_host(host)
+    low = host.lower()
     return low in _BLOCKED_HOSTNAMES or low.startswith("host.docker.internal")
 
 
