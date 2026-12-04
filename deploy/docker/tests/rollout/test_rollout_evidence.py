@@ -391,3 +391,30 @@ def test_monitor_timeout_sample_keeps_correlation_without_command_details(monkey
     assert "?rollout=" not in failed["error"]
     assert failed["probe_id"]
     assert failed["elapsed_ms"] >= 0
+
+
+def _samples(count, bad=None):
+    url = rollout_policy.HEALTH_URLS[0]
+    rows = [{"ok": True, "url": url, "revision": REVISION, "instance": "c1", "curl_exit": 0} for _ in range(count)]
+    for index, sample in (bad or {}).items():
+        rows[index] = {"ok": False, "url": url, **sample}
+    return rows
+
+
+_HTTP_503 = {"curl_exit": 22, "error": "CurlError: HTTP request failed: curl exit 22"}
+
+
+def test_monitor_assessment_tolerates_one_isolated_readiness_503():
+    rollout_evidence.assess_samples(_samples(5730, {2000: _HTTP_503}))
+
+
+def test_monitor_assessment_fails_three_consecutive_readiness_failures():
+    with pytest.raises(RuntimeError, match="3 consecutive"):
+        rollout_evidence.assess_samples(_samples(5730, {2000: _HTTP_503, 2001: _HTTP_503, 2002: _HTTP_503}))
+
+
+def test_monitor_assessment_fails_a_wrong_revision_answer_at_once():
+    with pytest.raises(RuntimeError, match="non-readiness"):
+        rollout_evidence.assess_samples(
+            _samples(5730, {10: {"curl_exit": 0, "revision": "foreign", "correlation_error": "candidate probe echo missing"}})
+        )

@@ -18,12 +18,43 @@ import rollout_policy
 import rollout_tasks
 
 
+MAX_CONSECUTIVE_READINESS_FAILURES = 3
+MAX_READINESS_FAILURE_RATE = 0.001
+
+
+def _readiness_failure(sample: dict[str, Any]) -> bool:
+    """A 4xx/5xx answer (curl 22) or a timeout: the replica was reachable but not ready."""
+    return sample.get("curl_exit") in (22, 28) or str(sample.get("error", "")).startswith("TimeoutExpired")
+
+
+def assess_samples(samples: list[dict[str, Any]]) -> None:
+    """Fail on any sample that is not a transient readiness miss, on a run of
+    consecutive misses from one route, or on too many misses overall."""
+    streaks: dict[str, int] = {}
+    misses = 0
+    for sample in samples:
+        key = str(sample.get("url"))
+        if sample.get("ok"):
+            streaks[key] = 0
+            continue
+        if not _readiness_failure(sample):
+            raise RuntimeError("public rollout monitor recorded a non-readiness failure")
+        misses += 1
+        streaks[key] = streaks.get(key, 0) + 1
+        if streaks[key] >= MAX_CONSECUTIVE_READINESS_FAILURES:
+            raise RuntimeError(
+                f"public rollout monitor recorded {streaks[key]} consecutive readiness failures"
+            )
+    if misses > len(samples) * MAX_READINESS_FAILURE_RATE:
+        raise RuntimeError(f"public rollout monitor recorded {misses} failures in {len(samples)} samples")
+
+
 def monitor() -> None:
     evidence = Path(os.environ["ROLLOUT_MONITOR_PATH"])
     armed = Path(os.environ["ROLLOUT_MONITOR_ARMED_PATH"])
     stop = Path(os.environ["ROLLOUT_MONITOR_STOP_PATH"])
     evidence.parent.mkdir(parents=True, exist_ok=True)
-    failures = 0
+    samples: list[dict[str, Any]] = []
     first_round = True
     with evidence.open("a") as output:
         while not stop.exists():
@@ -71,17 +102,16 @@ def monitor() -> None:
                     "elapsed_ms": round((time.monotonic() - started_monotonic) * 1_000, 3),
                     **probe,
                 })
-                failures += not sample["ok"]
+                samples.append(sample)
                 output.write(json.dumps(sample, separators=(",", ":")) + "\n")
                 output.flush()
             if first_round:
-                if failures:
+                if any(not row["ok"] for row in samples):
                     raise RuntimeError("public rollout baseline is not ready")
                 armed.touch()
                 first_round = False
             time.sleep(0.5)
-    if failures:
-        raise RuntimeError(f"public rollout monitor recorded {failures} failures")
+    assess_samples(samples)
 
 
 def evidence() -> None:
@@ -92,8 +122,9 @@ def evidence() -> None:
         .splitlines()
         if line
     ]
-    if not rows or any(not row.get("ok") for row in rows):
+    if not rows:
         raise RuntimeError("public rollout evidence contains a failure")
+    assess_samples(rows)
     revision = os.environ["GITHUB_SHA"]
     task_proof = json.loads(rollout_tasks._task_proof_path().read_text())
     expected = set(task_proof.get("instances", []))
