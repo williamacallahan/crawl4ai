@@ -30,6 +30,7 @@ from .async_configs import (
     BrowserConfig,
     CrawlerRunConfig,
     HTTPCrawlerConfig,
+    ProxyConfig,
     VirtualScrollConfig,
 )
 from .async_logger import AsyncLogger
@@ -40,6 +41,7 @@ from .browser_manager import (
     RendererCrashTelemetry,
     RendererKill,
     collect_renderer_crash_telemetry,
+    configured_user_agent,
     merge_headers,
     parse_target_crash_event,
 )
@@ -47,8 +49,10 @@ from .browser_budget import page_deadline, within_page_budget
 from .config import SCREENSHOT_HEIGHT_TRESHOLD
 from .js_snippet import load_js_script
 from .models import AsyncCrawlResponse
+from .robots_navigation import RobotsNavigation
 from .ssl_certificate import SSLCertificate
 from .user_agent_generator import UAGen, ValidUAGenerator
+from .utils import RobotsParser, RobotsPolicyRefusal
 
 
 _TARGET_NAVIGATION_REFUSALS: Final = (
@@ -556,7 +560,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         return session_id
 
     async def crawl(
-        self, url: str, config: CrawlerRunConfig, **kwargs
+        self, url: str, config: CrawlerRunConfig | None = None, *, robots_parser: RobotsParser | None = None, **kwargs
     ) -> AsyncCrawlResponse:
         """
         Crawls a given URL or processes raw HTML/local file content based on the URL prefix.
@@ -578,6 +582,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         status_code = 200  # Default for local/raw HTML
 
         if url.startswith(("http://", "https://", "view-source:")):
+            if robots_parser is not None:
+                return await self._crawl_web(url, config, robots_parser=robots_parser)
             return await self._crawl_web(url, config)
 
         elif url.startswith("file://") or url.startswith("raw://") or url.startswith("raw:"):
@@ -633,14 +639,18 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             )
 
     async def _crawl_web(
-        self, url: str, config: CrawlerRunConfig
+        self, url: str, config: CrawlerRunConfig, *, robots_parser: RobotsParser | None = None
     ) -> AsyncCrawlResponse:
         # A navigation timeout alone does not bound evaluate(), content(), hooks,
         # or iframe work. They all spend the same budget, starting at admission.
         seconds = config.page_timeout / 1000
         token = page_deadline.set(asyncio.get_running_loop().time() + seconds)
         try:
-            return await asyncio.wait_for(self._crawl_web_impl(url, config), seconds)
+            crawl = (
+                self._crawl_web_impl(url, config, robots_parser=robots_parser)
+                if robots_parser is not None else self._crawl_web_impl(url, config)
+            )
+            return await asyncio.wait_for(crawl, seconds)
         except asyncio.TimeoutError as error:
             # The step names source text, so it stays in the server log; the
             # message reaches clients through crawl_stats and error_message.
@@ -691,7 +701,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             pass
 
     async def _crawl_web_impl(
-        self, url: str, config: CrawlerRunConfig
+        self, url: str, config: CrawlerRunConfig, *, robots_parser: RobotsParser | None = None
     ) -> AsyncCrawlResponse:
         """
         Internal method to crawl web URLs with the specified configuration.
@@ -748,9 +758,16 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         if ua_changed:
             override_hint = UAGen.generate_client_hints(override_ua)
 
+        if robots_parser is not None and (
+            self.browser_config.browser_type != "chromium" or config.session_id or config.process_iframes
+        ):
+            raise RobotsPolicyRefusal(
+                "Publisher policy requires an isolated Chromium page", status_code=400
+            )
         page = None
         context = None
         execution_session = None
+        robots_navigation = None
         renderer_crashed = False
         browser_pid = None
         renderer_kill = None
@@ -898,6 +915,22 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                         {"User-Agent": override_ua, "sec-ch-ua": override_hint},
                     )
                 await page.set_extra_http_headers(combined_headers)
+
+            if robots_parser is not None:
+                if execution_session is None:
+                    raise RobotsPolicyRefusal.unavailable()
+                proxy = self.browser_config.proxy_config
+                if proxy is not None and not isinstance(proxy, ProxyConfig):
+                    raise RobotsPolicyRefusal.unavailable()
+                robots_navigation = RobotsNavigation(
+                    execution_session,
+                    partial(robots_parser.can_fetch, proxy=proxy.server if proxy else None),
+                    override_ua or configured_user_agent(self.browser_config),
+                )
+                try:
+                    await within_page_budget(robots_navigation.start())
+                except (Error, KeyError, TimeoutError) as error:
+                    raise RobotsPolicyRefusal.unavailable() from error
 
             # await page.goto(URL)
 
@@ -1096,6 +1129,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                         redirected_url = response.url if response else page.url
                         redirected_status_code = response.status if response else None
                     except Error as e:
+                        if robots_navigation is not None:
+                            robots_navigation.raise_if_refused()
                         # Allow navigation to be aborted when downloading files
                         # This is expected behavior for downloads in some browser engines
                         error_detail = str(e)
@@ -1556,6 +1591,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 captured_console.extend(final_messages or [])
 
             # Return complete response
+            if robots_navigation is not None:
+                robots_navigation.raise_if_refused()
             if renderer_crashed:
                 telemetry = await _resolve_crash_telemetry(allow_yield=True)
                 if renderer_kill is not None:
@@ -1630,6 +1667,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 # Always clean up event listeners to prevent accumulation across
                 # reuses (even for session pages).
                 try:
+                    if robots_navigation is not None:
+                        await asyncio.wait_for(robots_navigation.stop(), PAGE_CLOSE_SECONDS)
                     page.remove_listener("crash", on_crash)
                     page.remove_listener("response", on_document_response)
                     page.remove_listener("framenavigated", on_document_commit)

@@ -29,15 +29,11 @@ QUERY_RULES = "User-agent: *\nDisallow: /*?\n"
 
 
 def _can_fetch(rules, path, tmp_path):
-    """can_fetch for a host whose rules are pre-seeded in the cache.
-
-    Nothing listens on the host and a failed fetch means 'allowed', so a denial
-    can only come from the cached rules.
-    """
-    host = "localhost:8098"
+    """Exercise the exact origin cache without a live robots.txt server."""
+    origin = "http://localhost:8098"
     parser = RobotsParser(cache_dir=str(tmp_path))
-    parser._cache_rules(host, rules)
-    return asyncio.run(parser.can_fetch(f"http://{host}{path}", "bot"))
+    parser._cache_rules(origin, rules)
+    return asyncio.run(parser.can_fetch(f"{origin}{path}", "bot"))
 
 
 @pytest.mark.parametrize("path", ["/", "/article", "/a/b/c"])

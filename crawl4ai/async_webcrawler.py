@@ -51,6 +51,7 @@ from .utils import (
     fast_format_html,
     unexpected_error_message,
     RobotsParser,
+    RobotsPolicyRefusal,
     preprocess_html_for_schema,
     compute_head_fingerprint,
     first_base_href,
@@ -296,8 +297,9 @@ class AsyncWebCrawler:
                 extracted_content = None
                 start_time = time.perf_counter()
 
-                # Try to get cached result if appropriate
-                if cache_context.should_read():
+                # Cache validation makes its own HTTP requests. A crawl with
+                # publisher policy enabled must refresh through navigation.
+                if cache_context.should_read() and not (config.check_robots_txt and config.check_cache_freshness):
                     cached_result = await async_db_manager.aget_cached_url(url)
 
                 # Smart Cache: Validate cache freshness if enabled
@@ -419,27 +421,19 @@ class AsyncWebCrawler:
                 if not cached_result or not html:
                     from urllib.parse import urlparse
 
-                    # Check robots.txt if enabled (once, before any attempts),
-                    # under the agent the crawl will send: its own user_agent,
-                    # except that a persistent browser ignores it and sends the
-                    # configured one (_crawl_web, BrowserManager._new_context).
-                    if config and config.check_robots_txt:
-                        robots_agent = configured_user_agent(self.browser_config)
-                        if config.user_agent and not self.browser_config.use_persistent_context:
-                            robots_agent = config.user_agent
-                        if not await self.robots_parser.can_fetch(url, robots_agent):
-                            return CrawlResultContainer(
-                                CrawlResult(
-                                    url=url,
-                                    html="",
-                                    success=False,
-                                    status_code=403,
-                                    error_message="Access denied by robots.txt",
-                                    response_headers={
-                                        "X-Robots-Status": "Blocked by robots.txt"
-                                    },
-                                )
-                            )
+                    browser_with_policy = None
+                    if config.check_robots_txt and url.startswith(("http://", "https://", "view-source:")):
+                        if isinstance(self.crawler_strategy, AsyncPlaywrightCrawlerStrategy):
+                            browser_with_policy = self.crawler_strategy
+                        else:
+                            robots_agent = config.user_agent or configured_user_agent(self.browser_config)
+                            proxy = self.browser_config.proxy_config
+                            if proxy is not None and not isinstance(proxy, ProxyConfig):
+                                raise RobotsPolicyRefusal.unavailable()
+                            if not await self.robots_parser.can_fetch(
+                                url, robots_agent, proxy=proxy.server if proxy else None
+                            ):
+                                raise RobotsPolicyRefusal.denied()
 
                     # --- Anti-bot retry setup ---
                     # raw: URLs contain caller-provided HTML (e.g. from cache),
@@ -510,8 +504,12 @@ class AsyncWebCrawler:
                                         self.crawler_strategy.update_user_agent(
                                             config.user_agent)
 
-                                    async_response = await self.crawler_strategy.crawl(
-                                        url, config=config)
+                                    if browser_with_policy is not None:
+                                        async_response = await browser_with_policy.crawl(
+                                            url, config=config, robots_parser=self.robots_parser
+                                        )
+                                    else:
+                                        async_response = await self.crawler_strategy.crawl(url, config=config)
 
                                     html, original_bytes, oversized = await self._bound_html(
                                         url, async_response.html, config, async_response, truncate_html)
@@ -595,6 +593,8 @@ class AsyncWebCrawler:
                                         _done = True
                                         break  # Success — exit proxy loop
 
+                                except RobotsPolicyRefusal:
+                                    raise
                                 except Exception as _crawl_err:
                                     _err_telemetry = getattr(_crawl_err, "telemetry", None)
                                     if hasattr(_err_telemetry, "to_dict"):
@@ -837,6 +837,19 @@ class AsyncWebCrawler:
                         config, "session_id", None)
                     return CrawlResultContainer(cached_result)
 
+            except RobotsPolicyRefusal as refusal:
+                headers = {}
+                if refusal.status_code == 403:
+                    headers["X-Robots-Status"] = "Blocked by robots.txt"
+                if refusal.retry_after is not None:
+                    headers["Retry-After"] = refusal.retry_after
+                return CrawlResultContainer(
+                    CrawlResult(
+                        url=url, html="", success=False,
+                        status_code=refusal.status_code, error_message=str(refusal),
+                        response_headers=headers, robots_policy_refused=True,
+                    )
+                )
             except Exception as e:
                 error_message = unexpected_error_message("_crawl_web", sys.exc_info())
 

@@ -138,6 +138,7 @@ class CrawlResult(BaseModel):
     html_original_bytes: Optional[int] = Field(default=None, exclude=True)
     # Request-local renderer crash telemetry; excluded from client/Redis serialization.
     renderer_crash_telemetry: Optional[Dict[str, Any]] = Field(default=None, exclude=True)
+    robots_policy_refused: bool = Field(default=False, exclude=True)
     # Anti-bot retry/proxy usage stats
     crawl_stats: Optional[Dict[str, Any]] = None
 

@@ -288,9 +288,28 @@ def join_base_href(page_url: str, base_href: Optional[str]) -> str:
         return page_url
 
 
+class RobotsPolicyRefusal(RuntimeError):
+    """A navigation stopped without requesting the document."""
+
+    def __init__(self, message: str, *, status_code: int, retry_after: str | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+    @classmethod
+    def denied(cls):
+        return cls("Access denied by robots.txt", status_code=403)
+
+    @classmethod
+    def unavailable(cls, retry_after: str | None = None):
+        return cls("Publisher robots.txt policy is unavailable", status_code=503, retry_after=retry_after)
+
+
 class RobotsParser:
-    # Default 7 days cache TTL
     CACHE_TTL = 7 * 24 * 60 * 60
+    MAX_POLICY_BYTES = 500 * 1024
+    MAX_POLICY_REDIRECTS = 5
+    POLICY_TIMEOUT_SECONDS = 2
 
     def __init__(self, cache_dir=None, cache_ttl=None):
         self.cache_dir = cache_dir or os.path.join(get_home_folder(), ".crawl4ai", "robots")
@@ -313,7 +332,7 @@ class RobotsParser:
             """)
             conn.execute("CREATE INDEX IF NOT EXISTS idx_domain ON robots_cache(domain)")
 
-    def _get_cached_rules(self, domain: str) -> tuple[str, bool]:
+    def _get_cached_rules(self, domain: str) -> tuple[str | None, bool]:
         """Get cached rules. Returns (rules, is_fresh)"""
         with sqlite3.connect(self.db_path) as conn:
             cursor = conn.execute(
@@ -343,54 +362,66 @@ class RobotsParser:
                 (domain, content, int(time.time()), hash_val),
             )
 
-    async def can_fetch(self, url: str, user_agent: str = "*") -> bool:
-        """
-        Check if URL can be fetched according to robots.txt rules.
-        
-        Args:
-            url: The URL to check
-            user_agent: User agent string to check against (default: "*")
-            
-        Returns:
-            bool: True if allowed, False if disallowed by robots.txt
-        """
-        # Handle empty/invalid URLs
+    @staticmethod
+    def _origin(url: str) -> str:
         try:
             parsed = urlparse(url)
-            domain = parsed.netloc
-            if not domain:
-                return True
-        except Exception as _ex:
-            return True
+            if (
+                parsed.scheme in ("http", "https")
+                and parsed.hostname is not None
+                and parsed.username is None
+                and parsed.password is None
+            ):
+                return f"{parsed.scheme}://{parsed.netloc.lower()}"
+        except ValueError:
+            pass
+        raise RobotsPolicyRefusal.unavailable()
 
-        # Fast path - check cache first
-        rules, is_fresh = self._get_cached_rules(domain)
-        
-        # If rules not found or stale, fetch new ones
+    async def _fetch_policy(self, origin: str, proxy: str | None) -> str:
+        policy_url = f"{origin}/robots.txt"
+        try:
+            async with asyncio.timeout(self.POLICY_TIMEOUT_SECONDS):
+                async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
+                    for _ in range(self.MAX_POLICY_REDIRECTS + 1):
+                        async with session.get(policy_url, proxy=proxy, allow_redirects=False) as response:
+                            status = response.status
+                            if status == 200:
+                                try:
+                                    await response.content.readexactly(self.MAX_POLICY_BYTES + 1)
+                                except asyncio.IncompleteReadError as body:
+                                    return body.partial.decode("utf-8-sig", errors="replace")
+                                raise RobotsPolicyRefusal.unavailable()
+                            if status in (401, 403):
+                                raise RobotsPolicyRefusal.denied()
+                            if status in (404, 410):
+                                return ""
+                            if status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
+                                next_url = urljoin(policy_url, response.headers["Location"])
+                                next_origin = self._origin(next_url)
+                                if policy_url.startswith("https:") and not next_origin.startswith("https:"):
+                                    raise RobotsPolicyRefusal.unavailable()
+                                policy_url = next_url
+                                continue
+                            raise RobotsPolicyRefusal.unavailable(response.headers.get("Retry-After"))
+        except (aiohttp.ClientError, OSError, TimeoutError) as error:
+            raise RobotsPolicyRefusal.unavailable() from error
+        raise RobotsPolicyRefusal.unavailable()
+
+    async def can_fetch(
+        self, url: str, user_agent: str = "*", *, proxy: str | None = None
+    ) -> bool:
+        """Check the exact origin's rules; an unreadable policy cannot grant access."""
+        origin = self._origin(url)
+        rules, is_fresh = self._get_cached_rules(origin)
         if not is_fresh:
+            rules = await self._fetch_policy(origin, proxy)
             try:
-                # Ensure we use the same scheme as the input URL
-                scheme = parsed.scheme or 'http'
-                robots_url = f"{scheme}://{domain}/robots.txt"
-                
-                async with aiohttp.ClientSession() as session:
-                    async with session.get(robots_url, timeout=2, ssl=False) as response:
-                        if response.status != 200:
-                            return True
-                        rules = await response.text()
-            except Exception:
-                return True
-            try:
-                self._cache_rules(domain, rules)
+                self._cache_rules(origin, rules)
             except sqlite3.Error as error:
                 logging.getLogger(__name__).warning(
                     "Could not refresh cached robots.txt rules (%s)", type(error).__name__
                 )
-
-        if not rules:
-            return True
-
-        return robots_allows(rules, user_agent, url)
+        return not rules or robots_allows(rules, user_agent, url)
 
     def clear_cache(self):
         """Clear all cached robots.txt entries"""

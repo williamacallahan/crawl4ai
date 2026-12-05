@@ -483,6 +483,12 @@ class CrawlResponse(dict):
 
 def _raise_for_crawl_failure(result, *, url: Optional[str] = None, correlate_error: bool = False):
     if not result.success:
+        if getattr(result, "robots_policy_refused", False):
+            raise HTTPException(
+                status_code=result.status_code,
+                detail=result.error_message,
+                headers=result.response_headers,
+            )
         crash_telemetry = getattr(result, "renderer_crash_telemetry", None)
         detail = (
             public_crawl_error(

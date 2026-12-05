@@ -12,11 +12,14 @@ sequence (results[0], len(results), for r in results, async for r in results)
 tutorial example (async for). These tests pin the contract so a future
 refactor cannot silently reintroduce the bare-CrawlResult branch.
 
-Each test drives arun() end-to-end against a real local aiohttp server that
-serves a blocking /robots.txt (Disallow: /). No mocking.
+The local origins exercise publisher rules and count requests at the final
+URL separately from robots.txt reads.
 """
 
+import asyncio
 import socket
+from collections import Counter
+from contextlib import asynccontextmanager
 
 import pytest
 from aiohttp import web
@@ -43,26 +46,30 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
+def _index_page(agent):
+    paras = "".join(
+        f"<p>Paragraph number {i} with some real sentences.</p>"
+        for i in range(20)
+    )
+    return web.Response(
+        text=(
+            "<html><head><title>Test Page</title></head><body>"
+            f"<h1>Hello World</h1>{paras}"
+            f"<p id=\"agent\">{agent}</p></body></html>"
+        ),
+        content_type="text/html",
+    )
+
+
 async def _start_server(port: int, robots_body: str):
     """Start a server with /robots.txt and a substantial HTML index page."""
     app = web.Application()
 
-    async def robots(_req):
+    async def robots(_):
         return web.Response(text=robots_body, content_type="text/plain")
 
     async def index(req):
-        paras = "".join(
-            f"<p>Paragraph number {i} with some real sentences.</p>"
-            for i in range(20)
-        )
-        return web.Response(
-            text=(
-                "<html><head><title>Test Page</title></head><body>"
-                f"<h1>Hello World</h1>{paras}"
-                f"<p id=\"agent\">{req.headers.get('User-Agent')}</p></body></html>"
-            ),
-            content_type="text/html",
-        )
+        return _index_page(req.headers.get("User-Agent"))
 
     app.router.add_get("/robots.txt", robots)
     app.router.add_get("/", index)
@@ -225,3 +232,111 @@ async def test_robots_checks_the_agent_the_crawl_sends(persistent, headers, sent
                 assert f'<p id="agent">{sent}</p>' in result.html
     finally:
         await runner.cleanup()
+
+
+@asynccontextmanager
+async def _counted_origin(
+    *, cross_origin=None, policy_entered=None, release_policy=None, retry_after=None
+):
+    hits = Counter()
+
+    async def serve(request):
+        path = request.path
+        hits[path] += 1
+        if path == "/robots.txt":
+            if retry_after is not None:
+                return web.Response(status=503, headers={"Retry-After": retry_after})
+            if policy_entered is not None and release_policy is not None:
+                policy_entered.set()
+                await release_policy.wait()
+            return web.Response(text="User-agent: *\nDisallow: /denied\n")
+        if path.startswith("/same/"):
+            return web.Response(status=302, headers={"Location": path.removeprefix("/same")})
+        if path.startswith("/cross/") and cross_origin is not None:
+            return web.Response(
+                status=302, headers={"Location": cross_origin + path.removeprefix("/cross")}
+            )
+        return _index_page(request.headers.get("User-Agent"))
+
+    app = web.Application()
+    app.router.add_get("/{path:.*}", serve)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        host, port = runner.addresses[0]
+        yield f"http://{host}:{port}", hits
+    finally:
+        await runner.cleanup()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["initial", "same", "cross"])
+@pytest.mark.parametrize("allowed", [False, True], ids=["denied", "allowed"])
+async def test_robots_policy_checks_each_navigation_before_sending_it(
+    route, allowed, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("CRAWL4_AI_BASE_DIRECTORY", str(tmp_path))
+    destination = "/allowed" if allowed else "/denied"
+    seed = destination if route == "initial" else f"/{route}{destination}"
+    async with _counted_origin() as (target_origin, target_hits):
+        async with _counted_origin(cross_origin=target_origin) as (origin, hits):
+            # Production also uses request routing for asset limits.
+            async with AsyncWebCrawler(config=_BROWSER_CONFIG.clone(text_mode=True)) as crawler:
+                result = await crawler.arun(url=origin + seed, config=_blocked_config())
+
+            destination_hits = target_hits if route == "cross" else hits
+            if route != "initial":
+                assert hits[seed] == 1
+            assert destination_hits[destination] == int(allowed)
+            assert destination_hits["/robots.txt"] == 1
+            if allowed:
+                assert result.success is True
+                assert "Hello World" in result.html
+            else:
+                assert result.success is False
+                assert result.status_code == 403
+                assert result.response_headers["X-Robots-Status"] == "Blocked by robots.txt"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_redirect_does_not_release_the_paused_document(tmp_path, monkeypatch):
+    monkeypatch.setenv("CRAWL4_AI_BASE_DIRECTORY", str(tmp_path))
+    policy_entered, release_policy = asyncio.Event(), asyncio.Event()
+    async with _counted_origin(
+        policy_entered=policy_entered, release_policy=release_policy,
+    ) as (target_origin, target_hits):
+        async with _counted_origin(cross_origin=target_origin) as (origin, hits):
+            async with AsyncWebCrawler(config=_BROWSER_CONFIG) as crawler:
+                task = asyncio.create_task(crawler.arun(
+                    url=f"{origin}/cross/denied", config=_blocked_config(),
+                ))
+                try:
+                    await asyncio.wait_for(policy_entered.wait(), timeout=5)
+                    assert hits["/cross/denied"] == 1
+                finally:
+                    task.cancel()
+                    try:
+                        with pytest.raises(asyncio.CancelledError):
+                            await task
+                    finally:
+                        release_policy.set()
+                control = await crawler.arun(url=f"{target_origin}/allowed", config=_blocked_config())
+                assert control.success is True
+                assert target_hits["/allowed"] == 1
+                assert target_hits["/denied"] == 0
+
+
+@pytest.mark.asyncio
+async def test_redirect_policy_outage_keeps_retry_after_and_sends_no_document(tmp_path, monkeypatch):
+    monkeypatch.setenv("CRAWL4_AI_BASE_DIRECTORY", str(tmp_path))
+    async with _counted_origin(retry_after="90") as (target_origin, target_hits):
+        async with _counted_origin(cross_origin=target_origin) as (origin, hits):
+            async with AsyncWebCrawler(config=_BROWSER_CONFIG) as crawler:
+                result = await crawler.arun(url=f"{origin}/cross/allowed", config=_blocked_config())
+    assert hits["/cross/allowed"] == 1
+    assert target_hits["/robots.txt"] == 1
+    assert target_hits["/allowed"] == 0
+    assert result.success is False
+    assert result.status_code == 503
+    assert result.response_headers == {"Retry-After": "90"}

@@ -113,6 +113,24 @@ def test_crawl_failure_is_reported_as_sanitized_bad_gateway(error_message, expec
     assert raised.value.detail == expected_detail
 
 
+@pytest.mark.parametrize("status_code,detail,headers", [
+    (403, "Access denied by robots.txt", {"X-Robots-Status": "Blocked by robots.txt"}),
+    (503, "Publisher robots.txt policy is unavailable", {"Retry-After": "120"}),
+])
+def test_robots_failure_keeps_http_status_and_retry_delay(status_code, detail, headers):
+    result = CrawlResult(
+        url="https://publisher.example/story", html="", success=False,
+        status_code=status_code, error_message=detail, response_headers=headers,
+        robots_policy_refused=True,
+    )
+    with pytest.raises(HTTPException) as raised:
+        _raise_for_crawl_failure(result, correlate_error=True)
+    assert raised.value.status_code == status_code
+    assert raised.value.detail == detail
+    assert raised.value.headers == headers
+    assert "robots_policy_refused" not in result.model_dump()
+
+
 @pytest.mark.parametrize("error_message,expected_detail", [
     ("Blocked by anti-bot protection: challenge", "Blocked by anti-bot protection: challenge"),
     ("Permission denied: /app/private/cache.db", "Crawl failed"),
