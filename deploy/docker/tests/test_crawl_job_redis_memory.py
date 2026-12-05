@@ -30,6 +30,38 @@ def redis_maxmemory(url, maxmemory, policy=None):
         client.close()
 
 
+@contextmanager
+def redis_memory_full(url):
+    """Leave Redis over a noeviction maxmemory so deny-OOM writes are refused.
+
+    maxmemory is set just above current usage (a value below usage makes Redis
+    log a warning). Filler writes then use up the headroom: Redis counts a
+    command's own buffer against the limit, so each size is written until
+    Redis refuses it, then a smaller size, down to a few bytes, which leaves
+    the limit exceeded by less than any later write.
+    """
+    limit = used_memory(url) + MIB
+    with redis_maxmemory(url, limit, "noeviction"):
+        client = redis.from_url(url)
+        filler = []
+        try:
+            size = MIB // 8
+            while size >= 64:
+                try:
+                    filler.append(f"memory-full-filler-{len(filler)}")
+                    client.set(filler[-1], b"x" * size)
+                except redis.exceptions.OutOfMemoryError:
+                    filler.pop()
+                    size //= 2
+                if len(filler) > 4096:
+                    raise AssertionError("filler writes never reached maxmemory")
+            yield
+        finally:
+            if filler:
+                client.delete(*filler)
+            client.close()
+
+
 def used_memory(url):
     client = redis.from_url(url)
     try:
@@ -188,7 +220,7 @@ async def test_script_write_over_noeviction_maxmemory_raises_out_of_memory(redis
         entry = (await queue.read_new("worker-a"))[0]
         payload = await queue.load_payload(entry.task_id)
         attempt = await queue.start_attempt(entry, payload, "worker-a")
-        with redis_maxmemory(redis_url, 1, "noeviction"):
+        with redis_memory_full(redis_url):
             with pytest.raises(redis.exceptions.OutOfMemoryError):
                 await queue.complete(entry, payload, attempt, result={"ok": True})
         assert await client.hget(queue.task_key(task_id), "status") == "processing"
