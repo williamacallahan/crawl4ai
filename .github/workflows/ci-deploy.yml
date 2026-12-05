@@ -29,20 +29,26 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    services:
-      redis:
-        image: docker.io/library/redis:7.4.11-alpine
-        ports:
-          - 6379/tcp
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 2s
-          --health-timeout 2s
-          --health-retries 15
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
+
+      # A service container cannot take a config file, so Redis starts here with
+      # one; without it Redis logs "no config file specified" on every run.
+      - name: Start Redis
+        run: |
+          docker run -d --name ci-redis -p 127.0.0.1::6379 \
+            -v "$PWD/.github/redis-ci.conf:/usr/local/etc/redis/redis.conf:ro" \
+            --health-cmd "redis-cli ping" --health-interval 2s \
+            --health-timeout 2s --health-retries 15 \
+            docker.io/library/redis:7.4.11-alpine redis-server /usr/local/etc/redis/redis.conf
+          for _ in $(seq 30); do
+            [ "$(docker inspect -f '{{.State.Health.Status}}' ci-redis)" = healthy ] && break
+            sleep 2
+          done
+          test "$(docker inspect -f '{{.State.Health.Status}}' ci-redis)" = healthy
+          echo "REDIS_HOST_PORT=$(docker port ci-redis 6379/tcp | head -n1 | sed 's/.*://')" >> "$GITHUB_ENV"
 
       - name: Install uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
@@ -57,7 +63,7 @@ jobs:
 
       - name: Unit gate
         env:
-          REDIS_URL: redis://127.0.0.1:${{ job.services.redis.ports['6379'] }}/0
+          REDIS_URL: redis://127.0.0.1:${{ env.REDIS_HOST_PORT }}/0
         run: |
           # Directory discovery, not a file list: a test added by a PR runs
           # here automatically (issue #72). --ignore is the explicit opt-out
@@ -103,6 +109,12 @@ jobs:
             --ignore=tests/regression/test_reg_edge_cases.py \
             --ignore=tests/regression/test_reg_extraction.py
 
+      - name: Stop Redis
+        if: always()
+        run: |
+          if [ "${{ job.status }}" != success ]; then docker logs ci-redis || true; fi
+          docker rm --force ci-redis
+
   # Each architecture builds on a runner of that architecture. QEMU emulation is
   # NOT viable here: the Dockerfile launches Chromium as a build-time smoke test
   # and emulated Chromium dies with SIGSEGV.
@@ -129,6 +141,23 @@ jobs:
 
       # Secrets arrive via env, never interpolated into the shell line, so they
       # cannot land in the command string or a trace.
+      # A job-private Docker config whose credsStore answers from the step
+      # environment (.github/bin/docker-credential-envcreds), so the Nexus
+      # password never lands in config.json. The runner's CLI plugins and
+      # buildx builders stay reachable through symlinks.
+      - name: Use environment-backed registry credentials
+        run: |
+          config_dir="$RUNNER_TEMP/docker-config"
+          mkdir -p "$config_dir"
+          for shared in cli-plugins buildx contexts; do
+            if [ -e "${DOCKER_CONFIG:-$HOME/.docker}/$shared" ]; then
+              ln -sfn "${DOCKER_CONFIG:-$HOME/.docker}/$shared" "$config_dir/$shared"
+            fi
+          done
+          printf '{"credsStore":"envcreds"}\n' > "$config_dir/config.json"
+          echo "DOCKER_CONFIG=$config_dir" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/.github/bin" >> "$GITHUB_PATH"
+
       - name: Registry login
         env:
           REGISTRY_USER: ${{ secrets.NEXUS_DOCKER_USERNAME }}
@@ -142,6 +171,8 @@ jobs:
       # which silently drops the arch from the final list.
       - name: Build and push ${{ matrix.arch }}
         env:
+          REGISTRY_USER: ${{ secrets.NEXUS_DOCKER_USERNAME }}
+          REGISTRY_PASS: ${{ secrets.NEXUS_DOCKER_PASSWORD }}
           GIT_SHA: ${{ github.sha }}
           ARCH: ${{ matrix.arch }}
         run: |
@@ -204,6 +235,23 @@ jobs:
           clean: false
           persist-credentials: false
 
+      # A job-private Docker config whose credsStore answers from the step
+      # environment (.github/bin/docker-credential-envcreds), so the Nexus
+      # password never lands in config.json. The runner's CLI plugins and
+      # buildx builders stay reachable through symlinks.
+      - name: Use environment-backed registry credentials
+        run: |
+          config_dir="$RUNNER_TEMP/docker-config"
+          mkdir -p "$config_dir"
+          for shared in cli-plugins buildx contexts; do
+            if [ -e "${DOCKER_CONFIG:-$HOME/.docker}/$shared" ]; then
+              ln -sfn "${DOCKER_CONFIG:-$HOME/.docker}/$shared" "$config_dir/$shared"
+            fi
+          done
+          printf '{"credsStore":"envcreds"}\n' > "$config_dir/config.json"
+          echo "DOCKER_CONFIG=$config_dir" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/.github/bin" >> "$GITHUB_PATH"
+
       - name: Registry login
         env:
           REGISTRY_USER: ${{ secrets.NEXUS_DOCKER_USERNAME }}
@@ -215,6 +263,8 @@ jobs:
       - name: Publish multi-arch manifest
         id: manifest
         env:
+          REGISTRY_USER: ${{ secrets.NEXUS_DOCKER_USERNAME }}
+          REGISTRY_PASS: ${{ secrets.NEXUS_DOCKER_PASSWORD }}
           GIT_SHA: ${{ github.sha }}
         run: |
           docker manifest rm "${IMAGE}:${GIT_SHA}" 2>/dev/null || true
@@ -229,6 +279,8 @@ jobs:
       # the arm64 swarm node, so fail loudly here instead.
       - name: Assert both architectures published
         env:
+          REGISTRY_USER: ${{ secrets.NEXUS_DOCKER_USERNAME }}
+          REGISTRY_PASS: ${{ secrets.NEXUS_DOCKER_PASSWORD }}
           GIT_SHA: ${{ github.sha }}
         run: |
           docker manifest inspect "${IMAGE}:${GIT_SHA}" \
@@ -267,6 +319,23 @@ jobs:
       # verify_rollout seeds the rollback source here: Dokploy tags the running
       # service image on this host before it touches the service, and the pull
       # that guarantees it is present needs registry auth like build and merge.
+      # A job-private Docker config whose credsStore answers from the step
+      # environment (.github/bin/docker-credential-envcreds), so the Nexus
+      # password never lands in config.json. The runner's CLI plugins and
+      # buildx builders stay reachable through symlinks.
+      - name: Use environment-backed registry credentials
+        run: |
+          config_dir="$RUNNER_TEMP/docker-config"
+          mkdir -p "$config_dir"
+          for shared in cli-plugins buildx contexts; do
+            if [ -e "${DOCKER_CONFIG:-$HOME/.docker}/$shared" ]; then
+              ln -sfn "${DOCKER_CONFIG:-$HOME/.docker}/$shared" "$config_dir/$shared"
+            fi
+          done
+          printf '{"credsStore":"envcreds"}\n' > "$config_dir/config.json"
+          echo "DOCKER_CONFIG=$config_dir" >> "$GITHUB_ENV"
+          echo "$GITHUB_WORKSPACE/.github/bin" >> "$GITHUB_PATH"
+
       - name: Registry login
         env:
           REGISTRY_USER: ${{ secrets.NEXUS_DOCKER_USERNAME }}
@@ -277,6 +346,8 @@ jobs:
 
       - name: Deploy through the native Swarm VIP
         env:
+          REGISTRY_USER: ${{ secrets.NEXUS_DOCKER_USERNAME }}
+          REGISTRY_PASS: ${{ secrets.NEXUS_DOCKER_PASSWORD }}
           DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
           DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
           CRAWL4AI_LLM_BASE_URL: ${{ secrets.CRAWL4AI_LLM_BASE_URL }}
