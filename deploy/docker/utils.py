@@ -539,13 +539,28 @@ def correlated_error(
     return CorrelatedError(f"{public} (correlation_id={cid})", cid)
 
 
+_KNOWN_NAVIGATION_CODES = frozenset({
+    "ERR_ABORTED", "ERR_ADDRESS_UNREACHABLE", "ERR_CERT_AUTHORITY_INVALID",
+    "ERR_CERT_COMMON_NAME_INVALID", "ERR_CERT_DATE_INVALID", "ERR_CONNECTION_CLOSED",
+    "ERR_CONNECTION_REFUSED", "ERR_CONNECTION_RESET", "ERR_CONNECTION_TIMED_OUT",
+    "ERR_EMPTY_RESPONSE", "ERR_FAILED", "ERR_HTTP2_PROTOCOL_ERROR",
+    "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED", "ERR_SSL_PROTOCOL_ERROR",
+    "ERR_TOO_MANY_REDIRECTS", "ERR_TUNNEL_CONNECTION_FAILED",
+})
+# Each shape is anchored at the start: the public detail and the library's own
+# lines begin with these prefixes, while upstream text and echoed URLs never do.
 _FAILURE_REASON_PATTERNS = (
-    (re.compile(r"net::(ERR_[A-Z0-9_]{1,64})"), lambda m: m.group(1).lower()),
-    (re.compile(r"Timeout \d{1,9}ms exceeded"), lambda _m: "navigation_timeout"),
-    (_PAGE_TIMEOUT, lambda _m: "page_timeout"),
-    (_RESOURCE_REJECTION, lambda _m: "browser_drained"),
+    (re.compile(r"(?:Crawl failed|Page\.goto): net::(ERR_[A-Z0-9_]{1,64})(?![A-Z0-9_])"),
+     lambda m: m.group(1).lower() if m.group(1) in _KNOWN_NAVIGATION_CODES else "navigation_error_other"),
+    (re.compile(r"(?:Crawl failed|Page\.goto): Timeout \d{1,9}ms exceeded"),
+     lambda _m: "navigation_timeout"),
+    (re.compile(r"(?:Crawl failed|Error|All proxies failed): Page timeout after \d{1,9}ms"),
+     lambda _m: "page_timeout"),
+    (re.compile(
+        r"(?:Crawl failed|Error|All proxies failed): Target closed: browser drained by the resource watchdog"),
+     lambda _m: "browser_drained"),
     (_RENDERER_RESOURCE_OUTCOME, lambda _m: "renderer_resource_limit"),
-    (re.compile(r"anti-?bot", re.IGNORECASE), lambda _m: "anti_bot"),
+    (re.compile(r"Blocked by anti-bot protection"), lambda _m: "anti_bot"),
 )
 
 
@@ -553,14 +568,14 @@ def markdown_failure_reason(detail: object, status_code: int) -> str:
     """Closed-vocabulary reason for a Markdown failure, safe for the terminal event.
 
     The client-safe detail can carry upstream text (URLs included), so only a
-    recognized shape survives as a token; an unrecognized message is
-    `unclassified` and an absent one `unknown`.
+    recognized, start-anchored shape survives, as a fixed token; an unrecognized
+    message is `unclassified` and an absent one `unknown`.
     """
     message = str(detail or "").strip()
     if not message:
         return "unknown"
     for pattern, token in _FAILURE_REASON_PATTERNS:
-        match = pattern.search(message)
+        match = pattern.match(message)
         if match:
             return token(match)
     if status_code == 504:

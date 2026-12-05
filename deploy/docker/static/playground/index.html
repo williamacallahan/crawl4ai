@@ -440,7 +440,8 @@
             // 7017316 replaced client-facing crawl detail with a correlation id so
             // an operator can grep the log for it; keep it reachable from the UI.
             const cid = body && body.correlation_id;
-            return cid ? `${message} (correlation_id: ${cid})` : message;
+            const shown = cid && message.endsWith(`(correlation_id=${cid})`);
+            return cid && !shown ? `${message} (correlation_id: ${cid})` : message;
         }
 
         function applyToken() {

@@ -703,6 +703,25 @@ def _log_markdown_terminal(
 # versions, resolved internal IPs and sometimes secrets. Centralize: 5xx
 # responses are generic + carry a correlation id; the full detail is logged
 # server-side. 4xx developer messages are preserved.
+def _markdown_failure_outcome(error: Exception) -> tuple[int, object]:
+    """The status and client detail /md's handlers will answer this failure with."""
+    if isinstance(error, _StarletteHTTPException):
+        return error.status_code, error.detail
+    if isinstance(error, TargetResolutionUnavailable):
+        return status.HTTP_503_SERVICE_UNAVAILABLE, "Temporary URL resolution failure"
+    if isinstance(error, (RedisConnectionError, RedisTimeoutError, RedisOutOfMemoryError)):
+        return status.HTTP_503_SERVICE_UNAVAILABLE, None
+    if isinstance(error, ArchiveBudgetSpent):
+        return status.HTTP_429_TOO_MANY_REQUESTS, None
+    return status.HTTP_500_INTERNAL_SERVER_ERROR, None
+
+
+def _correlation_field(exc: BaseException) -> Dict[str, str]:
+    """The id /md assigned to this failure, as a response-body field."""
+    cid = getattr(exc, "correlation_id", None)
+    return {"correlation_id": cid} if cid else {}
+
+
 @app.exception_handler(_StarletteHTTPException)
 async def _http_exception_handler(request: Request, exc: _StarletteHTTPException):
     # 500 is the raw-str(e) leak vector -> genericize with a correlation id.
@@ -714,12 +733,12 @@ async def _http_exception_handler(request: Request, exc: _StarletteHTTPException
         payload = {"error": "Internal server error", "correlation_id": cid}
     else:
         payload = {"detail": exc.detail}
+    if exc.status_code >= 500:
+        payload = {**_correlation_field(exc), **payload}
     headers = getattr(exc, "headers", None)
     if isinstance(exc, MarkdownFailure):
         capture = markdown_capture(exc.result)
         payload.update(capture)
-        if exc.correlation_id and exc.status_code >= 500:
-            payload.setdefault("correlation_id", exc.correlation_id)
         landed_status = capture["redirected_status_code"]
         route = request.scope.get("route")
         landed_url = capture["redirected_url"]
@@ -737,7 +756,7 @@ async def _http_exception_handler(request: Request, exc: _StarletteHTTPException
 @app.exception_handler(TargetResolutionUnavailable)
 async def _target_resolution_unavailable_handler(request: Request, exc: TargetResolutionUnavailable):
     return JSONResponse(
-        {"detail": "Temporary URL resolution failure"},
+        {"detail": "Temporary URL resolution failure", **_correlation_field(exc)},
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         headers={"Retry-After": "30"},
     )
@@ -764,7 +783,8 @@ async def _redis_unavailable_handler(request: Request, exc: Exception):
     """A Redis outage is a retryable dependency failure, not a server bug."""
     logger.warning("redis unavailable for %s: %r", request.url.path, exc)
     return JSONResponse(
-        {"detail": "Crawl4AI state store is unavailable", "code": "redis_unavailable"},
+        {"detail": "Crawl4AI state store is unavailable", "code": "redis_unavailable",
+         **_correlation_field(exc)},
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         headers={"Retry-After": "30"},
     )
@@ -775,7 +795,8 @@ async def _redis_memory_full_handler(request: Request, exc: RedisOutOfMemoryErro
     """Under noeviction a full Redis refuses writes; callers retry once it drains."""
     logger.warning("redis memory full for %s: %r", request.url.path, exc)
     return JSONResponse(
-        {"detail": "Crawl4AI state store is out of memory", "code": "redis_memory_full"},
+        {"detail": "Crawl4AI state store is out of memory", "code": "redis_memory_full",
+         **_correlation_field(exc)},
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         headers={"Retry-After": "30"},
     )
@@ -793,7 +814,7 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
 
 @app.exception_handler(Exception)
 async def _unhandled_exception_handler(request: Request, exc: Exception):
-    cid = uuid.uuid4().hex[:12]
+    cid = getattr(exc, "correlation_id", None) or uuid.uuid4().hex[:12]
     logger.exception("unhandled exception [cid=%s]", cid)
     return JSONResponse(
         {"error": "Internal server error", "correlation_id": cid},
@@ -870,18 +891,20 @@ async def get_markdown(
             redis, body.url, body.f, body.q, body.c, config, body.provider,
             body.temperature, oversize_policy=body.oversize_policy if "oversize_policy" in body.model_fields_set else None,
         )
-    except MarkdownFailure as error:
-        if error.status_code >= 500 and not error.correlation_id:
-            error.correlation_id = uuid.uuid4().hex[:12]
-        _log_markdown_terminal(
-            started_monotonic,
-            error.status_code,
-            "crawl_failure",
-            trace_id,
-            client_request_id,
-            error.correlation_id,
-            markdown_failure_reason(error.detail, error.status_code),
-        )
+    except Exception as error:
+        status_code, detail = _markdown_failure_outcome(error)
+        if status_code >= 500:
+            if not getattr(error, "correlation_id", None):
+                error.correlation_id = uuid.uuid4().hex[:12]
+            _log_markdown_terminal(
+                started_monotonic,
+                status_code,
+                "crawl_failure",
+                trace_id,
+                client_request_id,
+                error.correlation_id,
+                markdown_failure_reason(detail, status_code),
+            )
         raise
     capture = markdown_capture(result)
     original_bytes = capture["html_original_bytes"]

@@ -130,7 +130,10 @@ def test_shared_routes_return_opaque_temporary_unavailable(
     headers = {"Authorization": f"Bearer {create_access_token({'sub': 'temporary-route@example.com'})}"}
     response = stock_client.request(method, path, json=body, headers=headers)
     assert response.status_code == 503
-    assert response.json() == {"detail": "Temporary URL resolution failure"}
+    body = response.json()
+    if path == "/md":
+        body.pop("correlation_id")
+    assert body == {"detail": "Temporary URL resolution failure"}
     assert response.headers["Retry-After"] == "30"
     if path in ("/crawl", "/crawl/stream"):
         [completed] = stats.completed_requests
