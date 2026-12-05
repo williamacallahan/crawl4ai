@@ -25,7 +25,7 @@ from crawl_job_worker import CrawlJobWorker  # noqa: E402
 from test_crawl_job_queue_redis import redis_url  # noqa: E402,F401
 
 
-def committed_result(_entry, _payload, _attempt, *, result=None, error=None):
+def committed_result(_entry, _payload, _attempt, *, result=None, error=None, reason=None):
     """Match the queue's committed outcome, including generated public errors."""
     return ("failed" if error else "completed", result, error)
 
@@ -242,7 +242,7 @@ def test_worker_does_not_publish_internal_detail_to_the_job_client(failure):
     assert status == "failed"
     assert message.startswith("Crawl job failed (correlation_id=")
     assert "/app/" not in message and "async_crawler_strategy" not in message
-    queue.complete.assert_awaited_once_with(entry, {}, attempt, error=message)
+    queue.complete.assert_awaited_once_with(entry, {}, attempt, error=message, reason="retry_budget_exhausted")
 
 
 def test_llm_job_failure_does_not_publish_internal_detail(monkeypatch, redis_url):

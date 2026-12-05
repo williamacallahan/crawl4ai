@@ -20,6 +20,11 @@ from utils import failure_reason
     ("Error: Page timeout after 60000ms", 502, "page_timeout"),
     ("Blocked by anti-bot protection: challenge at https://private.example/x", 502, "anti_bot"),
     ("see https://x.example/anti-bot", 502, "unclassified"),
+    ("Target navigation refused: Page.goto: net::ERR_CERT_AUTHORITY_INVALID at https://example.invalid/",
+     502, "err_cert_authority_invalid"),
+    ("Target navigation refused: Page.goto: net::ERR_PRIVATE_MARKER at https://example.invalid/",
+     502, "navigation_error_other"),
+    ("Target navigation refused: Download is starting", 502, "unclassified"),
     ("Every crawled URL failed", 500, "all_urls_failed"),
     ("Crawl job exhausted its retry budget before execution", 500, "retry_budget_exhausted"),
     ("result_too_large: 99 bytes", 500, "result_too_large"),
@@ -114,3 +119,27 @@ def test_markdown_non_render_5xx_responses_share_the_terminal_event_id(
         assert f"correlation_id={response.json()['correlation_id']}" in event
         assert f"status={expected_status} " in event
         assert (response.headers.get("Retry-After") == "30") is headers
+
+
+def test_last_attempt_runtime_failure_logs_the_retry_budget_reason(caplog):
+    import asyncio
+
+    from crawl_job_worker import CrawlJobWorker
+    from test_crawl_job_queue import FakeRedis, NoopWebhook, enqueue, queue_config
+
+    redis = FakeRedis()
+    config = queue_config(max_attempts=2)
+    queue, _task_id = enqueue(redis, config)
+    entry = asyncio.run(queue.read_new("worker-a"))[0]
+
+    async def crawl(_payload):
+        raise RuntimeError("upstream unavailable")
+
+    worker = CrawlJobWorker(queue, config, "worker-a", crawl=crawl, webhook_service=NoopWebhook())
+    with caplog.at_level("INFO", logger="crawl_job_queue"):
+        asyncio.run(worker.process(entry))
+        assert not [r for r in caplog.records if "event=job_terminal" in r.getMessage()]
+        asyncio.run(worker.process(entry))
+    [terminal] = [r.getMessage() for r in caplog.records if "event=job_terminal" in r.getMessage()]
+    assert "status=failed" in terminal
+    assert "reason=retry_budget_exhausted" in terminal

@@ -29,7 +29,7 @@ from redis.exceptions import AuthorizationError as RedisAuthorizationError
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 from redis_config import RESILIENT_CLIENT_KWARGS, build_redis_url
-from utils import correlated_error, load_config, setup_logging
+from utils import RETRY_BUDGET_EXHAUSTED, correlated_error, load_config, setup_logging
 from webhook import WebhookDeliveryService
 
 logger = logging.getLogger(__name__)
@@ -253,6 +253,7 @@ class CrawlJobWorker:
                 payload,
                 attempt,
                 error="Crawl job exhausted its retry budget before execution",
+                reason=RETRY_BUDGET_EXHAUSTED,
             )
             return
 
@@ -328,7 +329,8 @@ class CrawlJobWorker:
             self.queue.settings.max_attempts,
         )
         if attempt.number >= self.queue.settings.max_attempts:
-            return await self.queue.complete(entry, payload, attempt, error=error_message)
+            return await self.queue.complete(
+                entry, payload, attempt, error=error_message, reason=RETRY_BUDGET_EXHAUSTED)
         # Leave the entry pending: cancelling the heartbeat lets its idle time pass
         # lease_seconds so another worker reclaims it through claim_stale.
         await self.queue.mark_retry(entry, payload, self.consumer, attempt, error_message)
@@ -382,7 +384,8 @@ class CrawlJobWorker:
                 status.HTTP_422_UNPROCESSABLE_CONTENT,
             }
             if terminal_input or attempt.number >= self.queue.settings.max_attempts:
-                return await self.queue.complete(entry, payload, attempt, error=error_message)
+                spent = {} if terminal_input else {"reason": RETRY_BUDGET_EXHAUSTED}
+                return await self.queue.complete(entry, payload, attempt, error=error_message, **spent)
             else:
                 logger.warning(
                     "Crawl job %s attempt %s/%s failed; retaining it for lease-based retry: %s",

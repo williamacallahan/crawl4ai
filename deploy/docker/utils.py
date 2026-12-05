@@ -549,8 +549,10 @@ _KNOWN_NAVIGATION_CODES = frozenset({
 })
 # Each shape is anchored at the start: the public detail and the library's own
 # lines begin with these prefixes, while upstream text and echoed URLs never do.
+RETRY_BUDGET_EXHAUSTED = "retry_budget_exhausted"
 _FAILURE_REASON_PATTERNS = (
-    (re.compile(r"(?:Crawl failed|Page\.goto): net::(ERR_[A-Z0-9_]{1,64})(?![A-Z0-9_])"),
+    (re.compile(r"(?:Crawl failed|Page\.goto|Target navigation refused: Page\.goto): "
+                r"net::(ERR_[A-Z0-9_]{1,64})(?![A-Z0-9_])"),
      lambda m: m.group(1).lower() if m.group(1) in _KNOWN_NAVIGATION_CODES else "navigation_error_other"),
     (re.compile(r"(?:Crawl failed|Page\.goto): Timeout \d{1,9}ms exceeded"),
      lambda _m: "navigation_timeout"),
@@ -562,7 +564,7 @@ _FAILURE_REASON_PATTERNS = (
     (_RENDERER_RESOURCE_OUTCOME, lambda _m: "renderer_resource_limit"),
     (re.compile(r"Blocked by anti-bot protection"), lambda _m: "anti_bot"),
     (re.compile(r"Every crawled URL failed"), lambda _m: "all_urls_failed"),
-    (re.compile(r"Crawl job exhausted its retry budget"), lambda _m: "retry_budget_exhausted"),
+    (re.compile(r"Crawl job exhausted its retry budget"), lambda _m: RETRY_BUDGET_EXHAUSTED),
     (re.compile(r"result_too_large"), lambda _m: "result_too_large"),
     (re.compile(r"Durable crawl job payload is missing"), lambda _m: "payload_missing"),
 )

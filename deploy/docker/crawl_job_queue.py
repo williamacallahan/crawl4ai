@@ -408,7 +408,8 @@ def _field(fields: Mapping[Any, Any] | list[Any], name: str) -> str | None:
 
 
 def _log_job_terminal(
-    task_id: str, payload: dict | None, attempt_number: int, status: str, error: str | None = None
+    task_id: str, payload: dict | None, attempt_number: int, status: str, error: str | None = None,
+    reason: str | None = None,
 ) -> None:
     """One record per finished job, joinable to the caller's trace like md_terminal.
 
@@ -421,7 +422,7 @@ def _log_job_terminal(
         f"attempt={attempt_number}",
     ]
     if status == TaskStatus.FAILED.value:
-        fields.append(f"reason={failure_reason(error, 500)}")
+        fields.append(f"reason={reason or failure_reason(error, 500)}")
     if payload is None:
         logger.info(" ".join(fields))
         return
@@ -653,7 +654,8 @@ class CrawlJobQueue(CrawlJobOutbox):
             raise CrawlJobLeaseLost(f"crawl job {entry.task_id} lease was claimed by another worker")
 
     async def complete(self, entry: CrawlJobEntry, payload: dict, attempt: CrawlJobAttempt, *,
-        result: dict | None = None, error: str | None = None) -> tuple[str, dict | None, str | None]:
+        result: dict | None = None, error: str | None = None,
+        reason: str | None = None) -> tuple[str, dict | None, str | None]:
         """Commit the bounded result and webhook together, under the attempt fence."""
         try:
             encoded = encode_task_result(result, ResultEncoding.ZLIB,
@@ -676,7 +678,7 @@ class CrawlJobQueue(CrawlJobOutbox):
             raise CrawlJobLeaseLost(
                 f"crawl job {entry.task_id} lease held by {attempt.consumer} was claimed by another worker"
             )
-        _log_job_terminal(entry.task_id, payload, attempt.number, status, error)
+        _log_job_terminal(entry.task_id, payload, attempt.number, status, error, reason)
         return status, result, error
 
     async def discard_missing_payload(self, entry: CrawlJobEntry, consumer: str) -> None:
