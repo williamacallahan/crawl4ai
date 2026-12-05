@@ -15,7 +15,7 @@ def rollout(tmp_path):
     steps = yaml.safe_load((root / ".github/workflows/ci-deploy.yml").read_text())["jobs"]["deploy"]["steps"]
     deploy_step = next(step["run"] for step in steps if step.get("name") == "Deploy through the native Swarm VIP")
     recycle_steps = yaml.safe_load((root / ".github/workflows/crawl4ai-recycle.yml").read_text())["jobs"]["recycle"]["steps"]
-    recycle_step = next(step["run"] for step in recycle_steps if "run" in step)
+    recycle_step = next(step["run"] for step in recycle_steps if step.get("name") == "Recycle crawl4ai replicas two at a time")
     helper = Path("deploy/docker/rollout_claim.sh")
     (tmp_path / helper.parent).mkdir(parents=True)
     (tmp_path / helper).write_text((root / helper).read_text())

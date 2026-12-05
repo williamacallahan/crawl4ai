@@ -48,6 +48,11 @@ jobs:
         with:
           clean: false
           persist-credentials: false
+
+      # Keep this commit reachable: the next checkout detaches from it after deleting the only branch that held it,
+      # and Git warns "you are leaving 1 commit behind" when it leaves an unreferenced commit.
+      - name: Record the checked-out commit
+        run: git update-ref refs/ci/previous-head HEAD
       - name: Recycle crawl4ai replicas two at a time
         env:
           SERVICE: ${{ secrets.CRAWL4AI_SWARM_SERVICE }}
