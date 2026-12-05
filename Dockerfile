@@ -44,6 +44,12 @@ LABEL maintainer="unclecode"
 LABEL description="🔥🕷️ Crawl4AI: Open-source LLM Friendly Web Crawler & scraper"
 LABEL version="1.0"
 
+# The base image's dpkg config drops every man page, so update-alternatives
+# warns about each missing xz/lzma man link when xz-utils arrives as a
+# dependency of build-essential. Keep just those pages (a few KB).
+RUN printf '%s\n' 'path-include /usr/share/man/man1/*xz*.1.gz' \
+    'path-include /usr/share/man/man1/*lz*.1.gz' > /etc/dpkg/dpkg.cfg.d/xz-manpages
+
 # Install curl and gnupg first (needed to add Redis repo)
 RUN apt-get update && apt-get install -y --no-install-recommends curl gnupg \
     && rm -rf /var/lib/apt/lists/*
