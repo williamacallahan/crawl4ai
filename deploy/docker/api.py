@@ -464,12 +464,33 @@ class MarkdownFailure(HTTPException):
             self.headers = {**(self.headers or {}), "X-Crawl4ai-Html-Truncated": str(original_bytes)}
 
 
+class CrawlResponse(dict):
+    """Serialized crawl dict carrying out-of-band crash telemetry for worker logs."""
+
+    def __init__(
+        self,
+        data: Dict[str, Any],
+        *,
+        crash_telemetry: Optional[Dict[str, Any]] = None,
+        correlation_id: Optional[str] = None,
+    ):
+        super().__init__(data)
+        self.crash_telemetry = crash_telemetry
+        self.correlation_id = correlation_id
+
+
 def _raise_for_crawl_failure(result, *, url: Optional[str] = None, correlate_error: bool = False):
     if not result.success:
+        crash_telemetry = getattr(result, "renderer_crash_telemetry", None)
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=(public_crawl_error(result.error_message, url) if correlate_error
-                    else public_error_detail(result.error_message)),
+            detail=(
+                public_crawl_error(
+                    result.error_message, url, crash_telemetry=crash_telemetry
+                )
+                if correlate_error
+                else public_error_detail(result.error_message)
+            ),
         )
 
 
@@ -876,7 +897,11 @@ async def process_llm_extraction(
                 await release_crawler(crawler)
 
         if not result.success:
-            error_message = public_crawl_error(result.error_message, url)
+            error_message = public_crawl_error(
+                result.error_message,
+                url,
+                crash_telemetry=getattr(result, "renderer_crash_telemetry", None),
+            )
             if not await _finish_llm_task(redis, f"task:{task_id}", {
                 "status": TaskStatus.FAILED,
                 "error": error_message
@@ -1485,10 +1510,13 @@ async def stream_results(
         async for result in results_gen:
             try:
                 server_memory_mb = _get_memory_mb()
+                crash_telemetry = getattr(result, "renderer_crash_telemetry", None)
                 result_dict = await asyncio.to_thread(result.model_dump)
                 if result_dict.get("error_message"):
                     result_dict["error_message"] = public_crawl_error(
-                        result_dict["error_message"], result_dict.get("url")
+                        result_dict["error_message"],
+                        result_dict.get("url"),
+                        crash_telemetry=crash_telemetry,
                     )
                 if result_dict.get("success"):
                     any_url_succeeded = True
@@ -1674,9 +1702,12 @@ async def handle_crawl_request(
         processed_results = []
         any_url_succeeded = False
         first_error = None
+        first_crash_telemetry = None
+        first_crash_correlation_id = None
         for result in results:
             try:
                 result_dict: Dict[str, Any]
+                crash_telemetry = getattr(result, "renderer_crash_telemetry", None)
                 # Check if result has model_dump method (is a proper CrawlResult)
                 if hasattr(result, 'model_dump'):
                     result_dict = await asyncio.to_thread(result.model_dump)
@@ -1706,9 +1737,17 @@ async def handle_crawl_request(
                 # Sanitize before projection so a caller-requested
                 # error_message field carries the client-safe text.
                 if result_dict.get("error_message"):
-                    result_dict["error_message"] = public_crawl_error(
-                        result_dict["error_message"], result_dict.get("url")
+                    sanitized_error = public_crawl_error(
+                        result_dict["error_message"],
+                        result_dict.get("url"),
+                        crash_telemetry=crash_telemetry,
                     )
+                    result_dict["error_message"] = sanitized_error
+                    if crash_telemetry and first_crash_telemetry is None:
+                        first_crash_telemetry = crash_telemetry
+                        first_crash_correlation_id = getattr(sanitized_error, "correlation_id", None)
+                elif crash_telemetry and first_crash_telemetry is None:
+                    first_crash_telemetry = crash_telemetry
                 # Read the per-URL verdict before projection: result_fields may
                 # omit "success", and the caller-visible aggregate below must
                 # not depend on what the caller asked to see.
@@ -1767,6 +1806,12 @@ async def handle_crawl_request(
         if hooks_config:
             response["hooks"] = hooks_status
 
+        if first_crash_telemetry is not None:
+            return CrawlResponse(
+                response,
+                crash_telemetry=first_crash_telemetry,
+                correlation_id=first_crash_correlation_id,
+            )
         return response
 
     except (UntrustedConfigError, HookValidationError) as e:

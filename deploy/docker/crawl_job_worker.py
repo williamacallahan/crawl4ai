@@ -397,14 +397,23 @@ class CrawlJobWorker:
                 await self.queue.mark_retry(entry, payload, self.consumer, attempt, error_message)
             return
 
+        crash_meta = {}
+        crash_telemetry = getattr(result, "crash_telemetry", None)
+        if crash_telemetry is not None:
+            crash_meta["crash_telemetry"] = crash_telemetry
+            correlation_id = getattr(result, "correlation_id", None)
+            if correlation_id:
+                crash_meta["correlation_id"] = correlation_id
         if result.get("success") is False:
             # Every URL failed. The attempt itself ran, so this is terminal
             # rather than retryable, but the per-URL diagnostics still ship:
             # complete() writes result and error independently.
             error_message = "Every crawled URL failed"
-            return await self.queue.complete(entry, payload, attempt, result=result, error=error_message)
+            return await self.queue.complete(
+                entry, payload, attempt, result=result, error=error_message, **crash_meta
+            )
 
-        return await self.queue.complete(entry, payload, attempt, result=result)
+        return await self.queue.complete(entry, payload, attempt, result=result, **crash_meta)
 
     async def _crawl(self, payload: dict) -> dict:
         """Load the existing synchronous crawl owner lazily inside the worker."""

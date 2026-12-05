@@ -96,6 +96,7 @@ from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipResponder, IdentityResponder
 from utils import (
+    format_renderer_crash_fields,
     get_browser_extra_args,
     load_config,
     public_crawl_error,
@@ -690,6 +691,7 @@ def _log_markdown_terminal(
     client_request_id: str | None,
     correlation_id: str | None = None,
     reason: str | None = None,
+    crash_telemetry=None,
 ) -> None:
     fields = [
         "event=md_terminal",
@@ -705,6 +707,7 @@ def _log_markdown_terminal(
         fields.append(f"client_request_id={client_request_id}")
     if correlation_id:
         fields.append(f"correlation_id={correlation_id}")
+    fields.extend(format_renderer_crash_fields(crash_telemetry))
     logger.info(" ".join(fields))
 
 
@@ -719,9 +722,13 @@ def _correlation_field(
     """For a /md 5xx, the id its body and its md_terminal event share."""
     if request.scope["path"] != MARKDOWN_PATH or status_code < 500:
         return {}
+    crash_telemetry = getattr(getattr(exc, "result", None), "renderer_crash_telemetry", None)
     return {"correlation_id": note_failure(
         request.scope.setdefault("state", {}),
-        correlation_id=getattr(exc, "correlation_id", None), detail=detail, status_code=status_code,
+        correlation_id=getattr(exc, "correlation_id", None),
+        detail=detail,
+        status_code=status_code,
+        crash_telemetry=crash_telemetry,
     )}
 
 
@@ -1198,7 +1205,11 @@ async def execute_js(
         _raise_for_crawl_failure(results[0])
         data = results[0].model_dump()
         if data.get("error_message"):
-            data["error_message"] = public_crawl_error(data["error_message"], data.get("url"))
+            data["error_message"] = public_crawl_error(
+                data["error_message"],
+                data.get("url"),
+                crash_telemetry=getattr(results[0], "renderer_crash_telemetry", None),
+            )
         return JSONResponse(data)
     except asyncio.TimeoutError:
         raise HTTPException(status_code=504, detail="Crawl exceeded the time limit")

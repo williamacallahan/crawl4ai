@@ -13,13 +13,23 @@ MARKDOWN_PATH = "/md"
 CLIENT_CLOSED_REQUEST = 499
 STATE_CORRELATION_ID = "md_correlation_id"
 STATE_REASON = "md_reason"
+STATE_CRASH_TELEMETRY = "md_crash_telemetry"
 
 
-def note_failure(state, *, correlation_id: str | None, detail: object, status_code: int) -> str:
+def note_failure(
+    state,
+    *,
+    correlation_id: str | None,
+    detail: object,
+    status_code: int,
+    crash_telemetry=None,
+) -> str:
     """Record the id and reason a /md 5xx response and its terminal event share."""
     cid = correlation_id or state.get(STATE_CORRELATION_ID) or uuid.uuid4().hex[:12]
     state[STATE_CORRELATION_ID] = cid
     state[STATE_REASON] = failure_reason(detail, status_code)
+    if crash_telemetry is not None:
+        state[STATE_CRASH_TELEMETRY] = crash_telemetry
     return cid
 
 
@@ -62,8 +72,20 @@ class MarkdownTerminalMiddleware:
         state = scope.setdefault("state", {})
         trace_id, client_request_id = self.correlation(scope)
 
-        def emit(status_code: int, outcome: str, correlation_id=None, reason=None):
-            self.emit(started, status_code, outcome, trace_id, client_request_id, correlation_id, reason)
+        def emit(
+            status_code: int,
+            outcome: str,
+            correlation_id=None,
+            reason=None,
+            crash_telemetry=None,
+        ):
+            if crash_telemetry is not None:
+                self.emit(
+                    started, status_code, outcome, trace_id, client_request_id,
+                    correlation_id, reason, crash_telemetry,
+                )
+            else:
+                self.emit(started, status_code, outcome, trace_id, client_request_id, correlation_id, reason)
 
         try:
             await self.app(scope, watched_receive, watched_send)
@@ -84,7 +106,13 @@ class MarkdownTerminalMiddleware:
         elif not completed or sent_status is None:
             emit(500, "no_response")
         elif sent_status >= 500:
-            emit(sent_status, "crawl_failure", state.get(STATE_CORRELATION_ID), state.get(STATE_REASON))
+            emit(
+                sent_status,
+                "crawl_failure",
+                state.get(STATE_CORRELATION_ID),
+                state.get(STATE_REASON),
+                state.get(STATE_CRASH_TELEMETRY),
+            )
         elif sent_status >= 400:
             emit(sent_status, "client_error")
         else:

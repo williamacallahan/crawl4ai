@@ -21,6 +21,7 @@ from utils import (
     ResultEncoding, ResultTooLarge, TaskStatus, encode_task_result,
     MAX_SERIALIZED_RESULT_BYTES, MAX_STORED_RESULT_BYTES,
     failure_reason,
+    format_renderer_crash_fields,
     get_redis_task_ttl,
     validate_url_destination,
 )
@@ -409,7 +410,8 @@ def _field(fields: Mapping[Any, Any] | list[Any], name: str) -> str | None:
 
 def _log_job_terminal(
     task_id: str, payload: dict | None, attempt_number: int, status: str, error: str | None = None,
-    reason: str | None = None,
+    reason: str | None = None, crash_telemetry: Mapping[str, Any] | None = None,
+    correlation_id: str | None = None,
 ) -> None:
     """One record per finished job, joinable to the caller's trace like md_terminal.
 
@@ -423,15 +425,16 @@ def _log_job_terminal(
     ]
     if status == TaskStatus.FAILED.value:
         fields.append(f"reason={reason or failure_reason(error, 500)}")
-    if payload is None:
-        logger.info(" ".join(fields))
-        return
-    queued_at = datetime.fromisoformat(payload["created_at"]).replace(tzinfo=timezone.utc)
-    fields.append(
-        f"duration_ms={(datetime.now(timezone.utc) - queued_at).total_seconds() * 1_000:.3f}"
-    )
-    if payload.get("trace_id"):
-        fields.append(f"trace_id={payload['trace_id']}")
+    if payload is not None:
+        queued_at = datetime.fromisoformat(payload["created_at"]).replace(tzinfo=timezone.utc)
+        fields.append(
+            f"duration_ms={(datetime.now(timezone.utc) - queued_at).total_seconds() * 1_000:.3f}"
+        )
+        if payload.get("trace_id"):
+            fields.append(f"trace_id={payload['trace_id']}")
+    if correlation_id:
+        fields.append(f"correlation_id={correlation_id}")
+    fields.extend(format_renderer_crash_fields(crash_telemetry))
     logger.info(" ".join(fields))
 
 
@@ -655,7 +658,8 @@ class CrawlJobQueue(CrawlJobOutbox):
 
     async def complete(self, entry: CrawlJobEntry, payload: dict, attempt: CrawlJobAttempt, *,
         result: dict | None = None, error: str | None = None,
-        reason: str | None = None) -> tuple[str, dict | None, str | None]:
+        reason: str | None = None, crash_telemetry: Mapping[str, Any] | None = None,
+        correlation_id: str | None = None) -> tuple[str, dict | None, str | None]:
         """Commit the bounded result and webhook together, under the attempt fence."""
         try:
             encoded = encode_task_result(result, ResultEncoding.ZLIB,
@@ -678,7 +682,10 @@ class CrawlJobQueue(CrawlJobOutbox):
             raise CrawlJobLeaseLost(
                 f"crawl job {entry.task_id} lease held by {attempt.consumer} was claimed by another worker"
             )
-        _log_job_terminal(entry.task_id, payload, attempt.number, status, error, reason)
+        _log_job_terminal(
+            entry.task_id, payload, attempt.number, status, error, reason,
+            crash_telemetry=crash_telemetry, correlation_id=correlation_id,
+        )
         return status, result, error
 
     async def discard_missing_payload(self, entry: CrawlJobEntry, consumer: str) -> None:

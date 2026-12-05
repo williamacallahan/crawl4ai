@@ -136,6 +136,8 @@ class CrawlResult(BaseModel):
     # Request-local capture metadata. Only /md publishes it; the general
     # result serializer is also used for queued jobs during rolling upgrades.
     html_original_bytes: Optional[int] = Field(default=None, exclude=True)
+    # Request-local renderer crash telemetry; excluded from client/Redis serialization.
+    renderer_crash_telemetry: Optional[Dict[str, Any]] = Field(default=None, exclude=True)
     # Anti-bot retry/proxy usage stats
     crawl_stats: Optional[Dict[str, Any]] = None
 

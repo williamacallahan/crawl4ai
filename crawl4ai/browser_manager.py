@@ -2,6 +2,7 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass
 import hashlib
+import inspect
 import os
 import re
 import shlex
@@ -35,6 +36,213 @@ class RendererKill:
     rss_limit_bytes: int
     cpu_cores: Optional[float] = None
     cpu_limit_cores: Optional[float] = None
+
+
+_TELEMETRY_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
+_MAX_RENDERER_PIDS = 16
+
+
+def _sanitize_telemetry_token(value: object, *, max_length: int = 64) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    cleaned = _TELEMETRY_TOKEN_RE.sub("", value.strip())
+    return cleaned[:max_length] if cleaned else None
+
+
+def _coerce_optional_int(value: object) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+@dataclass(frozen=True)
+class TargetCrashEvent:
+    observed_at: float
+    target_id: Optional[str] = None
+    status: Optional[str] = None
+    error_code: Optional[int] = None
+    browser_pid: Optional[int] = None
+
+
+def parse_target_crash_event(
+    params: object,
+    *,
+    observed_at: Optional[float] = None,
+    browser_pid: Optional[int] = None,
+) -> Optional[TargetCrashEvent]:
+    """Normalize a CDP ``Target.targetCrashed`` payload without raising."""
+    if not isinstance(params, dict):
+        return None
+    target_id = _sanitize_telemetry_token(params.get("targetId"))
+    status = _sanitize_telemetry_token(params.get("status"))
+    error_code = _coerce_optional_int(params.get("errorCode"))
+    if target_id is None and status is None and error_code is None:
+        return None
+    return TargetCrashEvent(
+        observed_at=time.monotonic() if observed_at is None else observed_at,
+        target_id=target_id,
+        status=status,
+        error_code=error_code,
+        browser_pid=_coerce_optional_int(browser_pid),
+    )
+
+
+@dataclass(frozen=True)
+class RendererCrashTelemetry:
+    renderer_crashed: bool = True
+    browser_pid: Optional[int] = None
+    renderer_pids: Tuple[int, ...] = ()
+    browser_connected: Optional[bool] = None
+    target_id: Optional[str] = None
+    crash_status: Optional[str] = None
+    error_code: Optional[int] = None
+    crash_count: int = 1
+    crash_reason: Optional[str] = None
+    watchdog_kill_reason: Optional[str] = None
+    watchdog_renderer_pid: Optional[int] = None
+
+    def to_dict(self) -> Dict[str, object]:
+        data: Dict[str, object] = {
+            "renderer_crashed": bool(self.renderer_crashed),
+            "crash_count": self.crash_count,
+        }
+        if self.crash_reason is not None:
+            data["crash_reason"] = self.crash_reason
+        if self.crash_status is not None:
+            data["crash_status"] = self.crash_status
+        if self.error_code is not None:
+            data["error_code"] = self.error_code
+        if self.target_id is not None:
+            data["target_id"] = self.target_id
+        if self.browser_pid is not None:
+            data["browser_pid"] = self.browser_pid
+        if self.renderer_pids:
+            data["renderer_pids"] = list(self.renderer_pids)
+        if self.browser_connected is not None:
+            data["browser_connected"] = self.browser_connected
+        if self.watchdog_kill_reason is not None:
+            data["watchdog_kill_reason"] = self.watchdog_kill_reason
+        if self.watchdog_renderer_pid is not None:
+            data["watchdog_renderer_pid"] = self.watchdog_renderer_pid
+        return data
+
+
+def _live_renderer_pids(browser_pid: Optional[int], *, limit: int = _MAX_RENDERER_PIDS) -> Tuple[int, ...]:
+    """Return sorted live Chromium renderer child PIDs under ``browser_pid``, fail-safe."""
+    pid = _coerce_optional_int(browser_pid)
+    if pid is None or pid <= 0:
+        return ()
+    try:
+        descendants = psutil.Process(pid).children(recursive=True)
+    except Exception:
+        return ()
+    pids: List[int] = []
+    for child in descendants:
+        try:
+            cmdline = child.cmdline()
+            if "--type=renderer" in cmdline:
+                child_pid = _coerce_optional_int(child.pid)
+                if child_pid is not None:
+                    pids.append(child_pid)
+        except Exception:
+            continue
+    return tuple(sorted(set(pids))[:limit])
+
+
+def _is_browser_connected(browser_manager: object) -> Optional[bool]:
+    """Probe browser/context liveness without raising or triggering network I/O."""
+    try:
+        browser = getattr(browser_manager, "browser", None)
+        if browser is not None:
+            checker = getattr(browser, "is_connected", None)
+            if callable(checker):
+                connected = checker()
+                if isinstance(connected, bool):
+                    return connected
+        default_context = getattr(browser_manager, "default_context", None)
+        if default_context is not None:
+            checker = getattr(default_context, "is_closed", None)
+            if callable(checker):
+                closed = checker()
+                if isinstance(closed, bool):
+                    return not closed
+    except Exception:
+        return None
+    return None
+
+
+def collect_renderer_crash_telemetry(
+    browser_manager: object,
+    *,
+    crashed_at: float,
+    window: float = 2.0,
+    browser_pid: Optional[int] = None,
+    target_id: Optional[str] = None,
+    target_crash: Optional[TargetCrashEvent] = None,
+    renderer_kill: Optional[RendererKill] = None,
+) -> RendererCrashTelemetry:
+    """Build structured crash attribution from page crash, CDP event, and process tree.
+
+    Must never raise: callers invoke this while handling a renderer crash.
+    """
+    try:
+        effective_pid = _coerce_optional_int(browser_pid)
+        if effective_pid is None:
+            effective_pid = _coerce_optional_int(getattr(browser_manager, "browser_pid", None))
+        resolved_crash = target_crash if isinstance(target_crash, TargetCrashEvent) else None
+        if resolved_crash is None and isinstance(browser_manager, BrowserManager):
+            resolved_crash = browser_manager.attribute_target_crash(
+                crashed_at, window, target_id=target_id, browser_pid=effective_pid,
+            )
+        count = 1
+        if isinstance(browser_manager, BrowserManager):
+            browser_manager.renderer_crash_count += 1
+            count = browser_manager.renderer_crash_count
+        else:
+            existing_count = _coerce_optional_int(getattr(browser_manager, "renderer_crash_count", None))
+            if existing_count is not None and existing_count >= 0:
+                count = existing_count + 1
+                try:
+                    setattr(browser_manager, "renderer_crash_count", count)
+                except Exception:
+                    pass
+        kill = renderer_kill if isinstance(renderer_kill, RendererKill) else None
+        watchdog_kill_reason = None
+        watchdog_renderer_pid = None
+        if kill is not None:
+            watchdog_kill_reason = _sanitize_telemetry_token(kill.reason)
+            watchdog_renderer_pid = _coerce_optional_int(kill.renderer_pid)
+        crash_status = resolved_crash.status if resolved_crash is not None else None
+        error_code = resolved_crash.error_code if resolved_crash is not None else None
+        resolved_target_id = (
+            (resolved_crash.target_id if resolved_crash is not None else None)
+            or _sanitize_telemetry_token(target_id)
+        )
+        if kill is not None:
+            crash_reason = "renderer_memory_limit" if kill.reason == "rss" else "renderer_cpu_limit"
+        elif crash_status:
+            crash_reason = crash_status
+        else:
+            crash_reason = "target_page_crashed"
+        return RendererCrashTelemetry(
+            renderer_crashed=True,
+            browser_pid=effective_pid,
+            renderer_pids=_live_renderer_pids(effective_pid),
+            browser_connected=_is_browser_connected(browser_manager),
+            target_id=resolved_target_id,
+            crash_status=crash_status,
+            error_code=error_code,
+            crash_count=count,
+            crash_reason=crash_reason,
+            watchdog_kill_reason=watchdog_kill_reason,
+            watchdog_renderer_pid=watchdog_renderer_pid,
+        )
+    except Exception:
+        return RendererCrashTelemetry(
+            renderer_crashed=True,
+            crash_count=1,
+            crash_reason="target_page_crashed",
+        )
 
 # A hung Playwright call must not make the awaits above it uncancellable: the
 # pool's 60s close cap is what SIGKILLs an abandoned Chromium, and it only
@@ -881,6 +1089,11 @@ class BrowserManager:
         self.consecutive_failures = 0
         # Unclaimed watchdog kills for this owned browser.
         self.renderer_kills: deque[RendererKill] = deque(maxlen=12)
+        # Recent CDP Target.targetCrashed events observed on this browser.
+        self.target_crashes: deque[TargetCrashEvent] = deque(maxlen=16)
+        self.renderer_crash_count: int = 0
+        self._target_crash_session = None
+        self._target_crash_listener = None
         self._recycle_due = False
         self._recycling = False
         self._closing = False
@@ -960,6 +1173,141 @@ class BrowserManager:
         self.renderer_kills.remove(kill)
         return kill
 
+    def record_target_crash(
+        self,
+        params: object,
+        *,
+        observed_at: Optional[float] = None,
+        browser_pid: Optional[int] = None,
+    ) -> Optional[TargetCrashEvent]:
+        """Record one browser-level CDP ``Target.targetCrashed`` event."""
+        event = parse_target_crash_event(
+            params,
+            observed_at=observed_at,
+            browser_pid=self.browser_pid if browser_pid is None else browser_pid,
+        )
+        if event is not None:
+            self.target_crashes.append(event)
+        return event
+
+    def matching_target_crashes(
+        self,
+        crashed_at: float,
+        window: float,
+        *,
+        target_id: Optional[str] = None,
+        browser_pid: Optional[int] = None,
+    ) -> List[TargetCrashEvent]:
+        """Return unclaimed ``TargetCrashEvent`` candidates near ``crashed_at``."""
+        pid = _coerce_optional_int(browser_pid)
+        clean_target_id = _sanitize_telemetry_token(target_id)
+        candidates = [
+            event for event in self.target_crashes
+            if abs(crashed_at - event.observed_at) <= window
+            and (pid is None or event.browser_pid is None or event.browser_pid == pid)
+        ]
+        if clean_target_id is not None:
+            exact = [event for event in candidates if event.target_id == clean_target_id]
+            if exact:
+                return exact
+        return candidates
+
+    def attribute_target_crash(
+        self,
+        crashed_at: float,
+        window: float,
+        *,
+        target_id: Optional[str] = None,
+        browser_pid: Optional[int] = None,
+    ) -> Optional[TargetCrashEvent]:
+        """Claim one matching CDP target crash event, avoiding ambiguous misattribution."""
+        candidates = self.matching_target_crashes(
+            crashed_at, window, target_id=target_id, browser_pid=browser_pid,
+        )
+        if len(candidates) != 1:
+            return None
+        event = candidates[0]
+        try:
+            self.target_crashes.remove(event)
+        except ValueError:
+            pass
+        return event
+
+    async def _detach_target_crash_session(self) -> None:
+        """Remove listener and detach the browser-level crash telemetry CDP session."""
+        session = self._target_crash_session
+        listener = self._target_crash_listener
+        self._target_crash_session = None
+        self._target_crash_listener = None
+        if session is None:
+            return
+        try:
+            if listener is not None:
+                remove_fn = getattr(session, "remove_listener", None)
+                if callable(remove_fn) and not inspect.iscoroutinefunction(remove_fn):
+                    remove_fn("Target.targetCrashed", listener)
+        except Exception:
+            pass
+        detach = getattr(session, "detach", None)
+        if callable(detach):
+            try:
+                await asyncio.wait_for(detach(), DRIVER_STOP_SECONDS)
+            except Exception:
+                pass
+
+    async def _attach_target_crash_monitor(self) -> None:
+        """Subscribe once per browser instance to CDP ``Target.targetCrashed`` events."""
+        await self._detach_target_crash_session()
+        if self.config.browser_type != "chromium" or self.browser is None:
+            return
+        factory = getattr(self.browser, "new_browser_cdp_session", None)
+        if not callable(factory):
+            return
+        session = None
+        listener = None
+        try:
+            session = await asyncio.wait_for(factory(), DRIVER_STOP_SECONDS)
+            on_fn = getattr(session, "on", None)
+            if (
+                not callable(on_fn)
+                or inspect.iscoroutinefunction(on_fn)
+                or not callable(getattr(session, "send", None))
+            ):
+                raise RuntimeError("CDP session does not support event subscription")
+            browser_pid = self.browser_pid
+
+            def on_target_crashed(params):
+                try:
+                    self.record_target_crash(params, browser_pid=browser_pid)
+                except Exception:
+                    pass
+
+            listener = on_target_crashed
+            on_fn("Target.targetCrashed", listener)
+            await asyncio.wait_for(
+                session.send("Target.setDiscoverTargets", {"discover": True}),
+                DRIVER_STOP_SECONDS,
+            )
+            self._target_crash_session = session
+            self._target_crash_listener = listener
+        except BaseException as exc:
+            if session is not None:
+                try:
+                    if listener is not None:
+                        remove_fn = getattr(session, "remove_listener", None)
+                        if callable(remove_fn) and not inspect.iscoroutinefunction(remove_fn):
+                            remove_fn("Target.targetCrashed", listener)
+                except Exception:
+                    pass
+                detach = getattr(session, "detach", None)
+                if callable(detach) and not isinstance(exc, asyncio.CancelledError):
+                    try:
+                        await asyncio.wait_for(detach(), DRIVER_STOP_SECONDS)
+                    except Exception:
+                        pass
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+
     def request_pool_recycle(self, reason: str) -> None:
         """Drain and restart an unhealthy browser.
 
@@ -1024,7 +1372,10 @@ class BrowserManager:
     async def _started_browser(self) -> None:
         """Publish a successful owned-browser start to the recycle barrier."""
         self.renderer_kills.clear()
+        self.target_crashes.clear()
+        self.renderer_crash_count = 0
         await self._attribute_browser_pid()
+        await self._attach_target_crash_monitor()
         self.consecutive_failures = 0
         self.pool_recycle_requested = False
         async with self._recycle_lock:
@@ -2759,6 +3110,7 @@ class BrowserManager:
                     pass
 
         try:
+            await self._detach_target_crash_session()
             if self._using_cached_cdp:
                 await self._close_sessions()
                 await self._close_contexts()
@@ -2828,6 +3180,8 @@ class BrowserManager:
 
             await self._stop_playwright()
         finally:
+            self._target_crash_session = None
+            self._target_crash_listener = None
             for context in list(self._page_guard_handlers):
                 self._remove_page_guard(context)
             await self._release_all_pages_from_use()

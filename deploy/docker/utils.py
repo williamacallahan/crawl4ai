@@ -4,6 +4,7 @@ import os
 import re
 import uuid
 import zlib
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from datetime import datetime
 from enum import Enum
@@ -13,7 +14,11 @@ from typing import Any, Dict, Optional, assert_never
 
 import dns.resolver
 import yaml
-from error_reporting import init_error_reporting
+from error_reporting import (
+    init_error_reporting,
+    renderer_crash_sentry_scope,
+    sanitize_renderer_crash_telemetry,
+)
 from fastapi import Request
 
 from egress_proxy import tunnel_failure_code
@@ -506,6 +511,59 @@ def public_error_detail(error_message: Optional[str]) -> str:
     return f"Crawl failed: {code}"
 
 
+_CONTROL_CHARS = re.compile(r"[\r\n\x00-\x1f\x7f]+")
+
+
+def sanitize_log_url(url: Optional[str]) -> str:
+    """Return scheme://host[:port]/path with userinfo, query, and fragment stripped."""
+    text = _CONTROL_CHARS.sub("", (url or "").strip())
+    if not text:
+        return "unknown"
+    if text.startswith(("raw:", "raw://")):
+        return "raw:<omitted>"
+    parsed = urlparse(text)
+    if parsed.scheme and parsed.hostname:
+        host = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+        try:
+            port = f":{parsed.port}" if parsed.port is not None else ""
+        except ValueError:
+            port = ""
+        path = parsed.path or ""
+        return f"{parsed.scheme}://{host}{port}{path}"[:512]
+    cleaned = text.split("?", 1)[0].split("#", 1)[0]
+    if "@" in cleaned:
+        cleaned = cleaned.split("@", 1)[-1]
+    return (cleaned or "unknown")[:256]
+
+
+def format_renderer_crash_fields(
+    crash_telemetry: Optional[Mapping[str, Any]],
+) -> list[str]:
+    """Structured key=value tokens for renderer-crash log attribution."""
+    clean = sanitize_renderer_crash_telemetry(crash_telemetry)
+    if clean is None:
+        return []
+    fields = ["renderer_crashed=true"]
+    if "crash_count" in clean:
+        fields.append(f"crash_count={clean['crash_count']}")
+    for key in ("crash_reason", "crash_status", "error_code", "target_id", "browser_pid"):
+        if key in clean:
+            fields.append(f"{key}={clean[key]}")
+    if "renderer_pids" in clean:
+        fields.append(
+            "renderer_pids=" + ",".join(str(pid) for pid in clean["renderer_pids"])
+        )
+    if "browser_connected" in clean:
+        fields.append(
+            f"browser_connected={'true' if clean['browser_connected'] else 'false'}"
+        )
+    if "watchdog_kill_reason" in clean:
+        fields.append(f"watchdog_kill_reason={clean['watchdog_kill_reason']}")
+    if "watchdog_renderer_pid" in clean:
+        fields.append(f"watchdog_renderer_pid={clean['watchdog_renderer_pid']}")
+    return fields
+
+
 class CorrelatedError(str):
     """Client-safe detail paired with its private log correlation id."""
 
@@ -520,6 +578,9 @@ def correlated_error(
     detail: object,
     context: str = "crawl failure",
     level: int = logging.ERROR,
+    *,
+    crash_telemetry: Optional[Mapping[str, Any]] = None,
+    target_url: Optional[str] = None,
 ) -> CorrelatedError:
     """Stamp a client-safe message with the correlation id its full text is logged under.
 
@@ -528,14 +589,38 @@ def correlated_error(
     capped because this runs once per failed URL and a batch can be large.
     """
     cid = uuid.uuid4().hex[:12]
-    logger.log(
-        level,
-        "%s [cid=%s]: %s",
-        context,
-        cid,
-        str(detail)[:2000],
-        exc_info=detail if isinstance(detail, BaseException) else False,
-    )
+    clean_crash = sanitize_renderer_crash_telemetry(crash_telemetry)
+    crash_fields = format_renderer_crash_fields(clean_crash)
+    log_context = f"{context} {' '.join(crash_fields)}" if crash_fields else context
+    safe_url = sanitize_log_url(target_url) if target_url else None
+    log_extra = None
+    if clean_crash is not None:
+        log_extra = {"correlation_id": cid}
+        if safe_url:
+            log_extra["target_url"] = safe_url
+        for key in (
+            "browser_pid",
+            "renderer_pids",
+            "target_id",
+            "crash_status",
+            "error_code",
+            "crash_count",
+            "browser_connected",
+        ):
+            if key in clean_crash:
+                log_extra[key] = clean_crash[key]
+    with renderer_crash_sentry_scope(
+        clean_crash, correlation_id=cid, target_url=safe_url,
+    ):
+        logger.log(
+            level,
+            "%s [cid=%s]: %s",
+            log_context,
+            cid,
+            str(detail)[:2000],
+            exc_info=detail if isinstance(detail, BaseException) else False,
+            extra=log_extra,
+        )
     return CorrelatedError(f"{public} (correlation_id={cid})", cid)
 
 
@@ -590,7 +675,10 @@ def failure_reason(detail: object, status_code: int) -> str:
 
 
 def public_crawl_error(
-    raw: Optional[str], url: Optional[str] = None
+    raw: Optional[str],
+    url: Optional[str] = None,
+    *,
+    crash_telemetry: Optional[Mapping[str, Any]] = None,
 ) -> CorrelatedError:
     """Client-safe form of a failed result's error_message.
 
@@ -601,17 +689,26 @@ def public_crawl_error(
     """
     message = (raw or "").strip()
     public = public_error_detail(raw)
+    safe_url = sanitize_log_url(url)
+    clean_crash = sanitize_renderer_crash_telemetry(crash_telemetry)
     if _RENDERER_RESOURCE_OUTCOME.fullmatch(message):
         return correlated_error(
-            public, raw, f"crawl failure url={url or 'unknown'}", logging.WARNING
+            public, raw, f"crawl failure url={safe_url}", logging.WARNING,
+            crash_telemetry=clean_crash,
+            target_url=safe_url if url else None,
         )
-    if not message or public == message[:500]:
+    if not message or (public == message[:500] and clean_crash is None):
         return CorrelatedError(public)
     # A recovered Chromium code or goto timeout means the target site failed, so
     # it stays below the ERROR level that Sentry reports. A bare "Crawl failed"
     # withheld a traceback or container path: a server-side fault.
-    level = logging.ERROR if public == "Crawl failed" else logging.WARNING
-    return correlated_error(public, raw, f"crawl failure url={url or 'unknown'}", level)
+    unattributed_crash = clean_crash is not None and "watchdog_kill_reason" not in clean_crash
+    level = logging.ERROR if (public == "Crawl failed" or unattributed_crash) else logging.WARNING
+    return correlated_error(
+        public, raw, f"crawl failure url={safe_url}", level,
+        crash_telemetry=clean_crash,
+        target_url=safe_url if url else None,
+    )
 
 
 def datetime_handler(obj: any) -> Optional[str]:

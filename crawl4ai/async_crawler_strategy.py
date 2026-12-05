@@ -4,6 +4,7 @@ import asyncio
 import base64
 import contextlib
 import hashlib
+import inspect
 import os
 import random
 import time
@@ -33,7 +34,15 @@ from .async_configs import (
 )
 from .async_logger import AsyncLogger
 from .browser_adapter import BrowserAdapter, PlaywrightAdapter, UndetectedAdapter
-from .browser_manager import BrowserManager, PAGE_CLOSE_SECONDS, RendererKill, merge_headers
+from .browser_manager import (
+    BrowserManager,
+    PAGE_CLOSE_SECONDS,
+    RendererCrashTelemetry,
+    RendererKill,
+    collect_renderer_crash_telemetry,
+    merge_headers,
+    parse_target_crash_event,
+)
 from .browser_budget import page_deadline, within_page_budget
 from .config import SCREENSHOT_HEIGHT_TRESHOLD
 from .js_snippet import load_js_script
@@ -60,8 +69,13 @@ class TargetNavigationError(RuntimeError):
 class RendererResourceLimitError(Error):
     """The resource watchdog deliberately killed a renderer of this browser."""
 
-    def __init__(self, kill: RendererKill):
+    def __init__(
+        self,
+        kill: RendererKill,
+        telemetry: Optional[RendererCrashTelemetry] = None,
+    ):
         self.kill = kill
+        self.telemetry = telemetry
         self.outcome = "renderer_memory_limit" if kill.reason == "rss" else "renderer_cpu_limit"
         if kill.reason == "rss":
             self.rss_bytes = kill.rss_bytes
@@ -72,6 +86,18 @@ class RendererResourceLimitError(Error):
             self.cpu_limit_cores = kill.cpu_limit_cores
             detail = f"cpu_cores={kill.cpu_cores} cpu_limit_cores={kill.cpu_limit_cores}"
         super().__init__(f"{self.outcome}: {detail}")
+
+
+class RendererCrashError(Error):
+    """A Chromium renderer crashed without a recorded watchdog kill."""
+
+    def __init__(
+        self,
+        message: str = "Target page crashed",
+        telemetry: Optional[RendererCrashTelemetry] = None,
+    ):
+        self.telemetry = telemetry
+        super().__init__(message)
 
 
 # Chromium reports a killed renderer's crash within this window of the kill.
@@ -730,6 +756,62 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         renderer_kill = None
         crashed_at = None
         crash_cleanup = None
+        cdp_target_crash = None
+        cdp_crash_listener_attached = False
+        crash_telemetry: Optional[RendererCrashTelemetry] = None
+
+        def on_cdp_target_crashed(params):
+            nonlocal cdp_target_crash
+            try:
+                event = parse_target_crash_event(params, browser_pid=browser_pid)
+                if event is not None:
+                    cdp_target_crash = event
+            except Exception:
+                pass
+
+        async def _resolve_crash_telemetry(*, allow_yield: bool) -> RendererCrashTelemetry:
+            nonlocal crash_telemetry
+            if crash_telemetry is not None:
+                return crash_telemetry
+            effective_crashed_at = crashed_at if crashed_at is not None else time.monotonic()
+            resolved_target_id = cdp_target_crash.target_id if cdp_target_crash is not None else None
+            if (
+                cdp_target_crash is None
+                and allow_yield
+                and isinstance(self.browser_manager, BrowserManager)
+            ):
+                # Yield once so any Target.targetCrashed queued behind page.crash on
+                # the browser CDP transport is delivered before attribution runs.
+                if not self.browser_manager.matching_target_crashes(
+                    effective_crashed_at,
+                    RENDERER_KILL_ATTRIBUTION_WINDOW_SECONDS,
+                    browser_pid=browser_pid,
+                ):
+                    await asyncio.sleep(0)
+                candidates = self.browser_manager.matching_target_crashes(
+                    effective_crashed_at,
+                    RENDERER_KILL_ATTRIBUTION_WINDOW_SECONDS,
+                    browser_pid=browser_pid,
+                )
+                if len(candidates) > 1 and execution_session is not None:
+                    try:
+                        info = await asyncio.wait_for(
+                            execution_session.send("Target.getTargetInfo"), 0.25
+                        )
+                        if isinstance(info, dict):
+                            resolved_target_id = (info.get("targetInfo") or {}).get("targetId")
+                    except Exception:
+                        pass
+            crash_telemetry = collect_renderer_crash_telemetry(
+                self.browser_manager,
+                crashed_at=effective_crashed_at,
+                window=RENDERER_KILL_ATTRIBUTION_WINDOW_SECONDS,
+                browser_pid=browser_pid,
+                target_id=resolved_target_id,
+                target_crash=cdp_target_crash,
+                renderer_kill=renderer_kill,
+            )
+            return crash_telemetry
 
         def on_document_response(response):
             nonlocal navigation_response
@@ -795,6 +877,14 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             # while this page is still blank, before hooks/navigation run JS.
             if getattr(self.browser_config, "browser_type", None) == "chromium":
                 execution_session = await within_page_budget(context.new_cdp_session(page))
+                if execution_session is not None:
+                    on_fn = getattr(execution_session, "on", None)
+                    if callable(on_fn) and not inspect.iscoroutinefunction(on_fn):
+                        try:
+                            on_fn("Target.targetCrashed", on_cdp_target_crashed)
+                            cdp_crash_listener_attached = True
+                        except Exception:
+                            pass
 
             # Push configured headers to the live page so headers added after
             # context creation reach the wire. Per-crawl UA locals are applied
@@ -1467,9 +1557,10 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
 
             # Return complete response
             if renderer_crashed:
+                telemetry = await _resolve_crash_telemetry(allow_yield=True)
                 if renderer_kill is not None:
-                    raise RendererResourceLimitError(renderer_kill)
-                raise Error("Target page crashed")
+                    raise RendererResourceLimitError(renderer_kill, telemetry=telemetry)
+                raise RendererCrashError("Target page crashed", telemetry=telemetry)
             self.browser_manager.consecutive_failures = 0
             return AsyncCrawlResponse(
                 html=html,
@@ -1510,9 +1601,14 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 if renderer_kill is None:
                     self.browser_manager.consecutive_failures += 1
             if renderer_crashed:
+                telemetry = await _resolve_crash_telemetry(allow_yield=not cancelled)
                 if renderer_kill is not None:
-                    raise RendererResourceLimitError(renderer_kill) from error
-                raise Error("Target page crashed") from error
+                    if isinstance(error, RendererResourceLimitError) and error.telemetry is telemetry:
+                        raise
+                    raise RendererResourceLimitError(renderer_kill, telemetry=telemetry) from error
+                if isinstance(error, RendererCrashError) and error.telemetry is telemetry:
+                    raise
+                raise RendererCrashError("Target page crashed", telemetry=telemetry) from error
             closed = (
                 "target closed" in failure
                 or "targetclosed" in failure
@@ -1537,6 +1633,13 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     page.remove_listener("crash", on_crash)
                     page.remove_listener("response", on_document_response)
                     page.remove_listener("framenavigated", on_document_commit)
+                    if cdp_crash_listener_attached and execution_session is not None:
+                        try:
+                            remove_fn = getattr(execution_session, "remove_listener", None)
+                            if callable(remove_fn) and not inspect.iscoroutinefunction(remove_fn):
+                                remove_fn("Target.targetCrashed", on_cdp_target_crashed)
+                        except Exception:
+                            pass
                     if crash_cleanup is not None:
                         await asyncio.shield(crash_cleanup)
                     if config.capture_network_requests:

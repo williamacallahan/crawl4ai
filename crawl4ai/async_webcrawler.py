@@ -279,6 +279,7 @@ class AsyncWebCrawler:
             cached_result: CrawlResult = None
             html = ""
             original_bytes = None
+            _renderer_crash_telemetry = None
             try:
                 self.logger.verbose = config.verbose
 
@@ -595,6 +596,11 @@ class AsyncWebCrawler:
                                         break  # Success — exit proxy loop
 
                                 except Exception as _crawl_err:
+                                    _err_telemetry = getattr(_crawl_err, "telemetry", None)
+                                    if hasattr(_err_telemetry, "to_dict"):
+                                        _renderer_crash_telemetry = _err_telemetry.to_dict()
+                                    elif isinstance(_err_telemetry, dict):
+                                        _renderer_crash_telemetry = dict(_err_telemetry)
                                     _target_outcome = (
                                         _proxy is None
                                         and isinstance(_crawl_err, TargetNavigationError)
@@ -752,6 +758,7 @@ class AsyncWebCrawler:
                             error_message=failure_message,
                             session_id=getattr(config, "session_id", None),
                             html_original_bytes=original_bytes,
+                            renderer_crash_telemetry=_renderer_crash_telemetry,
                             **(async_response.model_dump(include={
                                 "status_code", "redirected_url", "redirected_status_code",
                             }) if async_response is not None else {}),
@@ -840,10 +847,18 @@ class AsyncWebCrawler:
                 )
 
                 observed = async_response if async_response is not None else cached_result
+                _exc_telemetry = getattr(e, "telemetry", None)
+                if hasattr(_exc_telemetry, "to_dict"):
+                    _final_telemetry = _exc_telemetry.to_dict()
+                elif isinstance(_exc_telemetry, dict):
+                    _final_telemetry = dict(_exc_telemetry)
+                else:
+                    _final_telemetry = _renderer_crash_telemetry
                 return CrawlResultContainer(
                     CrawlResult(
                         url=url, html=html, success=False, error_message=error_message,
                         html_original_bytes=original_bytes,
+                        renderer_crash_telemetry=_final_telemetry,
                         **(observed.model_dump(include={
                             "status_code", "redirected_url", "redirected_status_code",
                         }) if observed is not None else {}),
