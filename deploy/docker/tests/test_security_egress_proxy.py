@@ -331,15 +331,15 @@ class TestPinningProxy:
             ("refused.example", "net::ERR_CONNECTION_REFUSED"),
             ("[2001:db8::1]", "net::ERR_CONNECTION_REFUSED"),
             ("unresolvable.example", "net::ERR_NAME_NOT_RESOLVED"),
-            ("internal.example", "net::ERR_TUNNEL_CONNECTION_FAILED"),
+            ("internal.example", "destination_refused"),
         ],
     )
     async def test_dead_target_surfaces_its_own_code_not_the_tunnel_code(
         self, monkeypatch, host, expected
     ):
         """Chromium reports every refused CONNECT as ERR_TUNNEL_CONNECTION_FAILED;
-        the public crawl error restores a dead target's code, while a policy block
-        keeps the tunnel code."""
+        the public crawl error restores a dead target's code, while a policy
+        refusal surfaces as destination_refused."""
         from egress_broker import TargetUnresolvable
         from utils import public_error_detail
 
@@ -384,7 +384,7 @@ class TestPinningProxy:
             ("refused.example", "net::ERR_CONNECTION_REFUSED"),
             ("[2001:db8::1]", "net::ERR_CONNECTION_REFUSED"),
             ("unresolvable.example", "net::ERR_NAME_NOT_RESOLVED"),
-            ("internal.example", None),
+            ("internal.example", "destination_refused"),
         ],
     )
     async def test_dead_target_surfaces_its_own_code_not_the_tunnel_code_all_proxies_failed_shape(
@@ -396,7 +396,7 @@ class TestPinningProxy:
         container path, so it takes public_error_detail's early-return branch.
         The tunnel-code swap must still fire there, otherwise a dead target
         surfaces the misleading ERR_TUNNEL_CONNECTION_FAILED verbatim. A policy
-        block records no dial outcome, so it keeps the verbatim pass-through."""
+        refusal records destination_refused, so callers can stop."""
         from egress_broker import TargetUnresolvable
         from utils import public_error_detail
 
@@ -435,12 +435,7 @@ class TestPinningProxy:
         runtime_err = str(RuntimeError(f"Failed on navigating ACS-GOTO:\n{playwright_line}"))
         message = f"All proxies failed: {runtime_err}"
 
-        if expected is not None:
-            assert public_error_detail(message) == f"Crawl failed: {expected}"
-        else:
-            # Policy block: nothing recorded -> swap no-ops -> verbatim pass-through
-            # (public_error_detail strips then caps at 500).
-            assert public_error_detail(message) == message.strip()[:500]
+        assert public_error_detail(message) == f"Crawl failed: {expected}"
 
 
 @pytest.mark.asyncio

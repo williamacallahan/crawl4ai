@@ -745,6 +745,8 @@ async def _http_exception_handler(request: Request, exc: _StarletteHTTPException
     else:
         payload = {"detail": exc.detail}
     payload = {**_correlation_field(request, exc, exc.status_code, exc.detail), **payload}
+    if getattr(exc, "code", None):
+        payload["code"] = exc.code
     headers = getattr(exc, "headers", None)
     if isinstance(exc, MarkdownFailure):
         capture = markdown_capture(exc.result)

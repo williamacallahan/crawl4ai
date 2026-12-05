@@ -360,6 +360,18 @@ first and final fetch statuses separately. Crawl failures and post-render LLM er
 available observations beside their existing error body and status; HTTP 500 details remain
 redacted. No final-hop response headers are inferred or exposed.
 
+#### Refused destinations
+
+When the egress policy refuses the destination itself (an operator-refused zone or a
+non-global address, whether at admission, on a redirect, or on a page request), the failure is
+distinct from a dead target. `POST /md` answers HTTP 400 with
+`{"detail": "...", "code": "destination_refused"}`; the same refusal at admission carries the
+same body. A client must treat `code == "destination_refused"` as terminal and not retry.
+`POST /crawl` reports the same outcome in the failed result's `error_message` as
+`Crawl failed: destination_refused`. A dead or unreachable target keeps its own
+`net::ERR_*` code (HTTP 502 on `/md`) and a temporary resolver failure stays HTTP 503, so
+neither is terminal.
+
 ### HTML Extraction Endpoint
 
 ```

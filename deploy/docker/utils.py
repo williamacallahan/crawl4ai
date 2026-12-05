@@ -19,8 +19,9 @@ from error_reporting import (
     renderer_crash_sentry_scope,
     sanitize_renderer_crash_telemetry,
 )
-from fastapi import Request
+from fastapi import HTTPException, Request
 
+from egress_broker import DESTINATION_REFUSED
 from egress_proxy import tunnel_failure_code
 
 
@@ -463,6 +464,19 @@ def trace_id_from_traceparent(traceparent: Optional[str]) -> Optional[str]:
     return None
 
 
+class DestinationRefused(ValueError):
+    """The egress policy refuses the destination itself (not a dead target)."""
+
+
+class DestinationRefusedError(HTTPException):
+    """HTTP 400 whose body carries ``code: "destination_refused"`` so callers stop."""
+
+    code = DESTINATION_REFUSED
+
+    def __init__(self, detail: str = "URL blocked"):
+        super().__init__(status_code=400, detail=detail)
+
+
 def public_error_detail(error_message: Optional[str]) -> str:
     """Client-safe form of a failed CrawlResult's error_message.
 
@@ -647,6 +661,8 @@ _FAILURE_REASON_PATTERNS = (
         r"(?:Crawl failed|Error|All proxies failed): Target closed: browser drained by the resource watchdog"),
      lambda _m: "browser_drained"),
     (_RENDERER_RESOURCE_OUTCOME, lambda _m: "renderer_resource_limit"),
+    (re.compile(rf"Crawl failed: {DESTINATION_REFUSED}"),
+     lambda _m: DESTINATION_REFUSED),
     (re.compile(r"Blocked by anti-bot protection"), lambda _m: "anti_bot"),
     (re.compile(r"Every crawled URL failed"), lambda _m: "all_urls_failed"),
     (re.compile(r"Crawl job exhausted its retry budget"), lambda _m: RETRY_BUDGET_EXHAUSTED),
@@ -895,6 +911,8 @@ def validate_url_destination(url: str) -> None:
         return
     try:
         validate_webhook_url(url)
+    except DestinationRefused as e:
+        raise DestinationRefusedError(f"URL blocked (SSRF protection): {e}") from e
     except ValueError as e:
         from fastapi import HTTPException
         raise HTTPException(status_code=400, detail=f"URL blocked (SSRF protection): {e}")
@@ -923,7 +941,7 @@ def validate_webhook_url(url: str) -> None:
     forms). The raised message is intentionally opaque - it never echoes the
     resolved IP or hostname, so this is not a DNS/oracle leak.
     """
-    from egress_broker import EgressBlocked, TargetResolutionUnavailable, resolve_and_pin
+    from egress_broker import EgressBlocked, TargetResolutionUnavailable, is_policy_refusal, resolve_and_pin
     parsed = urlparse(str(url))
     if not parsed.hostname:
         raise ValueError("URL must have a valid hostname")
@@ -931,8 +949,8 @@ def validate_webhook_url(url: str) -> None:
         resolve_and_pin(url)
     except TargetResolutionUnavailable:
         raise
-    except EgressBlocked:
-        raise ValueError("URL blocked")
+    except EgressBlocked as error:
+        raise (DestinationRefused if is_policy_refusal(error) else ValueError)("URL blocked")
 
 
 def verify_email_domain(email: str) -> bool:

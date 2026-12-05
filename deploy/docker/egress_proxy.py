@@ -33,7 +33,13 @@ import time
 from collections import OrderedDict
 from urllib.parse import unquote, urlsplit
 
-from egress_broker import EgressBlocked, TargetUnresolvable, resolve_and_pin
+from egress_broker import (
+    DESTINATION_REFUSED,
+    EgressBlocked,
+    TargetUnresolvable,
+    is_policy_refusal,
+    resolve_and_pin,
+)
 
 logger = logging.getLogger("crawl4ai.egress")
 
@@ -54,8 +60,8 @@ _STOP_SWEEP_S = 0.1
 # DoProcessResponseCode), so no reply can tell the browser that the target
 # itself is dead.  The proxy instead records the code a direct connection
 # would have produced, per host:port, and the crawl error path reads it back
-# through tunnel_failure_code().  Policy blocks record nothing and keep the
-# tunnel code.
+# through tunnel_failure_code().  A policy refusal records DESTINATION_REFUSED
+# instead, so callers can tell it from a dead target and stop.
 _DIAL_FAILURE_TTL_S = 60.0
 _DIAL_FAILURE_CAPACITY = 1024
 _dial_failures: OrderedDict[tuple[str, int], tuple[str, float]] = OrderedDict()
@@ -67,6 +73,8 @@ def _dial_failure_code(error: BaseException) -> str | None:
         return "net::ERR_CONNECTION_TIMED_OUT"
     if isinstance(error, TargetUnresolvable):
         return "net::ERR_NAME_NOT_RESOLVED"
+    if is_policy_refusal(error):
+        return DESTINATION_REFUSED
     if isinstance(error, ConnectionRefusedError):
         return "net::ERR_CONNECTION_REFUSED"
     if isinstance(error, OSError) and error.errno in (errno.EHOSTUNREACH, errno.ENETUNREACH):

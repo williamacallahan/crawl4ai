@@ -120,6 +120,18 @@ class TargetResolutionUnavailable(EgressBlocked):
     """The resolver is temporarily unavailable; no permanent target verdict."""
 
 
+# The public outcome name for a destination the egress policy refuses: callers
+# stop on it, unlike a dead target or a temporary resolver failure.
+DESTINATION_REFUSED = "destination_refused"
+
+
+def is_policy_refusal(error: BaseException) -> bool:
+    """True when ``error`` is the policy refusing the destination, not a dead target."""
+    return isinstance(error, EgressBlocked) and not isinstance(
+        error, (TargetUnresolvable, TargetResolutionUnavailable)
+    )
+
+
 @dataclass
 class PinnedTarget:
     scheme: str

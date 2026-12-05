@@ -18,7 +18,7 @@ from crawl_job_queue import (
     CrawlJobQueue,
     CrawlJobQueueFull,
 )
-from egress_broker import TargetResolutionUnavailable
+from egress_broker import DESTINATION_REFUSED, TargetResolutionUnavailable
 from fastapi import HTTPException, Request, status
 from fastapi.background import BackgroundTasks
 from fastapi.responses import JSONResponse
@@ -40,6 +40,7 @@ from utils import (
     get_browser_extra_args,
     get_redis_task_ttl,
     is_task_id,
+    DestinationRefusedError,
     public_error_detail,
     correlated_error,
     public_crawl_error,
@@ -457,6 +458,7 @@ class MarkdownFailure(HTTPException):
 
     def __init__(self, error: HTTPException, result: CrawlResult):
         super().__init__(status_code=error.status_code, detail=error.detail, headers=error.headers)
+        self.code = getattr(error, "code", None)
         self.correlation_id = error.detail.correlation_id if isinstance(error.detail, CorrelatedError) else None
         self.result = result
         original_bytes = result.html_original_bytes
@@ -482,16 +484,16 @@ class CrawlResponse(dict):
 def _raise_for_crawl_failure(result, *, url: Optional[str] = None, correlate_error: bool = False):
     if not result.success:
         crash_telemetry = getattr(result, "renderer_crash_telemetry", None)
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=(
-                public_crawl_error(
-                    result.error_message, url, crash_telemetry=crash_telemetry
-                )
-                if correlate_error
-                else public_error_detail(result.error_message)
-            ),
+        detail = (
+            public_crawl_error(
+                result.error_message, url, crash_telemetry=crash_telemetry
+            )
+            if correlate_error
+            else public_error_detail(result.error_message)
         )
+        if public_error_detail(result.error_message) == f"Crawl failed: {DESTINATION_REFUSED}":
+            raise DestinationRefusedError(detail)
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
 
 
 # --- Helper to get memory ---
