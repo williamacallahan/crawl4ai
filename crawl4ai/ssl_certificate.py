@@ -9,7 +9,7 @@ from typing import Dict, Any, Optional, List, Tuple
 from urllib.parse import unquote, urlparse
 import OpenSSL.crypto
 from cryptography import x509 as crypto_x509
-from cryptography.x509.oid import AuthorityInformationAccessOID, ExtendedKeyUsageOID, ExtensionOID, ObjectIdentifier
+from cryptography.x509.oid import AuthorityInformationAccessOID, ExtendedKeyUsageOID, ExtensionOID, NameOID, ObjectIdentifier
 from pathlib import Path
 
 _EXTENSION_NAMES = {
@@ -58,6 +58,35 @@ _GENERAL_NAME_LABELS = {
     crypto_x509.DNSName: "DNS", crypto_x509.RFC822Name: "email",
     crypto_x509.UniformResourceIdentifier: "URI", crypto_x509.IPAddress: "IP Address",
     crypto_x509.RegisteredID: "Registered ID",
+}
+
+
+# OpenSSL's short attribute names, so subject/issuer keys read as they did
+# through pyOpenSSL's ``get_components()``.
+_RDN_SHORT_NAMES = {
+    NameOID.COMMON_NAME: "CN",
+    NameOID.COUNTRY_NAME: "C",
+    NameOID.LOCALITY_NAME: "L",
+    NameOID.STATE_OR_PROVINCE_NAME: "ST",
+    NameOID.STREET_ADDRESS: "street",
+    NameOID.ORGANIZATION_NAME: "O",
+    NameOID.ORGANIZATIONAL_UNIT_NAME: "OU",
+    NameOID.EMAIL_ADDRESS: "emailAddress",
+    NameOID.SERIAL_NUMBER: "serialNumber",
+    NameOID.DOMAIN_COMPONENT: "DC",
+    NameOID.USER_ID: "UID",
+    NameOID.TITLE: "title",
+    NameOID.SURNAME: "SN",
+    NameOID.GIVEN_NAME: "GN",
+    NameOID.INITIALS: "initials",
+    NameOID.DN_QUALIFIER: "dnQualifier",
+    NameOID.BUSINESS_CATEGORY: "businessCategory",
+    NameOID.POSTAL_CODE: "postalCode",
+    NameOID.PSEUDONYM: "pseudonym",
+    NameOID.GENERATION_QUALIFIER: "generationQualifier",
+    NameOID.JURISDICTION_COUNTRY_NAME: "jurisdictionC",
+    NameOID.JURISDICTION_LOCALITY_NAME: "jurisdictionL",
+    NameOID.JURISDICTION_STATE_OR_PROVINCE_NAME: "jurisdictionST",
 }
 
 
@@ -186,35 +215,34 @@ class SSLCertificate(dict):
         return data
 
     @staticmethod
-    def _decode_rdn_components(
-        components: List[Tuple[bytes, bytes]]
-    ) -> List[Tuple[str, str]]:
-        """Decode pyOpenSSL RDN ``get_components()`` output into a list of
-        ``(str, str)`` tuples, preserving the original order *and* any
-        duplicate attribute types.
+    def _decode_rdn_components(name: crypto_x509.Name) -> List[Tuple[str, str]]:
+        """Flatten a cryptography ``Name`` into ``(str, str)`` tuples,
+        preserving the original order *and* any duplicate attribute types.
 
-        ``x509.get_subject().get_components()`` (and the issuer equivalent)
-        returns an ordered list of ``(key, value)`` byte tuples and may
-        legitimately contain repeated keys (e.g. multiple ``OU`` entries,
-        which are common in real certificates -- CPS incorporation notices,
-        organizational units, qualification statements). Wrapping that
-        list in ``dict(...)`` silently keeps only the last value for each
-        repeated key. This helper keeps every entry so the full certificate
-        Name is represented without data loss.
+        A certificate Name may legitimately repeat an attribute type (e.g.
+        multiple ``OU`` entries, which are common in real certificates -- CPS
+        incorporation notices, organizational units, qualification
+        statements). Wrapping the pairs in ``dict(...)`` silently keeps only
+        the last value for each repeated key. This helper keeps every entry so
+        the full certificate Name is represented without data loss.
 
-        Decoding mirrors :meth:`_decode_cert_data`: UTF-8 first, with a
-        latin-1 fallback for attribute values that are not valid UTF-8.
+        Keys use OpenSSL's short names (``CN``, ``OU``, ...) where one exists,
+        otherwise cryptography's name for the OID, otherwise the dotted OID.
+        Attribute values that arrive as bytes decode like
+        :meth:`_decode_cert_data`: UTF-8 first, with a latin-1 fallback.
         """
         decoded: List[Tuple[str, str]] = []
-        for k, v in components:
-            key = k.decode("utf-8") if isinstance(k, bytes) else k
-            if isinstance(v, bytes):
+        for attribute in name:
+            oid = attribute.oid
+            key = _RDN_SHORT_NAMES.get(oid) or oid._name
+            if key == "Unknown OID":
+                key = oid.dotted_string
+            value = attribute.value
+            if isinstance(value, bytes):
                 try:
-                    value = v.decode("utf-8")
+                    value = value.decode("utf-8")
                 except UnicodeDecodeError:
-                    value = v.decode("latin-1")
-            else:
-                value = v
+                    value = value.decode("latin-1")
             decoded.append((key, value))
         return decoded
 
@@ -325,12 +353,9 @@ class SSLCertificate(dict):
                 OpenSSL.crypto.FILETYPE_ASN1, x509
             )
 
-            subject_components = SSLCertificate._decode_rdn_components(
-                x509.get_subject().get_components()
-            )
-            issuer_components = SSLCertificate._decode_rdn_components(
-                x509.get_issuer().get_components()
-            )
+            crypto_cert = x509.to_cryptography()
+            subject_components = SSLCertificate._decode_rdn_components(crypto_cert.subject)
+            issuer_components = SSLCertificate._decode_rdn_components(crypto_cert.issuer)
 
             cert_info_raw = {
                 # ``subject`` / ``issuer`` stay Dict[str, str] to preserve the
@@ -357,7 +382,7 @@ class SSLCertificate(dict):
             # cryptography parses every extension at once and rejects some that
             # OpenSSL accepts; keep the certificate and say why its list is empty.
             try:
-                parsed = x509.to_cryptography().extensions
+                parsed = crypto_cert.extensions
             except ValueError as error:
                 print(f"Certificate extensions could not be parsed: {error}")
                 parsed = []

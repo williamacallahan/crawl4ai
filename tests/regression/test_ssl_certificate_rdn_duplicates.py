@@ -3,7 +3,7 @@
 
 Bug: ``SSLCertificate.from_binary`` built the ``subject`` and ``issuer``
 convenience dicts with ``dict(x509.get_subject().get_components())``.
-``get_components()`` returns an ordered list of ``(key, value)`` byte
+``get_components()`` returned an ordered list of ``(key, value)`` byte
 tuples and may legitimately contain repeated keys -- multiple ``OU`` (CPS
 incorporation notices, organizational units), multiple ``O``, multiple
 ``CN`` -- which are all valid and common in real certificates. Wrapping
@@ -91,7 +91,7 @@ def pem_bytes(x509_cert):
 @pytest.mark.parametrize("format_name", ["DER", "PEM"])
 def test_subject_rdn_preserves_duplicate_ous(format_name, request):
     """The fixture's subject has two ``OU`` components. Before the fix,
-    ``dict(get_components())`` kept only the last one and silently dropped
+    ``dict(...)`` over the Name kept only the last one and silently dropped
     the CPS-incorporation ``OU``. ``subject_rdn`` must preserve *both*
     ``OU`` values in their certificate order."""
     data = request.getfixturevalue(format_name.lower() + "_bytes")
@@ -104,19 +104,18 @@ def test_subject_rdn_preserves_duplicate_ous(format_name, request):
     ], f"duplicate OU dropped; got {ou_values!r}"
 
 
-def test_subject_rdn_matches_raw_get_components_in_order(x509_cert, der_bytes):
-    """``subject_rdn`` / ``issuer_rdn`` must equal the decoded
-    ``get_components()`` output, element-for-element in order -- the
-    authoritative source pyOpenSSL exposes for the certificate Name. This
-    guards against any reordering or further collapsing."""
+def test_subject_rdn_matches_cryptography_name_in_order(x509_cert, der_bytes):
+    """``subject_rdn`` / ``issuer_rdn`` must equal the attributes of the
+    certificate Name as cryptography parses it, element-for-element in order
+    -- the authoritative source for the certificate Name. This guards against
+    any reordering or further collapsing."""
     cert = SSLCertificate.from_binary(der_bytes)
+    parsed = x509_cert.to_cryptography()
     assert cert.subject_rdn == [
-        (k.decode("utf-8"), v.decode("utf-8"))
-        for k, v in x509_cert.get_subject().get_components()
+        (a.rfc4514_attribute_name, a.value) for a in parsed.subject
     ]
     assert cert.issuer_rdn == [
-        (k.decode("utf-8"), v.decode("utf-8"))
-        for k, v in x509_cert.get_issuer().get_components()
+        (a.rfc4514_attribute_name, a.value) for a in parsed.issuer
     ]
 
 
@@ -157,7 +156,7 @@ def test_to_json_serializes_subject_rdn_and_issuer_rdn(der_bytes):
 def test_from_url_preserves_duplicate_ous(der_bytes):
     """``from_url`` delegates to ``from_binary``, so the duplicate-RDN fix
     must reach the URL-fetch path. The TLS surface is fully mocked with the
-    real fixture's multi-OU ``get_components()`` output -- mocks that return
+    real fixture's multi-OU certificate Name -- mocks that return
     single-valued lists cannot surface this bug."""
     from unittest.mock import MagicMock, patch
 
@@ -165,12 +164,7 @@ def test_from_url_preserves_duplicate_ous(der_bytes):
     real = openssl_crypto.load_certificate(
         openssl_crypto.FILETYPE_PEM, PUBLIC_CERTIFICATE
     )
-    fake_x509.get_subject.return_value.get_components.return_value = (
-        real.get_subject().get_components()
-    )
-    fake_x509.get_issuer.return_value.get_components.return_value = (
-        real.get_issuer().get_components()
-    )
+    fake_x509.to_cryptography.return_value = real.to_cryptography()
     fake_x509.get_version.return_value = 3
     fake_x509.get_serial_number.return_value = 1
     fake_x509.get_notBefore.return_value = b"20240101000000Z"

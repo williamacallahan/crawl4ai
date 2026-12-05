@@ -24,6 +24,8 @@ from unittest.mock import MagicMock, patch
 import hashlib
 
 import pytest
+from cryptography import x509 as crypto_x509
+from cryptography.x509.oid import NameOID
 
 from crawl4ai.ssl_certificate import SSLCertificate
 
@@ -77,8 +79,13 @@ def test_from_url_returns_certificate_for_ipv6_literal_on_success():
     """
     fake_cert_binary = b"\x30\x00"  # minimal placeholder ASN.1 blob
     fake_x509 = MagicMock()
-    fake_x509.get_subject.return_value.get_components.return_value = [(b"CN", b"host")]
-    fake_x509.get_issuer.return_value.get_components.return_value = [(b"CN", b"issuer")]
+    fake_x509.to_cryptography.return_value.subject = crypto_x509.Name(
+        [crypto_x509.NameAttribute(NameOID.COMMON_NAME, "host")]
+    )
+    fake_x509.to_cryptography.return_value.issuer = crypto_x509.Name(
+        [crypto_x509.NameAttribute(NameOID.COMMON_NAME, "issuer")]
+    )
+    fake_x509.to_cryptography.return_value.extensions = []
     fake_x509.get_version.return_value = 3
     fake_x509.get_serial_number.return_value = 1
     fake_x509.get_notBefore.return_value = b"20240101000000Z"
