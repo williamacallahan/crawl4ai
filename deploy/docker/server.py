@@ -59,6 +59,7 @@ from fastapi.responses import (
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
+from md_terminal import MARKDOWN_PATH, MarkdownTerminalMiddleware, note_failure
 from governor import BodySizeLimitMiddleware, CancelOnDisconnectMiddleware, max_body_bytes_from_config
 from security_headers import UI_PREFIXES, SecurityHeadersMiddleware
 from job import init_job_router
@@ -97,7 +98,6 @@ from starlette.middleware.gzip import GZipResponder, IdentityResponder
 from utils import (
     get_browser_extra_args,
     load_config,
-    failure_reason,
     public_crawl_error,
     setup_logging,
     trace_id_from_traceparent,
@@ -543,6 +543,15 @@ app.add_middleware(
     paths=frozenset({"/crawl", "/md", "/html", "/screenshot", "/pdf", "/execute_js"}),
 )
 
+# Outside the disconnect canceller, gzip and auth: the one place that sees the
+# status actually sent and a client hang-up before it. Resolved at call time
+# because the emitter is defined with the other handlers below.
+app.add_middleware(
+    MarkdownTerminalMiddleware,
+    emit=lambda *fields: _log_markdown_terminal(*fields),
+    correlation=lambda scope: _markdown_correlation(scope),
+)
+
 
 def _resolve_auth():
     """Runtime auth-posture guard. Runs at startup (lifespan), not import, so
@@ -646,7 +655,6 @@ _HEALTH_PROBE_ID = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
-_CLIENT_CLOSED_REQUEST = 499
 _CLIENT_REQUEST_ID_HEADER = "X-Client-Request-Id"
 _CLIENT_REQUEST_ID = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -662,8 +670,9 @@ def _health_probe_id(request: Request) -> str | None:
     return str(uuid.UUID(value))
 
 
-def _markdown_correlation(request: Request) -> tuple[str | None, str | None]:
+def _markdown_correlation(scope: dict) -> tuple[str | None, str | None]:
     """Retain only bounded correlation values that are safe to emit."""
+    request = Request(scope)
     trace_id = trace_id_from_traceparent(request.headers.get("traceparent"))
     client_request_id = request.headers.get(_CLIENT_REQUEST_ID_HEADER)
     if client_request_id and _CLIENT_REQUEST_ID.fullmatch(client_request_id):
@@ -704,23 +713,16 @@ def _log_markdown_terminal(
 # versions, resolved internal IPs and sometimes secrets. Centralize: 5xx
 # responses are generic + carry a correlation id; the full detail is logged
 # server-side. 4xx developer messages are preserved.
-def _markdown_failure_outcome(error: Exception) -> tuple[int, object]:
-    """The status and client detail /md's handlers will answer this failure with."""
-    if isinstance(error, _StarletteHTTPException):
-        return error.status_code, error.detail
-    if isinstance(error, TargetResolutionUnavailable):
-        return status.HTTP_503_SERVICE_UNAVAILABLE, "Temporary URL resolution failure"
-    if isinstance(error, (RedisConnectionError, RedisTimeoutError, RedisOutOfMemoryError)):
-        return status.HTTP_503_SERVICE_UNAVAILABLE, None
-    if isinstance(error, ArchiveBudgetSpent):
-        return status.HTTP_429_TOO_MANY_REQUESTS, None
-    return status.HTTP_500_INTERNAL_SERVER_ERROR, None
-
-
-def _correlation_field(exc: BaseException) -> Dict[str, str]:
-    """The id /md assigned to this failure, as a response-body field."""
-    cid = getattr(exc, "correlation_id", None)
-    return {"correlation_id": cid} if cid else {}
+def _correlation_field(
+    request: Request, exc: BaseException, status_code: int, detail: object
+) -> Dict[str, str]:
+    """For a /md 5xx, the id its body and its md_terminal event share."""
+    if request.scope["path"] != MARKDOWN_PATH or status_code < 500:
+        return {}
+    return {"correlation_id": note_failure(
+        request.scope.setdefault("state", {}),
+        correlation_id=getattr(exc, "correlation_id", None), detail=detail, status_code=status_code,
+    )}
 
 
 @app.exception_handler(_StarletteHTTPException)
@@ -729,13 +731,13 @@ async def _http_exception_handler(request: Request, exc: _StarletteHTTPException
     # Deliberate operational statuses (502/503/504, with their own short
     # messages + headers like Retry-After) pass through, as do 4xx.
     if exc.status_code == 500:
-        cid = getattr(exc, "correlation_id", None) or uuid.uuid4().hex[:12]
+        cid = (_correlation_field(request, exc, 500, exc.detail).get("correlation_id")
+               or getattr(exc, "correlation_id", None) or uuid.uuid4().hex[:12])
         logger.error("server error 500 [cid=%s]: %s", cid, exc.detail)
         payload = {"error": "Internal server error", "correlation_id": cid}
     else:
         payload = {"detail": exc.detail}
-    if exc.status_code >= 500:
-        payload = {**_correlation_field(exc), **payload}
+    payload = {**_correlation_field(request, exc, exc.status_code, exc.detail), **payload}
     headers = getattr(exc, "headers", None)
     if isinstance(exc, MarkdownFailure):
         capture = markdown_capture(exc.result)
@@ -757,7 +759,8 @@ async def _http_exception_handler(request: Request, exc: _StarletteHTTPException
 @app.exception_handler(TargetResolutionUnavailable)
 async def _target_resolution_unavailable_handler(request: Request, exc: TargetResolutionUnavailable):
     return JSONResponse(
-        {"detail": "Temporary URL resolution failure", **_correlation_field(exc)},
+        {"detail": "Temporary URL resolution failure",
+         **_correlation_field(request, exc, 503, "Temporary URL resolution failure")},
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         headers={"Retry-After": "30"},
     )
@@ -785,7 +788,7 @@ async def _redis_unavailable_handler(request: Request, exc: Exception):
     logger.warning("redis unavailable for %s: %r", request.url.path, exc)
     return JSONResponse(
         {"detail": "Crawl4AI state store is unavailable", "code": "redis_unavailable",
-         **_correlation_field(exc)},
+         **_correlation_field(request, exc, 503, None)},
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         headers={"Retry-After": "30"},
     )
@@ -797,7 +800,7 @@ async def _redis_memory_full_handler(request: Request, exc: RedisOutOfMemoryErro
     logger.warning("redis memory full for %s: %r", request.url.path, exc)
     return JSONResponse(
         {"detail": "Crawl4AI state store is out of memory", "code": "redis_memory_full",
-         **_correlation_field(exc)},
+         **_correlation_field(request, exc, 503, None)},
         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
         headers={"Retry-After": "30"},
     )
@@ -885,35 +888,10 @@ async def get_markdown(
             400, "Invalid URL format. Must start with http://, https://, or for raw HTML (raw:, raw://)")
     # base_url is intentionally not accepted from the request (key-exfil vector);
     # the LLM endpoint is server-derived from the provider name only.
-    trace_id, client_request_id = _markdown_correlation(request)
-    started_monotonic = time.monotonic()
-    try:
-        markdown, result = await handle_markdown_request(
-            redis, body.url, body.f, body.q, body.c, config, body.provider,
-            body.temperature, oversize_policy=body.oversize_policy if "oversize_policy" in body.model_fields_set else None,
-        )
-    except asyncio.CancelledError:
-        # The client hung up (or the caller's deadline fired) mid-crawl.
-        _log_markdown_terminal(
-            started_monotonic, _CLIENT_CLOSED_REQUEST, "client_cancelled",
-            trace_id, client_request_id,
-        )
-        raise
-    except Exception as error:
-        status_code, detail = _markdown_failure_outcome(error)
-        if status_code >= 500:
-            if not getattr(error, "correlation_id", None):
-                error.correlation_id = uuid.uuid4().hex[:12]
-            _log_markdown_terminal(
-                started_monotonic,
-                status_code,
-                "crawl_failure",
-                trace_id,
-                client_request_id,
-                error.correlation_id,
-                failure_reason(detail, status_code),
-            )
-        raise
+    markdown, result = await handle_markdown_request(
+        redis, body.url, body.f, body.q, body.c, config, body.provider,
+        body.temperature, oversize_policy=body.oversize_policy if "oversize_policy" in body.model_fields_set else None,
+    )
     capture = markdown_capture(result)
     original_bytes = capture["html_original_bytes"]
     response = JSONResponse(
@@ -931,13 +909,6 @@ async def get_markdown(
             if capture["html_truncated"] and original_bytes is not None
             else None
         ),
-    )
-    _log_markdown_terminal(
-        started_monotonic,
-        status.HTTP_200_OK,
-        "success",
-        trace_id,
-        client_request_id,
     )
     return response
 
