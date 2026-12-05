@@ -1,0 +1,91 @@
+"""The one ``md_terminal`` record per /md request, emitted where the final outcome is known."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+import uuid
+from typing import Callable
+
+from utils import failure_reason
+
+MARKDOWN_PATH = "/md"
+CLIENT_CLOSED_REQUEST = 499
+STATE_CORRELATION_ID = "md_correlation_id"
+STATE_REASON = "md_reason"
+
+
+def note_failure(state, *, correlation_id: str | None, detail: object, status_code: int) -> str:
+    """Record the id and reason a /md 5xx response and its terminal event share."""
+    cid = correlation_id or state.get(STATE_CORRELATION_ID) or uuid.uuid4().hex[:12]
+    state[STATE_CORRELATION_ID] = cid
+    state[STATE_REASON] = failure_reason(detail, status_code)
+    return cid
+
+
+class MarkdownTerminalMiddleware:
+    """Outermost ASGI layer for /md: sees the status that was sent and any earlier disconnect.
+
+    A disconnect observed before the response finished is ``client_cancelled``
+    (499) whatever the route had decided; a cancellation that reaches this layer
+    without one is the server shutting down.
+    """
+
+    def __init__(self, app, emit: Callable[..., None], correlation: Callable[[dict], tuple]):
+        self.app = app
+        self.emit = emit
+        self.correlation = correlation
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or scope["path"] != MARKDOWN_PATH:
+            await self.app(scope, receive, send)
+            return
+        started = time.monotonic()
+        sent_status: int | None = None
+        completed = disconnected = False
+
+        async def watched_receive():
+            nonlocal disconnected
+            message = await receive()
+            if message["type"] == "http.disconnect" and not completed:
+                disconnected = True
+            return message
+
+        async def watched_send(message):
+            nonlocal sent_status, completed
+            if message["type"] == "http.response.start":
+                sent_status = message["status"]
+            elif message["type"] == "http.response.body" and not message.get("more_body", False):
+                completed = True
+            await send(message)
+
+        state = scope.setdefault("state", {})
+        trace_id, client_request_id = self.correlation(scope)
+
+        def emit(status_code: int, outcome: str, correlation_id=None, reason=None):
+            self.emit(started, status_code, outcome, trace_id, client_request_id, correlation_id, reason)
+
+        try:
+            await self.app(scope, watched_receive, watched_send)
+        except asyncio.CancelledError:
+            if disconnected:
+                emit(CLIENT_CLOSED_REQUEST, "client_cancelled")
+            else:
+                emit(503, "server_shutdown")
+            raise
+        except Exception as error:
+            cid = note_failure(state, correlation_id=getattr(error, "correlation_id", None),
+                               detail=None, status_code=500)
+            error.correlation_id = cid
+            emit(500, "crawl_failure", cid, state[STATE_REASON])
+            raise
+        if disconnected:
+            emit(CLIENT_CLOSED_REQUEST, "client_cancelled")
+        elif not completed or sent_status is None:
+            emit(500, "no_response")
+        elif sent_status >= 500:
+            emit(sent_status, "crawl_failure", state.get(STATE_CORRELATION_ID), state.get(STATE_REASON))
+        elif sent_status >= 400:
+            emit(sent_status, "client_error")
+        else:
+            emit(sent_status, "success")
