@@ -22,6 +22,7 @@ gate (and the /token endpoint) call:
 import functools
 import hmac
 import os
+import re
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -127,6 +128,44 @@ def matches_any_token(presented: str, accepted: tuple[str, ...]) -> bool:
     for entry in accepted:
         matched |= hmac.compare_digest(presented_bytes, entry.encode("utf-8"))
     return matched
+
+
+# Token entries that are public masking artifacts, never credentials. They
+# appear when an operator pastes a masked or redacted value (for example from a
+# UI that hides the real secret) or leaves a template placeholder in place. None
+# is secret, so an admin gate that accepts one is shipping a known password; the
+# startup guard refuses to run when any entry matches.
+_MASKING_WORDS = frozenset(
+    {
+        "[redacted]",
+        "<redacted>",
+        "redacted",
+        "changeme",
+        "change-me",
+        "change_me",
+        "placeholder",
+        "your-token-here",
+        "your_token_here",
+        "your-token",
+        "replace-me",
+        "replace_me",
+        "dummy",
+        "dummy-token",
+        "example",
+        "example-token",
+    }
+)
+# A whole entry made only of mask punctuation (asterisks, bullets, ellipsis
+# dots) or x's, such as "***", "••••••", "…", or "xxxxxxxx".
+_MASKING_SHAPE = re.compile(r"\*+|[•·…]+|x+|\.{3,}", re.IGNORECASE)
+
+
+def is_masking_placeholder(entry: str) -> bool:
+    """True when a token entry is a public mask rather than a credential."""
+    value = entry.strip()
+    if not value:
+        return False
+    return value.lower() in _MASKING_WORDS or bool(_MASKING_SHAPE.fullmatch(value))
 
 
 def get_principal(request: Request) -> dict | None:

@@ -41,6 +41,7 @@ from auth import (
     TokenRequest,
     create_access_token,
     get_token_dependency,
+    is_masking_placeholder,
     matches_any_token,
     parse_api_tokens,
     resolve_secret_key,
@@ -572,6 +573,18 @@ def _resolve_auth():
     )
     api_token = _current_api_tokens()
     jwt_enabled = _current_jwt_enabled()
+
+    for position, entry in enumerate(api_token, start=1):
+        if is_masking_placeholder(entry):
+            logger.critical(
+                "Refusing to start: CRAWL4AI_API_TOKEN entry %d of %d is a "
+                "masking placeholder, not a real credential. A masked or "
+                "redacted value is guessable, so it must never act as an admin "
+                "token; set the operator credential to its actual secret value.",
+                position,
+                len(api_token),
+            )
+            sys.exit(1)
 
     if api_token or jwt_enabled:
         if jwt_enabled:

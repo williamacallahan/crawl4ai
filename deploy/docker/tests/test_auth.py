@@ -60,3 +60,75 @@ async def test_comma_separated_api_tokens_each_authenticate(
     assert server_module._internal_service_auth_headers() == {
         "Authorization": "Bearer old-token"
     }
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "[redacted]",
+        "<redacted>",
+        "REDACTED",
+        "***",
+        "********",
+        "••••••",
+        "…",
+        "...",
+        "xxxx",
+        "changeme",
+        "placeholder",
+        "your-token-here",
+    ],
+)
+def test_masking_placeholder_is_recognized(entry):
+    assert auth.is_masking_placeholder(entry)
+
+
+@pytest.mark.parametrize(
+    "entry",
+    ["real-token", "c4ai_9f3a8b7c", "a1b2c3d4-e5f6", "rotated.token", ""],
+)
+def test_a_real_token_or_blank_is_not_a_masking_placeholder(entry):
+    assert not auth.is_masking_placeholder(entry)
+
+
+def test_startup_refuses_a_masking_placeholder_api_token(
+    server_module, monkeypatch, caplog
+):
+    """A masked/redacted value must fail the deploy, not become an admin token."""
+    monkeypatch.setenv("CRAWL4AI_API_TOKEN", "[redacted]")
+    # Exposed bind: the refusal must come from the placeholder, not the
+    # loopback-only rule a missing credential would trigger.
+    monkeypatch.setenv("GUNICORN_BIND", "0.0.0.0:11235")
+
+    with caplog.at_level("CRITICAL"):
+        with pytest.raises(SystemExit) as refused:
+            server_module._resolve_auth()
+
+    assert refused.value.code == 1
+    assert "masking placeholder" in caplog.text
+
+
+def test_startup_refuses_a_placeholder_inside_the_token_list(
+    server_module, monkeypatch, caplog
+):
+    """One placeholder in a rotation list still refuses the whole deploy."""
+    monkeypatch.setenv("CRAWL4AI_API_TOKEN", "real-token,[redacted]")
+    monkeypatch.setenv("GUNICORN_BIND", "0.0.0.0:11235")
+
+    with caplog.at_level("CRITICAL"):
+        with pytest.raises(SystemExit) as refused:
+            server_module._resolve_auth()
+
+    assert refused.value.code == 1
+    assert "masking placeholder" in caplog.text
+
+
+def test_startup_accepts_a_real_api_token(server_module, monkeypatch, caplog):
+    """The guard is content-based; a real credential still starts the gate."""
+    monkeypatch.setenv("CRAWL4AI_API_TOKEN", "real-operator-token")
+    monkeypatch.setenv("GUNICORN_BIND", "0.0.0.0:11235")
+
+    with caplog.at_level("INFO"):
+        server_module._resolve_auth()  # must not raise
+
+    assert "Auth gate active" in caplog.text
