@@ -97,7 +97,7 @@ from starlette.middleware.gzip import GZipResponder, IdentityResponder
 from utils import (
     get_browser_extra_args,
     load_config,
-    markdown_failure_reason,
+    failure_reason,
     public_crawl_error,
     setup_logging,
     trace_id_from_traceparent,
@@ -646,6 +646,7 @@ _HEALTH_PROBE_ID = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$",
     re.IGNORECASE,
 )
+_CLIENT_CLOSED_REQUEST = 499
 _CLIENT_REQUEST_ID_HEADER = "X-Client-Request-Id"
 _CLIENT_REQUEST_ID = re.compile(
     r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$",
@@ -891,6 +892,13 @@ async def get_markdown(
             redis, body.url, body.f, body.q, body.c, config, body.provider,
             body.temperature, oversize_policy=body.oversize_policy if "oversize_policy" in body.model_fields_set else None,
         )
+    except asyncio.CancelledError:
+        # The client hung up (or the caller's deadline fired) mid-crawl.
+        _log_markdown_terminal(
+            started_monotonic, _CLIENT_CLOSED_REQUEST, "client_cancelled",
+            trace_id, client_request_id,
+        )
+        raise
     except Exception as error:
         status_code, detail = _markdown_failure_outcome(error)
         if status_code >= 500:
@@ -903,7 +911,7 @@ async def get_markdown(
                 trace_id,
                 client_request_id,
                 error.correlation_id,
-                markdown_failure_reason(detail, status_code),
+                failure_reason(detail, status_code),
             )
         raise
     capture = markdown_capture(result)

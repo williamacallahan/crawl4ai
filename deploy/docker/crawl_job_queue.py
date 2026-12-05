@@ -20,6 +20,7 @@ from utils import (
     DEFAULT_CONFIG,
     ResultEncoding, ResultTooLarge, TaskStatus, encode_task_result,
     MAX_SERIALIZED_RESULT_BYTES, MAX_STORED_RESULT_BYTES,
+    failure_reason,
     get_redis_task_ttl,
     validate_url_destination,
 )
@@ -406,7 +407,9 @@ def _field(fields: Mapping[Any, Any] | list[Any], name: str) -> str | None:
     return None
 
 
-def _log_job_terminal(task_id: str, payload: dict | None, attempt_number: int, status: str) -> None:
+def _log_job_terminal(
+    task_id: str, payload: dict | None, attempt_number: int, status: str, error: str | None = None
+) -> None:
     """One record per finished job, joinable to the caller's trace like md_terminal.
 
     A job whose durable payload is missing has no queue time or trace to report.
@@ -417,6 +420,8 @@ def _log_job_terminal(task_id: str, payload: dict | None, attempt_number: int, s
         f"status={status}",
         f"attempt={attempt_number}",
     ]
+    if status == TaskStatus.FAILED.value:
+        fields.append(f"reason={failure_reason(error, 500)}")
     if payload is None:
         logger.info(" ".join(fields))
         return
@@ -671,7 +676,7 @@ class CrawlJobQueue(CrawlJobOutbox):
             raise CrawlJobLeaseLost(
                 f"crawl job {entry.task_id} lease held by {attempt.consumer} was claimed by another worker"
             )
-        _log_job_terminal(entry.task_id, payload, attempt.number, status)
+        _log_job_terminal(entry.task_id, payload, attempt.number, status, error)
         return status, result, error
 
     async def discard_missing_payload(self, entry: CrawlJobEntry, consumer: str) -> None:
@@ -703,7 +708,8 @@ class CrawlJobQueue(CrawlJobOutbox):
             raise CrawlJobLeaseLost(
                 f"crawl job {entry.task_id} missing-payload cleanup lost its lease"
             )
-        _log_job_terminal(entry.task_id, None, 0, TaskStatus.FAILED.value)
+        _log_job_terminal(entry.task_id, None, 0, TaskStatus.FAILED.value,
+                          "Durable crawl job payload is missing")
 
     @staticmethod
     def _stream_entries(response: Any) -> list[CrawlJobEntry]:

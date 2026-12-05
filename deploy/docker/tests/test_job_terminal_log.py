@@ -33,6 +33,7 @@ def test_finished_job_logs_one_terminal_record_with_its_trace(redis_url, caplog)
     assert "\n" not in terminal[0]
     assert f"task_id={task_id}" in terminal[0]
     assert "status=failed" in terminal[0]
+    assert "reason=all_urls_failed" in terminal[0]
     assert "attempt=1" in terminal[0]
     assert "duration_ms=" in terminal[0]
     assert f"trace_id={trace_id}" in terminal[0]

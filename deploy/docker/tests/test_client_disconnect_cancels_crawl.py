@@ -170,3 +170,28 @@ def test_hangup_during_llm_markdown_releases_the_cluster_llm_permit(
             await redis.aclose()
 
     asyncio.run(exercise())
+
+
+def test_md_hangup_logs_a_client_cancelled_terminal_event(server_module, routes, monkeypatch, caplog):
+    caplog.set_level("INFO", logger=server_module.__name__)
+
+    async def exercise():
+        started = asyncio.Event()
+
+        async def arun(*_args, **_kwargs):
+            started.set()
+            await asyncio.Event().wait()
+
+        async def noop():
+            return None
+
+        async def logged():
+            return any("event=md_terminal" in r.getMessage() for r in caplog.records)
+
+        admit(monkeypatch, arun)
+        async for _ in hang_up_after(server_module, "/md", {"url": URL, "f": "raw"}, started, noop):
+            assert await eventually(logged, 5), "no md_terminal event for the cancelled request"
+
+    asyncio.run(exercise())
+    [event] = [r.getMessage() for r in caplog.records if "event=md_terminal" in r.getMessage()]
+    assert event.startswith("event=md_terminal status=499 outcome=client_cancelled duration_ms=")

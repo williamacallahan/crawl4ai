@@ -3,7 +3,7 @@ from fastapi import HTTPException
 from crawl4ai.models import CrawlResult
 
 from test_api_crawl_failures import _install_markdown_crawler, _markdown_terminal_events
-from utils import markdown_failure_reason
+from utils import failure_reason
 
 
 @pytest.mark.parametrize("detail,status,expected", [
@@ -20,12 +20,16 @@ from utils import markdown_failure_reason
     ("Error: Page timeout after 60000ms", 502, "page_timeout"),
     ("Blocked by anti-bot protection: challenge at https://private.example/x", 502, "anti_bot"),
     ("see https://x.example/anti-bot", 502, "unclassified"),
+    ("Every crawled URL failed", 500, "all_urls_failed"),
+    ("Crawl job exhausted its retry budget before execution", 500, "retry_budget_exhausted"),
+    ("result_too_large: 99 bytes", 500, "result_too_large"),
+    ("Durable crawl job payload is missing", 500, "payload_missing"),
     ("Crawl failed (correlation_id=abcdef012345)", 502, "withheld_server_fault"),
     ("Crawl exceeded the time limit", 504, "time_limit"),
     ("something upstream said https://private.example/x", 502, "unclassified"),
 ])
-def test_markdown_failure_reason_is_a_closed_token(detail, status, expected):
-    assert markdown_failure_reason(detail, status) == expected
+def test_failure_reason_is_a_closed_token(detail, status, expected):
+    assert failure_reason(detail, status) == expected
 
 
 def test_markdown_terminal_event_carries_reason_without_upstream_text(

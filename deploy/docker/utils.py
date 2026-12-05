@@ -561,11 +561,15 @@ _FAILURE_REASON_PATTERNS = (
      lambda _m: "browser_drained"),
     (_RENDERER_RESOURCE_OUTCOME, lambda _m: "renderer_resource_limit"),
     (re.compile(r"Blocked by anti-bot protection"), lambda _m: "anti_bot"),
+    (re.compile(r"Every crawled URL failed"), lambda _m: "all_urls_failed"),
+    (re.compile(r"Crawl job exhausted its retry budget"), lambda _m: "retry_budget_exhausted"),
+    (re.compile(r"result_too_large"), lambda _m: "result_too_large"),
+    (re.compile(r"Durable crawl job payload is missing"), lambda _m: "payload_missing"),
 )
 
 
-def markdown_failure_reason(detail: object, status_code: int) -> str:
-    """Closed-vocabulary reason for a Markdown failure, safe for the terminal event.
+def failure_reason(detail: object, status_code: int) -> str:
+    """Closed-vocabulary reason for a Markdown or crawl-job failure, safe for terminal events.
 
     The client-safe detail can carry upstream text (URLs included), so only a
     recognized, start-anchored shape survives, as a fixed token; an unrecognized
