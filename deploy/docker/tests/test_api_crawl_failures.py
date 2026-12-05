@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 
 import pytest
-from crawl4ai.models import CrawlResult, MarkdownGenerationResult
+from crawl4ai.models import CrawlResult, CrawlResultContainer, MarkdownGenerationResult
 from fastapi import HTTPException
 
 from api import _raise_for_crawl_failure
@@ -117,17 +117,26 @@ def test_crawl_failure_is_reported_as_sanitized_bad_gateway(error_message, expec
     (403, "Access denied by robots.txt", {"X-Robots-Status": "Blocked by robots.txt"}),
     (503, "Publisher robots.txt policy is unavailable", {"Retry-After": "120"}),
 ])
-def test_robots_failure_keeps_http_status_and_retry_delay(status_code, detail, headers):
+@pytest.mark.parametrize("path", ["/md", "/crawl"])
+@pytest.mark.parametrize("trusted", [True, False])
+def test_robots_failure_keeps_http_status_and_retry_delay(
+    stock_client, monkeypatch, status_code, detail, headers, path, trusted,
+):
+    from auth import create_access_token
+
     result = CrawlResult(
         url="https://publisher.example/story", html="", success=False,
         status_code=status_code, error_message=detail, response_headers=headers,
-        robots_policy_refused=True,
+        robots_policy_refused=trusted,
     )
-    with pytest.raises(HTTPException) as raised:
-        _raise_for_crawl_failure(result, correlate_error=True)
-    assert raised.value.status_code == status_code
-    assert raised.value.detail == detail
-    assert raised.value.headers == headers
+    _install_markdown_crawler(monkeypatch, CrawlResultContainer(result))
+    token = create_access_token({"sub": "test@example.com"})
+    payload = {"urls": [result.url]} if path == "/crawl" else {"url": result.url, "f": "raw"}
+    response = stock_client.post(path, json=payload, headers={"Authorization": f"Bearer {token}"})
+
+    assert response.status_code == (status_code if trusted else 502)
+    for header, value in headers.items():
+        assert response.headers.get(header) == (value if trusted else None)
     assert "robots_policy_refused" not in result.model_dump()
 
 

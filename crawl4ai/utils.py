@@ -27,6 +27,7 @@ import textwrap
 import cProfile
 import pstats
 from functools import wraps
+from email.utils import parsedate_to_datetime
 import asyncio
 from lxml import etree, html as lhtml
 import sqlite3
@@ -302,13 +303,20 @@ class RobotsPolicyRefusal(RuntimeError):
 
     @classmethod
     def unavailable(cls, retry_after: str | None = None):
+        if retry_after is not None:
+            if len(retry_after) > 32 or not retry_after.isascii() or not retry_after.isprintable():
+                retry_after = None
+            elif not retry_after.isdecimal():
+                try:
+                    parsedate_to_datetime(retry_after)
+                except (TypeError, ValueError, OverflowError):
+                    retry_after = None
         return cls("Publisher robots.txt policy is unavailable", status_code=503, retry_after=retry_after)
 
 
 class RobotsParser:
-    CACHE_TTL = 7 * 24 * 60 * 60
+    CACHE_TTL = 24 * 60 * 60
     MAX_POLICY_BYTES = 500 * 1024
-    MAX_POLICY_REDIRECTS = 5
     POLICY_TIMEOUT_SECONDS = 2
 
     def __init__(self, cache_dir=None, cache_ttl=None):
@@ -378,45 +386,42 @@ class RobotsParser:
         raise RobotsPolicyRefusal.unavailable()
 
     async def _fetch_policy(self, origin: str, proxy: str | None) -> str:
-        policy_url = f"{origin}/robots.txt"
+        # A policy redirect can itself name the document awaiting permission.
+        # Do not follow it independently of the guarded browser navigation.
         try:
             async with asyncio.timeout(self.POLICY_TIMEOUT_SECONDS):
                 async with aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar()) as session:
-                    for _ in range(self.MAX_POLICY_REDIRECTS + 1):
-                        async with session.get(policy_url, proxy=proxy, allow_redirects=False) as response:
-                            status = response.status
-                            if status == 200:
-                                try:
-                                    await response.content.readexactly(self.MAX_POLICY_BYTES + 1)
-                                except asyncio.IncompleteReadError as body:
-                                    return body.partial.decode("utf-8-sig", errors="replace")
-                                raise RobotsPolicyRefusal.unavailable()
-                            if status in (401, 403):
-                                raise RobotsPolicyRefusal.denied()
-                            if status in (404, 410):
-                                return ""
-                            if status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
-                                next_url = urljoin(policy_url, response.headers["Location"])
-                                next_origin = self._origin(next_url)
-                                if policy_url.startswith("https:") and not next_origin.startswith("https:"):
-                                    raise RobotsPolicyRefusal.unavailable()
-                                policy_url = next_url
-                                continue
-                            raise RobotsPolicyRefusal.unavailable(response.headers.get("Retry-After"))
-        except (aiohttp.ClientError, OSError, TimeoutError) as error:
+                    async with session.get(
+                        f"{origin}/robots.txt", proxy=proxy, allow_redirects=False
+                    ) as response:
+                        if response.status == 200 and response.content_type == "text/plain":
+                            try:
+                                await response.content.readexactly(self.MAX_POLICY_BYTES + 1)
+                            except asyncio.IncompleteReadError as body:
+                                return body.partial.decode("utf-8-sig")
+                        if response.status in (404, 410):
+                            return ""
+                        # A proxy can synthesize a 403. Only parsed rules can
+                        # prove that the publisher disallowed the document.
+                        raise RobotsPolicyRefusal.unavailable(response.headers.get("Retry-After"))
+        except (aiohttp.ClientError, OSError, TimeoutError, UnicodeError) as error:
             raise RobotsPolicyRefusal.unavailable() from error
-        raise RobotsPolicyRefusal.unavailable()
 
     async def can_fetch(
         self, url: str, user_agent: str = "*", *, proxy: str | None = None
     ) -> bool:
         """Check the exact origin's rules; an unreadable policy cannot grant access."""
         origin = self._origin(url)
-        rules, is_fresh = self._get_cached_rules(origin)
+        cache_key = origin
+        if proxy is not None:
+            if self._origin(proxy) != proxy.rstrip("/"):
+                raise RobotsPolicyRefusal.unavailable()
+            cache_key = f"{origin}|{hashlib.sha256(proxy.encode()).hexdigest()}"
+        rules, is_fresh = self._get_cached_rules(cache_key)
         if not is_fresh:
             rules = await self._fetch_policy(origin, proxy)
             try:
-                self._cache_rules(origin, rules)
+                self._cache_rules(cache_key, rules)
             except sqlite3.Error as error:
                 logging.getLogger(__name__).warning(
                     "Could not refresh cached robots.txt rules (%s)", type(error).__name__

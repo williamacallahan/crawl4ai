@@ -39,7 +39,6 @@ from .markdown_generation_strategy import (
 from .deep_crawling import DeepCrawlDecorator
 from .async_logger import AsyncLogger, AsyncLoggerBase
 from .async_configs import BrowserConfig, CrawlerRunConfig, ProxyConfig, SeedingConfig, DomainMapperConfig
-from .browser_manager import configured_user_agent
 from .async_dispatcher import *  # noqa: F403
 from .async_dispatcher import BaseDispatcher, MemoryAdaptiveDispatcher, RateLimiter, _join_cleanup
 from .async_url_seeder import AsyncUrlSeeder
@@ -426,14 +425,10 @@ class AsyncWebCrawler:
                         if isinstance(self.crawler_strategy, AsyncPlaywrightCrawlerStrategy):
                             browser_with_policy = self.crawler_strategy
                         else:
-                            robots_agent = config.user_agent or configured_user_agent(self.browser_config)
-                            proxy = self.browser_config.proxy_config
-                            if proxy is not None and not isinstance(proxy, ProxyConfig):
-                                raise RobotsPolicyRefusal.unavailable()
-                            if not await self.robots_parser.can_fetch(
-                                url, robots_agent, proxy=proxy.server if proxy else None
-                            ):
-                                raise RobotsPolicyRefusal.denied()
+                            raise RobotsPolicyRefusal(
+                                "The selected crawler cannot enforce publisher policy on redirects",
+                                status_code=400,
+                            )
 
                     # --- Anti-bot retry setup ---
                     # raw: URLs contain caller-provided HTML (e.g. from cache),
@@ -645,7 +640,7 @@ class AsyncWebCrawler:
                     # (b) crawl_result is None because all proxies threw exceptions (browser crash, timeout).
                     # Skip for raw: URLs — fallback expects a real URL, not raw HTML content.
                     _fallback_fn = getattr(config, "fallback_fetch_function", None)
-                    if _fallback_fn and not _done and not _is_raw_url:
+                    if _fallback_fn and not _done and not _is_raw_url and not config.check_robots_txt:
                         # A TLS or certificate refusal is the server's own verification policy;
                         # a fallback served over another network would bypass it.
                         _tls_refusal = _target_outcome and any(
@@ -841,6 +836,8 @@ class AsyncWebCrawler:
                 headers = {}
                 if refusal.status_code == 403:
                     headers["X-Robots-Status"] = "Blocked by robots.txt"
+                elif refusal.status_code == 503:
+                    headers["X-Robots-Status"] = "Unavailable"
                 if refusal.retry_after is not None:
                     headers["Retry-After"] = refusal.retry_after
                 return CrawlResultContainer(

@@ -24,6 +24,7 @@ from contextlib import asynccontextmanager
 from typing import Dict, List, Optional
 
 from api import (
+    CrawlResponse,
     MarkdownFailure,
     _raise_for_crawl_failure,
     handle_crawl_request,
@@ -1400,6 +1401,8 @@ async def crawl(
         redis=redis,
     )
     if not results["success"]:
+        if isinstance(results, CrawlResponse) and results.robots_refusal is not None:
+            _raise_for_crawl_failure(results.robots_refusal)
         # Every URL failed upstream: surface the first reason as a gateway
         # error instead of a genericized internal 500. handle_crawl_request
         # already sanitized each error_message, so it passes through as-is.

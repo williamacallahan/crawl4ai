@@ -236,7 +236,8 @@ async def test_robots_checks_the_agent_the_crawl_sends(persistent, headers, sent
 
 @asynccontextmanager
 async def _counted_origin(
-    *, cross_origin=None, policy_entered=None, release_policy=None, retry_after=None
+    *, cross_origin=None, policy_entered=None, release_policy=None, retry_after=None,
+    policy_redirect=None, document_requested=None,
 ):
     hits = Counter()
 
@@ -244,6 +245,8 @@ async def _counted_origin(
         path = request.path
         hits[path] += 1
         if path == "/robots.txt":
+            if policy_redirect is not None:
+                return web.Response(status=302, headers={"Location": policy_redirect})
             if retry_after is not None:
                 return web.Response(status=503, headers={"Retry-After": retry_after})
             if policy_entered is not None and release_policy is not None:
@@ -256,6 +259,8 @@ async def _counted_origin(
             return web.Response(
                 status=302, headers={"Location": cross_origin + path.removeprefix("/cross")}
             )
+        if document_requested is not None:
+            document_requested.set()
         return _index_page(request.headers.get("User-Agent"))
 
     app = web.Application()
@@ -303,17 +308,26 @@ async def test_robots_policy_checks_each_navigation_before_sending_it(
 async def test_cancelled_redirect_does_not_release_the_paused_document(tmp_path, monkeypatch):
     monkeypatch.setenv("CRAWL4_AI_BASE_DIRECTORY", str(tmp_path))
     policy_entered, release_policy = asyncio.Event(), asyncio.Event()
+    document_requested = asyncio.Event()
     async with _counted_origin(
         policy_entered=policy_entered, release_policy=release_policy,
+        document_requested=document_requested,
     ) as (target_origin, target_hits):
         async with _counted_origin(cross_origin=target_origin) as (origin, hits):
             async with AsyncWebCrawler(config=_BROWSER_CONFIG) as crawler:
+                async def finish_policy_during_teardown(*_):
+                    # An allow response can arrive while browser termination is pending.
+                    release_policy.set()
+                    with pytest.raises(TimeoutError):
+                        await asyncio.wait_for(document_requested.wait(), timeout=1)
+
+                monkeypatch.setattr(crawler.crawler_strategy, "_terminate_page", finish_policy_during_teardown)
                 task = asyncio.create_task(crawler.arun(
-                    url=f"{origin}/cross/denied", config=_blocked_config(),
+                    url=f"{origin}/cross/allowed", config=_blocked_config(),
                 ))
                 try:
                     await asyncio.wait_for(policy_entered.wait(), timeout=5)
-                    assert hits["/cross/denied"] == 1
+                    assert hits["/cross/allowed"] == 1
                 finally:
                     task.cancel()
                     try:
@@ -321,16 +335,19 @@ async def test_cancelled_redirect_does_not_release_the_paused_document(tmp_path,
                             await task
                     finally:
                         release_policy.set()
+                assert target_hits["/allowed"] == 0
                 control = await crawler.arun(url=f"{target_origin}/allowed", config=_blocked_config())
                 assert control.success is True
                 assert target_hits["/allowed"] == 1
-                assert target_hits["/denied"] == 0
 
 
 @pytest.mark.asyncio
-async def test_redirect_policy_outage_keeps_retry_after_and_sends_no_document(tmp_path, monkeypatch):
+@pytest.mark.parametrize("retry_after, expected", [("90", "90"), ("invalid ✓", None)])
+async def test_redirect_policy_outage_keeps_only_valid_retry_after(
+    tmp_path, monkeypatch, retry_after, expected,
+):
     monkeypatch.setenv("CRAWL4_AI_BASE_DIRECTORY", str(tmp_path))
-    async with _counted_origin(retry_after="90") as (target_origin, target_hits):
+    async with _counted_origin(retry_after=retry_after) as (target_origin, target_hits):
         async with _counted_origin(cross_origin=target_origin) as (origin, hits):
             async with AsyncWebCrawler(config=_BROWSER_CONFIG) as crawler:
                 result = await crawler.arun(url=f"{origin}/cross/allowed", config=_blocked_config())
@@ -339,4 +356,17 @@ async def test_redirect_policy_outage_keeps_retry_after_and_sends_no_document(tm
     assert target_hits["/allowed"] == 0
     assert result.success is False
     assert result.status_code == 503
-    assert result.response_headers == {"Retry-After": "90"}
+    assert result.response_headers["X-Robots-Status"] == "Unavailable"
+    assert result.response_headers.get("Retry-After") == expected
+
+
+@pytest.mark.asyncio
+async def test_robots_redirect_cannot_request_the_document_outside_the_guard(tmp_path, monkeypatch):
+    monkeypatch.setenv("CRAWL4_AI_BASE_DIRECTORY", str(tmp_path))
+    async with _counted_origin(policy_redirect="/denied") as (origin, hits):
+        async with AsyncWebCrawler(config=_BROWSER_CONFIG) as crawler:
+            result = await crawler.arun(url=f"{origin}/denied", config=_blocked_config())
+    assert hits["/robots.txt"] == 1
+    assert hits["/denied"] == 0
+    assert result.status_code == 503
+    assert result.response_headers["X-Robots-Status"] == "Unavailable"

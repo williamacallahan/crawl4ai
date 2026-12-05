@@ -58,6 +58,7 @@ class RobotsNavigation:
             url = request["url"]
             if (
                 not self._closing
+                and self._refusal is None
                 and event.get("frameId") in (self._frame_id, None)
                 and urlsplit(url).scheme in ("http", "https")
             ):
@@ -67,23 +68,28 @@ class RobotsNavigation:
                 )
                 try:
                     if not await self._can_fetch(url, user_agent):
-                        self._refusal = RobotsPolicyRefusal.denied()
+                        self._record_refusal(RobotsPolicyRefusal.denied())
                 except RobotsPolicyRefusal as refusal:
-                    self._refusal = refusal
+                    self._record_refusal(refusal)
                 except Exception:
                     logging.getLogger(__name__).exception("Could not evaluate publisher policy")
-                    self._refusal = RobotsPolicyRefusal.unavailable()
+                    self._record_refusal(RobotsPolicyRefusal.unavailable())
             if self._closing or self._refusal is not None:
                 await self._fail(request_id)
             else:
                 await self._session.send("Fetch.continueRequest", {"requestId": request_id})
         except Error:
             # Chromium can retire a pause while the crawl is being torn down.
-            if not self._closing and self._refusal is None:
-                self._refusal = RobotsPolicyRefusal.unavailable()
+            self._record_refusal(RobotsPolicyRefusal.unavailable())
         finally:
-            if not self._closing:
-                self._paused.pop(request_id, None)
+            self._paused.pop(request_id, None)
+
+    def _record_refusal(self, refusal: RobotsPolicyRefusal):
+        if not self._closing and self._refusal is None:
+            self._refusal = refusal
+
+    def close_admission(self):
+        self._closing = True
 
     async def _fail(self, request_id: str):
         await self._session.send(
@@ -97,7 +103,7 @@ class RobotsNavigation:
     async def stop(self):
         # `Fetch.disable` would resume pending requests. Stop the policy reads
         # and fail their request IDs while interception is still enabled.
-        self._closing = True
+        self.close_admission()
         pending = tuple(self._paused.items())
         for _, task in pending:
             task.cancel()

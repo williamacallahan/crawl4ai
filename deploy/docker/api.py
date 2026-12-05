@@ -69,7 +69,7 @@ from crawl4ai.content_filter_strategy import (
 )
 from crawl4ai.content_scraping_strategy import LXMLWebScrapingStrategy
 from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
-from crawl4ai.models import CrawlResult
+from crawl4ai.models import CrawlResult, CrawlResultContainer
 from crawl4ai.prompts import PROMPT_FILTER_CONTENT
 from crawl4ai.utils import (
     aperform_completion_with_backoff,
@@ -467,7 +467,7 @@ class MarkdownFailure(HTTPException):
 
 
 class CrawlResponse(dict):
-    """Serialized crawl dict carrying out-of-band crash telemetry for worker logs."""
+    """Serialized crawl results with trusted metadata for the HTTP and worker adapters."""
 
     def __init__(
         self,
@@ -475,10 +475,12 @@ class CrawlResponse(dict):
         *,
         crash_telemetry: Optional[Dict[str, Any]] = None,
         correlation_id: Optional[str] = None,
+        robots_refusal: Optional[CrawlResult] = None,
     ):
         super().__init__(data)
         self.crash_telemetry = crash_telemetry
         self.correlation_id = correlation_id
+        self.robots_refusal = robots_refusal
 
 
 def _raise_for_crawl_failure(result, *, url: Optional[str] = None, correlate_error: bool = False):
@@ -1694,8 +1696,10 @@ async def handle_crawl_request(
                                    config=effective_config, dispatcher=dispatcher)
             results = await _await_before_deadline(partial_func(), deadline_at)
         
-        # Ensure results is always a list
-        if not isinstance(results, list):
+        # A single arun call returns a container of CrawlResult instances.
+        if isinstance(results, CrawlResultContainer):
+            results = list(results)
+        elif not isinstance(results, list):
             results = [results]
 
         end_mem_mb = _get_memory_mb() # <--- Get memory after
@@ -1712,9 +1716,12 @@ async def handle_crawl_request(
         first_error = None
         first_crash_telemetry = None
         first_crash_correlation_id = None
+        robots_refusal = None
         for result in results:
             try:
                 result_dict: Dict[str, Any]
+                if len(urls) == 1 and isinstance(result, CrawlResult) and result.robots_policy_refused:
+                    robots_refusal = result
                 crash_telemetry = getattr(result, "renderer_crash_telemetry", None)
                 # Check if result has model_dump method (is a proper CrawlResult)
                 if hasattr(result, 'model_dump'):
@@ -1805,7 +1812,11 @@ async def handle_crawl_request(
                 success=any_url_succeeded,
                 error=None if any_url_succeeded else first_error or "Crawl failed",
                 pool_hit=True,
-                status_code=200 if any_url_succeeded else status.HTTP_502_BAD_GATEWAY,
+                status_code=(
+                    robots_refusal.status_code
+                    if robots_refusal is not None and robots_refusal.status_code is not None
+                    else 200 if any_url_succeeded else status.HTTP_502_BAD_GATEWAY
+                ),
             )
         except Exception:
             pass
@@ -1814,11 +1825,12 @@ async def handle_crawl_request(
         if hooks_config:
             response["hooks"] = hooks_status
 
-        if first_crash_telemetry is not None:
+        if first_crash_telemetry is not None or robots_refusal is not None:
             return CrawlResponse(
                 response,
                 crash_telemetry=first_crash_telemetry,
                 correlation_id=first_crash_correlation_id,
+                robots_refusal=robots_refusal,
             )
         return response
 

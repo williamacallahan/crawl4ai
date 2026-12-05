@@ -759,10 +759,14 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             override_hint = UAGen.generate_client_hints(override_ua)
 
         if robots_parser is not None and (
-            self.browser_config.browser_type != "chromium" or config.session_id or config.process_iframes
+            self.browser_config.browser_type != "chromium"
+            or config.session_id
+            or config.process_iframes
+            or config.fetch_ssl_certificate
         ):
             raise RobotsPolicyRefusal(
-                "Publisher policy requires an isolated Chromium page", status_code=400
+                "Publisher policy requires an isolated Chromium page without separate document reads",
+                status_code=400,
             )
         page = None
         context = None
@@ -920,7 +924,11 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 if execution_session is None:
                     raise RobotsPolicyRefusal.unavailable()
                 proxy = self.browser_config.proxy_config
-                if proxy is not None and not isinstance(proxy, ProxyConfig):
+                if not self.browser_config.use_persistent_context:
+                    proxy = config.proxy_config or proxy
+                if proxy is not None and (
+                    not isinstance(proxy, ProxyConfig) or proxy.username or proxy.password
+                ):
                     raise RobotsPolicyRefusal.unavailable()
                 robots_navigation = RobotsNavigation(
                     execution_session,
@@ -1620,6 +1628,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             )
 
         except BaseException as error:
+            if robots_navigation is not None:
+                robots_navigation.close_admission()
             # Timeout cancellation reaches here before finally closes the page.
             # Playwright navigation errors may wrap its TimeoutError in RuntimeError.
             failure = str(error).lower()
