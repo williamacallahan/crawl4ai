@@ -539,6 +539,35 @@ def correlated_error(
     return CorrelatedError(f"{public} (correlation_id={cid})", cid)
 
 
+_FAILURE_REASON_PATTERNS = (
+    (re.compile(r"net::(ERR_[A-Z0-9_]{1,64})"), lambda m: m.group(1).lower()),
+    (re.compile(r"Timeout \d{1,9}ms exceeded"), lambda _m: "navigation_timeout"),
+    (_PAGE_TIMEOUT, lambda _m: "page_timeout"),
+    (_RESOURCE_REJECTION, lambda _m: "browser_drained"),
+    (_RENDERER_RESOURCE_OUTCOME, lambda _m: "renderer_resource_limit"),
+    (re.compile(r"anti-?bot", re.IGNORECASE), lambda _m: "anti_bot"),
+)
+
+
+def markdown_failure_reason(detail: object, status_code: int) -> str:
+    """Closed-vocabulary reason for a Markdown failure, safe for the terminal event.
+
+    The client-safe detail can carry upstream text (URLs included), so only a
+    recognized shape survives as a token; an unrecognized message is
+    `unclassified` and an absent one `unknown`.
+    """
+    message = str(detail or "").strip()
+    if not message:
+        return "unknown"
+    for pattern, token in _FAILURE_REASON_PATTERNS:
+        match = pattern.search(message)
+        if match:
+            return token(match)
+    if status_code == 504:
+        return "time_limit"
+    return "withheld_server_fault" if message.startswith("Crawl failed") else "unclassified"
+
+
 def public_crawl_error(
     raw: Optional[str], url: Optional[str] = None
 ) -> CorrelatedError:

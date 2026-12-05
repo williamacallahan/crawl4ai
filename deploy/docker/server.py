@@ -97,6 +97,7 @@ from starlette.middleware.gzip import GZipResponder, IdentityResponder
 from utils import (
     get_browser_extra_args,
     load_config,
+    markdown_failure_reason,
     public_crawl_error,
     setup_logging,
     trace_id_from_traceparent,
@@ -678,6 +679,7 @@ def _log_markdown_terminal(
     trace_id: str | None,
     client_request_id: str | None,
     correlation_id: str | None = None,
+    reason: str | None = None,
 ) -> None:
     fields = [
         "event=md_terminal",
@@ -685,6 +687,8 @@ def _log_markdown_terminal(
         f"outcome={outcome}",
         f"duration_ms={(time.monotonic() - started_monotonic) * 1_000:.3f}",
     ]
+    if reason:
+        fields.append(f"reason={reason}")
     if trace_id:
         fields.append(f"trace_id={trace_id}")
     if client_request_id:
@@ -705,7 +709,7 @@ async def _http_exception_handler(request: Request, exc: _StarletteHTTPException
     # Deliberate operational statuses (502/503/504, with their own short
     # messages + headers like Retry-After) pass through, as do 4xx.
     if exc.status_code == 500:
-        cid = uuid.uuid4().hex[:12]
+        cid = getattr(exc, "correlation_id", None) or uuid.uuid4().hex[:12]
         logger.error("server error 500 [cid=%s]: %s", cid, exc.detail)
         payload = {"error": "Internal server error", "correlation_id": cid}
     else:
@@ -714,6 +718,8 @@ async def _http_exception_handler(request: Request, exc: _StarletteHTTPException
     if isinstance(exc, MarkdownFailure):
         capture = markdown_capture(exc.result)
         payload.update(capture)
+        if exc.correlation_id and exc.status_code >= 500:
+            payload.setdefault("correlation_id", exc.correlation_id)
         landed_status = capture["redirected_status_code"]
         route = request.scope.get("route")
         landed_url = capture["redirected_url"]
@@ -865,6 +871,8 @@ async def get_markdown(
             body.temperature, oversize_policy=body.oversize_policy if "oversize_policy" in body.model_fields_set else None,
         )
     except MarkdownFailure as error:
+        if error.status_code >= 500 and not error.correlation_id:
+            error.correlation_id = uuid.uuid4().hex[:12]
         _log_markdown_terminal(
             started_monotonic,
             error.status_code,
@@ -872,6 +880,7 @@ async def get_markdown(
             trace_id,
             client_request_id,
             error.correlation_id,
+            markdown_failure_reason(error.detail, error.status_code),
         )
         raise
     capture = markdown_capture(result)

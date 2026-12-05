@@ -259,7 +259,7 @@ def test_markdown_failed_result_joins_response_level_and_terminal_event(
     assert failure.levelname == level
 
 
-def test_markdown_pass_through_failure_does_not_log_correlation(
+def test_markdown_pass_through_failure_mints_a_joined_correlation(
     stock_client, server_module, monkeypatch, caplog
 ):
     raw_error = "Blocked by anti-bot protection: challenge"
@@ -278,19 +278,17 @@ def test_markdown_pass_through_failure_does_not_log_correlation(
     )
 
     assert response.status_code == 502
-    assert response.json() == {
+    body = response.json()
+    minted = body.pop("correlation_id")
+    assert body == {
         "detail": raw_error, "html": "", "raw_markdown": None, "status_code": None,
         "html_truncated": False, "html_original_bytes": None,
         "redirected_url": None, "redirected_status_code": None,
     }
     event, = _markdown_terminal_events(caplog)
     assert event.startswith("event=md_terminal status=502 outcome=crawl_failure duration_ms=")
-    assert "correlation_id=" not in event
+    assert f"correlation_id={minted}" in event
     assert raw_error not in event
-    assert not any(
-        record.name == "utils" and "[cid=" in record.getMessage()
-        for record in caplog.records
-    )
 
 
 def test_markdown_terminal_event_omits_malformed_correlation_headers(
