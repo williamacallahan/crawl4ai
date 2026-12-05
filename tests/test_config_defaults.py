@@ -172,7 +172,7 @@ class TestSpecialProcessing:
         assert cfg.viewport_height == 1080
 
     def test_proxy_string_converted_to_proxy_config(self):
-        BrowserConfig.set_defaults(proxy="http://user:pass@proxy:8080")
+        BrowserConfig.set_defaults(proxy_config="http://user:pass@proxy:8080")
         cfg = BrowserConfig()
         assert cfg.proxy_config is not None
         assert cfg.proxy_config.server == "http://proxy:8080"
