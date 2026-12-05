@@ -248,3 +248,47 @@ def test_probe_503_keeps_its_identity_payload_without_curl_fail(monkeypatch):
         rollout_http._request_json("https://example.test/health", probe=probe)
     assert "--fail" not in invocation[0]
     assert (caught.value.status, caught.value.payload["instance"]) == (503, "i1")
+
+
+def _capture_config(monkeypatch):
+    observed = {}
+
+    def run(command, **kwargs):
+        observed["command"] = command
+        observed["input"] = kwargs["input"]
+        return subprocess.CompletedProcess(command, 0, "{}", "")
+
+    monkeypatch.setattr(rollout.subprocess, "run", run)
+    return observed
+
+
+@pytest.mark.parametrize("call", ["get", "post"])
+def test_dokploy_calls_carry_the_access_service_token(monkeypatch, call):
+    monkeypatch.setenv("CF_ACCESS_DOKPLOY_CLIENT_ID", "id.access")
+    monkeypatch.setenv("CF_ACCESS_DOKPLOY_CLIENT_SECRET", "access-secret")
+    observed = _capture_config(monkeypatch)
+    if call == "get":
+        rollout_http._request_json("https://dokploy/api/application.one", "key")
+    else:
+        rollout_http._post_json("https://dokploy/api/application.update", "key", {})
+    assert 'header = "CF-Access-Client-Id: id.access"' in observed["input"]
+    assert 'header = "CF-Access-Client-Secret: access-secret"' in observed["input"]
+    assert 'header = "x-api-key: key"' in observed["input"]
+    assert "access-secret" not in " ".join(observed["command"])
+
+
+def test_access_headers_are_not_sent_to_unauthenticated_probes(monkeypatch):
+    monkeypatch.setenv("CF_ACCESS_DOKPLOY_CLIENT_ID", "id.access")
+    monkeypatch.setenv("CF_ACCESS_DOKPLOY_CLIENT_SECRET", "access-secret")
+    observed = _capture_config(monkeypatch)
+    rollout_http._request_json("https://crawl4ai.example/health")
+    assert observed["input"] == ""
+
+
+def test_half_configured_access_token_is_refused(monkeypatch):
+    monkeypatch.setenv("CF_ACCESS_DOKPLOY_CLIENT_ID", "id.access")
+    monkeypatch.delenv("CF_ACCESS_DOKPLOY_CLIENT_SECRET", raising=False)
+    observed = _capture_config(monkeypatch)
+    with pytest.raises(ValueError, match="must be set together"):
+        rollout_http._request_json("https://dokploy/api/application.one", "key")
+    assert "command" not in observed

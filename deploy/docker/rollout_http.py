@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import urllib.parse
@@ -81,6 +82,33 @@ def _record_probe_timing(probe: dict[str, Any], stdout: str) -> str:
     return body
 
 
+def _access_headers() -> str:
+    """curl config lines for the Cloudflare Access service token guarding Dokploy."""
+    client_id = os.environ.get("CF_ACCESS_DOKPLOY_CLIENT_ID", "")
+    client_secret = os.environ.get("CF_ACCESS_DOKPLOY_CLIENT_SECRET", "")
+    if bool(client_id) != bool(client_secret):
+        raise ValueError(
+            "CF_ACCESS_DOKPLOY_CLIENT_ID and CF_ACCESS_DOKPLOY_CLIENT_SECRET must be set together"
+        )
+    if not client_id:
+        return ""
+    return "".join(
+        f'header = "{name}: {_curl_escape(value)}"\n'
+        for name, value in (
+            ("CF-Access-Client-Id", client_id),
+            ("CF-Access-Client-Secret", client_secret),
+        )
+    )
+
+
+def _curl_escape(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _dokploy_headers(api_key: str) -> str:
+    return f'header = "x-api-key: {_curl_escape(api_key)}"\n{_access_headers()}'
+
+
 def _request_json(
     url: str,
     api_key: str | None = None,
@@ -113,8 +141,7 @@ def _request_json(
         ]
     else:
         if api_key:
-            escaped = api_key.replace("\\", "\\\\").replace('"', '\\"')
-            config = f'header = "x-api-key: {escaped}"\n'
+            config = _dokploy_headers(api_key)
         command = [
             "curl", "--silent", "--show-error",
             *(() if probe is not None else ("--fail",)),
@@ -181,7 +208,6 @@ def _request_json(
 
 
 def _post_json(url: str, api_key: str, payload: dict[str, Any]) -> Any:
-    escaped = api_key.replace("\\", "\\\\").replace('"', '\\"')
     response = subprocess.run(
         [
             "curl", "--silent", "--show-error", "--fail",
@@ -191,7 +217,7 @@ def _post_json(url: str, api_key: str, payload: dict[str, Any]) -> Any:
             "--data", json.dumps(payload, separators=(",", ":")),
             "--config", "-", url,
         ],
-        input=f'header = "x-api-key: {escaped}"\n',
+        input=_dokploy_headers(api_key),
         text=True,
         capture_output=True,
         timeout=20,
