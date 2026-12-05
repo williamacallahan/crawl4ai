@@ -4,10 +4,12 @@ api_token are always server-derived, so the configured provider key can never
 be redirected to an attacker endpoint (the reported credential-exfil gadget).
 """
 
+import asyncio
 import json
 
 import httpx
 import pytest
+import pytest_asyncio
 from llm_broker import LLMProviderNotAllowed, LLMWorkload, resolve_llm
 
 pytestmark = pytest.mark.posture
@@ -58,7 +60,22 @@ class TestProviderAllowlist:
         assert resolve_llm(conf, "anthropic/claude-3-opus", workload=LLMWorkload.PAGE_QUESTION)["provider"].startswith("anthropic/")
 
 
+@pytest_asyncio.fixture
+async def drained_litellm_logging():
+    """litellm queues each success-callback coroutine on a process-wide logging
+    worker bound to the running loop. pytest-asyncio closes that loop after
+    every test, which would drop queued coroutines unawaited, so run them and
+    stop the worker before the loop goes away."""
+    yield
+    from litellm.litellm_core_utils.logging_worker import GLOBAL_LOGGING_WORKER
+
+    await asyncio.sleep(0)
+    await GLOBAL_LOGGING_WORKER.flush()
+    await GLOBAL_LOGGING_WORKER.stop()
+
+
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("drained_litellm_logging")
 @pytest.mark.parametrize("workload", LLMWorkload)
 @pytest.mark.parametrize("requested_provider", [None, "openai/default-model", "openai/another-model"])
 @pytest.mark.parametrize("configured_effort", [None, "minimal"], ids=["omitted-effort", "minimal-effort"])
