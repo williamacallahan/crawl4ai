@@ -21,6 +21,7 @@ gate (and the /token endpoint) call:
 
 import functools
 import hmac
+import logging
 import os
 import re
 from datetime import datetime, timedelta, timezone
@@ -117,6 +118,18 @@ def parse_api_tokens(raw: str) -> tuple[str, ...]:
     return tuple(entry for entry in (part.strip() for part in raw.split(",")) if entry)
 
 
+def configured_api_tokens(configured: object) -> tuple[str, ...]:
+    """Resolve the effective static token list from environment and config.
+
+    The environment value wins so a container override can rotate the credential
+    without editing config.yml; otherwise the configured value applies.
+    """
+    if configured and not isinstance(configured, str):
+        raise RuntimeError("security.api_token must be a string")
+    fallback = configured if isinstance(configured, str) else ""
+    return parse_api_tokens(os.environ.get("CRAWL4AI_API_TOKEN", "") or fallback)
+
+
 def matches_any_token(presented: str, accepted: tuple[str, ...]) -> bool:
     """Timing-safe membership test.
 
@@ -140,6 +153,10 @@ _MASKING_WORDS = frozenset(
         "[redacted]",
         "<redacted>",
         "redacted",
+        "[masked]",
+        "<masked>",
+        "masked",
+        "***redacted***",
         "changeme",
         "change-me",
         "change_me",
@@ -147,6 +164,7 @@ _MASKING_WORDS = frozenset(
         "your-token-here",
         "your_token_here",
         "your-token",
+        "your_token",
         "replace-me",
         "replace_me",
         "dummy",
@@ -166,6 +184,25 @@ def is_masking_placeholder(entry: str) -> bool:
     if not value:
         return False
     return value.lower() in _MASKING_WORDS or bool(_MASKING_SHAPE.fullmatch(value))
+
+
+def refuse_masking_api_tokens(api_tokens: tuple[str, ...]) -> None:
+    """Abort startup when any effective token entry is a masking placeholder.
+
+    Logs only the entry's position and the list length, never its text, so a
+    real credential that happened to match is not leaked. Raises SystemExit so
+    both the container entrypoint and the ASGI lifespan stop before serving.
+    """
+    for position, entry in enumerate(api_tokens, start=1):
+        if is_masking_placeholder(entry):
+            logging.getLogger("crawl4ai.security").critical(
+                "Refusing to start: static API token entry %d of %d is a masking "
+                "placeholder, not a real credential. A masked or redacted value "
+                "is guessable; set the operator credential to its actual secret.",
+                position,
+                len(api_tokens),
+            )
+            raise SystemExit(1)
 
 
 def get_principal(request: Request) -> dict | None:

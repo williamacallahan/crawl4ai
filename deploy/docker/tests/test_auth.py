@@ -68,6 +68,9 @@ async def test_comma_separated_api_tokens_each_authenticate(
         "[redacted]",
         "<redacted>",
         "REDACTED",
+        "[masked]",
+        "<masked>",
+        "***REDACTED***",
         "***",
         "********",
         "••••••",
@@ -77,6 +80,7 @@ async def test_comma_separated_api_tokens_each_authenticate(
         "changeme",
         "placeholder",
         "your-token-here",
+        "your_token",
     ],
 )
 def test_masking_placeholder_is_recognized(entry):
@@ -91,11 +95,16 @@ def test_a_real_token_or_blank_is_not_a_masking_placeholder(entry):
     assert not auth.is_masking_placeholder(entry)
 
 
+@pytest.mark.parametrize(
+    "entry",
+    ["[redacted]", "[MASKED]", "<masked>", "***REDACTED***", "your_token"],
+)
 def test_startup_refuses_a_masking_placeholder_api_token(
-    server_module, monkeypatch, caplog
+    server_module, monkeypatch, caplog, entry
 ):
     """A masked/redacted value must fail the deploy, not become an admin token."""
-    monkeypatch.setenv("CRAWL4AI_API_TOKEN", "[redacted]")
+    monkeypatch.setenv("CRAWL4AI_API_TOKEN", entry)
+    monkeypatch.setenv("CRAWL4AI_JWT_ENABLED", "false")
     # Exposed bind: the refusal must come from the placeholder, not the
     # loopback-only rule a missing credential would trigger.
     monkeypatch.setenv("GUNICORN_BIND", "0.0.0.0:11235")
@@ -132,3 +141,45 @@ def test_startup_accepts_a_real_api_token(server_module, monkeypatch, caplog):
         server_module._resolve_auth()  # must not raise
 
     assert "Auth gate active" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("env_token", "file_token", "expected_exit"),
+    [
+        ("[redacted]", "", 1),
+        ("", "[redacted]", 1),
+        ("test-old-token,test-new-token", "[redacted]", 0),
+    ],
+    ids=["env-mask", "config-mask", "env-override"],
+)
+def test_container_entrypoint_rejects_masks_before_supervisor(
+    tmp_path, env_token, file_token, expected_exit
+):
+    """The container must exit before supervisord, not after a dead Gunicorn."""
+    import subprocess
+
+    (tmp_path / "config.yml").write_text(f'security:\n  api_token: "{file_token}"\n')
+    fake_python = tmp_path / "python3"
+    fake_python.write_text('#!/bin/sh\nexec "$TEST_PYTHON" "$@"\n')
+    fake_python.chmod(0o755)
+    fake_supervisor = tmp_path / "supervisord"
+    fake_supervisor.write_text("#!/bin/sh\nprintf 'supervisor-started\\n'\n")
+    fake_supervisor.chmod(0o755)
+
+    result = subprocess.run(
+        ["/bin/bash", os.path.join(DOCKER_DIR, "entrypoint.sh")],
+        cwd=tmp_path,
+        env={
+            "PATH": f"{tmp_path}{os.pathsep}{os.defpath}",
+            "PYTHONPATH": DOCKER_DIR,
+            "TEST_PYTHON": sys.executable,
+            "REDIS_HOST": "test-redis",
+            "CRAWL4AI_API_TOKEN": env_token,
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == expected_exit, result.stderr
+    assert ("supervisor-started" in result.stdout) == (expected_exit == 0)
+    assert ("masking placeholder" in result.stderr) == (expected_exit == 1)

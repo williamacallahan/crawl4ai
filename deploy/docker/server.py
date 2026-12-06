@@ -39,11 +39,11 @@ import archive_budget
 from archive_budget import ArchiveBudgetSpent
 from auth import (
     TokenRequest,
+    configured_api_tokens,
     create_access_token,
     get_token_dependency,
-    is_masking_placeholder,
     matches_any_token,
-    parse_api_tokens,
+    refuse_masking_api_tokens,
     resolve_secret_key,
 )
 from auth_gate import AuthGateMiddleware
@@ -139,10 +139,7 @@ def _current_api_tokens() -> tuple[str, ...]:
     The setting is a comma-separated list so a rotation can accept the old and
     new token in parallel; the first entry is the one this server sends itself.
     """
-    configured = config.get("security", {}).get("api_token", "")
-    if configured and not isinstance(configured, str):
-        raise RuntimeError("security.api_token must be a string")
-    return parse_api_tokens(os.environ.get("CRAWL4AI_API_TOKEN", "") or configured)
+    return configured_api_tokens(config.get("security", {}).get("api_token", ""))
 
 
 def _current_jwt_enabled() -> bool:
@@ -574,17 +571,7 @@ def _resolve_auth():
     api_token = _current_api_tokens()
     jwt_enabled = _current_jwt_enabled()
 
-    for position, entry in enumerate(api_token, start=1):
-        if is_masking_placeholder(entry):
-            logger.critical(
-                "Refusing to start: CRAWL4AI_API_TOKEN entry %d of %d is a "
-                "masking placeholder, not a real credential. A masked or "
-                "redacted value is guessable, so it must never act as an admin "
-                "token; set the operator credential to its actual secret value.",
-                position,
-                len(api_token),
-            )
-            sys.exit(1)
+    refuse_masking_api_tokens(api_token)
 
     if api_token or jwt_enabled:
         if jwt_enabled:

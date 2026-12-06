@@ -38,9 +38,23 @@ unset CRAWL4AI_API_TOKEN_FROM_HOST
 
 # --- Bind resolution: loopback unless a credential is present. ---------------
 PORT="${CRAWL4AI_PORT:-11235}"
-read -r CONFIG_API_TOKEN_SET CONFIG_JWT_ENABLED < <(
-    python3 -c 'import yaml; c=yaml.safe_load(open("config.yml")) or {}; s=c.get("security", {}); j=s.get("jwt_enabled", False); assert isinstance(j, bool), "security.jwt_enabled must be a YAML boolean"; print(str(bool(s.get("api_token", ""))).lower(), str(j).lower())'
-)
+# Refuse a masking-placeholder token here, before supervisord starts: the
+# socket-level guard must fail the container, not leave a dead Gunicorn under a
+# live supervisord while the health check churns. server.py's lifespan guard is
+# the in-process twin for direct Python/ASGI launches.
+CONFIG_AUTH="$(PYTHONPATH="${PWD}${PYTHONPATH:+:$PYTHONPATH}" python3 -c '
+import yaml
+from auth import configured_api_tokens, refuse_masking_api_tokens
+
+with open("config.yml") as config_file:
+    security = (yaml.safe_load(config_file) or {}).get("security", {})
+jwt_enabled = security.get("jwt_enabled", False)
+assert isinstance(jwt_enabled, bool), "security.jwt_enabled must be a YAML boolean"
+configured = security.get("api_token", "")
+refuse_masking_api_tokens(configured_api_tokens(configured))
+print(str(bool(configured)).lower(), str(jwt_enabled).lower())
+')"
+read -r CONFIG_API_TOKEN_SET CONFIG_JWT_ENABLED <<< "${CONFIG_AUTH}"
 JWT_ENABLED="${CRAWL4AI_JWT_ENABLED_FROM_HOST:-${CRAWL4AI_JWT_ENABLED:-}}"
 unset CRAWL4AI_JWT_ENABLED_FROM_HOST
 if [[ -z "${JWT_ENABLED}" ]]; then
