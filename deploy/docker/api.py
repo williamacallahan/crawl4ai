@@ -340,14 +340,23 @@ class ReplicaPageDispatcher(MemoryAdaptiveDispatcher):
         self._extra_pages = asyncio.Semaphore(ADMISSION.request_max_pages - 1)
 
     async def _extra_lease(self):
-        from crawler_pool import PAGE_BUDGET, _admission_wait_seconds
+        from crawler_pool import (
+            PAGE_BUDGET,
+            _admission_wait_seconds,
+            finish_queue_wait,
+            start_queue_wait,
+        )
 
-        await self._extra_pages.acquire()
+        wait_id, wait_started = start_queue_wait()
         try:
-            return await PAGE_BUDGET.acquire(_admission_wait_seconds())
-        except BaseException:
-            self._extra_pages.release()
-            raise
+            await self._extra_pages.acquire()
+            try:
+                return await PAGE_BUDGET.acquire(_admission_wait_seconds())
+            except BaseException:
+                self._extra_pages.release()
+                raise
+        finally:
+            finish_queue_wait(wait_id, wait_started)
 
     def _close_extra(self, lease) -> None:
         lease.close()
@@ -428,6 +437,42 @@ def _memory_dispatcher(config):
             else None
         ),
     )
+
+
+_SCREENSHOT_ONLY_STRIPPED_FIELDS = (
+    "html",
+    "cleaned_html",
+    "fit_html",
+    "markdown",
+    "media",
+    "links",
+)
+
+
+def _is_screenshot_only_payload(cfg) -> bool:
+    return bool(
+        cfg is not None
+        and getattr(cfg, "screenshot_only_payload", False)
+        and getattr(cfg, "screenshot", False)
+    )
+
+
+def _resolve_result_config(effective_config, url: Optional[str], index: int):
+    if not isinstance(effective_config, list):
+        return effective_config
+    if url:
+        for cfg in effective_config:
+            if hasattr(cfg, "is_match") and cfg.is_match(url):
+                return cfg
+    if 0 <= index < len(effective_config):
+        return effective_config[index]
+    return None
+
+
+def _strip_screenshot_only_payload(result_dict: Dict[str, Any]) -> Dict[str, Any]:
+    for field in _SCREENSHOT_ONLY_STRIPPED_FIELDS:
+        result_dict.pop(field, None)
+    return result_dict
 
 
 def _project_crawl_result(result, result_fields):
@@ -1500,6 +1545,7 @@ async def stream_results(
     request_id: Optional[str] = None,
     *,
     result_fields: Optional[List[str]] = None,
+    screenshot_only_payload: bool = False,
 ) -> AsyncGenerator[bytes, None]:
     """Stream results with heartbeats and completion markers.
 
@@ -1533,6 +1579,8 @@ async def stream_results(
                 elif first_error is None:
                     first_error = result_dict.get("error_message") or "Crawl failed"
                 logger.info(f"Streaming result for {result_dict.get('url', 'unknown')}")
+                if screenshot_only_payload:
+                    _strip_screenshot_only_payload(result_dict)
                 result_dict = _project_crawl_result(result_dict, result_fields)
                 result_dict['server_memory_mb'] = server_memory_mb
                 if "fit_html" in result_dict and not (result_dict["fit_html"] is None or isinstance(result_dict["fit_html"], str)):
@@ -1717,7 +1765,7 @@ async def handle_crawl_request(
         first_crash_telemetry = None
         first_crash_correlation_id = None
         robots_refusal = None
-        for result in results:
+        for idx, result in enumerate(results):
             try:
                 result_dict: Dict[str, Any]
                 if len(urls) == 1 and isinstance(result, CrawlResult) and result.robots_policy_refused:
@@ -1769,6 +1817,11 @@ async def handle_crawl_request(
                 any_url_succeeded = any_url_succeeded or bool(result_dict.get("success"))
                 if not result_dict.get("success") and first_error is None:
                     first_error = result_dict.get("error_message") or "Crawl failed"
+
+                if _is_screenshot_only_payload(
+                    _resolve_result_config(effective_config, result_dict.get("url"), idx)
+                ):
+                    _strip_screenshot_only_payload(result_dict)
 
                 if result_fields:
                     result_dict = _project_crawl_result(result_dict, result_fields)

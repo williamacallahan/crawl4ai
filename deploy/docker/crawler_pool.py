@@ -4,6 +4,7 @@ import ctypes
 import ctypes.util
 import fcntl
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -18,7 +19,7 @@ import psutil
 from fastapi import HTTPException
 from playwright.async_api import Error as PlaywrightError
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
-from prometheus_client import Counter
+from prometheus_client import Counter, Gauge
 from utils import (
     BrowserWatchdogSettings,
     PoolAdmissionSettings,
@@ -27,7 +28,7 @@ from utils import (
 )
 
 from crawl4ai import AsyncWebCrawler, BrowserConfig
-from crawl4ai.browser_manager import RendererKill
+from crawl4ai.browser_manager import BrowserManager, RendererKill
 
 logger = logging.getLogger(__name__)
 CONFIG = load_config()
@@ -94,6 +95,104 @@ if "RENDERER_KILL_METRIC" not in globals():
     )
     BROWSER_RECYCLE_METRIC = Counter(
         "crawl4ai_browser_recycles_total", "Browsers drained by the watchdog", ["reason"])
+
+_IN_FLIGHT_QUEUE_WAITS: dict[int, float] = {}
+_QUEUE_WAIT_IDS = itertools.count(1)
+_LAST_QUEUE_WAIT_SECONDS = 0.0
+
+
+def _pooled_crawlers() -> list[AsyncWebCrawler]:
+    return [
+        crawler
+        for crawler in (
+            PERMANENT,
+            *list(HOT_POOL.copy().values()),
+            *list(COLD_POOL.copy().values()),
+        )
+        if crawler is not None
+    ]
+
+
+def _count_active_browser_pages() -> int:
+    manager_pages = sum(
+        len(pages) for pages in list(BrowserManager._global_pages_in_use.copy().values())
+    )
+    pool_active = sum(_active_requests(crawler) for crawler in _pooled_crawlers())
+    return max(manager_pages, pool_active)
+
+
+def _count_active_browser_contexts() -> int:
+    total = 0
+    seen_browsers: set[int] = set()
+    for crawler in _pooled_crawlers():
+        strategy = getattr(crawler, "crawler_strategy", None)
+        manager = getattr(strategy, "browser_manager", None)
+        if manager is None:
+            continue
+        browser = getattr(manager, "browser", None)
+        if browser is not None:
+            if id(browser) in seen_browsers:
+                continue
+            seen_browsers.add(id(browser))
+            contexts = getattr(browser, "contexts", None)
+            if isinstance(contexts, (list, tuple, set)):
+                total += len(contexts)
+                continue
+        contexts_by_config = getattr(manager, "contexts_by_config", None)
+        if isinstance(contexts_by_config, dict):
+            total += len(contexts_by_config)
+        if getattr(manager, "default_context", None) is not None:
+            total += 1
+    return total
+
+
+def start_queue_wait() -> tuple[int, float]:
+    """Start tracking a browser-pool admission wait."""
+    wait_id = next(_QUEUE_WAIT_IDS)
+    started = time.monotonic()
+    _IN_FLIGHT_QUEUE_WAITS[wait_id] = started
+    return wait_id, started
+
+
+def finish_queue_wait(wait_id: int, started: float) -> float:
+    """Complete an admission wait and record its observed duration in seconds."""
+    global _LAST_QUEUE_WAIT_SECONDS
+    _IN_FLIGHT_QUEUE_WAITS.pop(wait_id, None)
+    elapsed = max(0.0, time.monotonic() - started)
+    _LAST_QUEUE_WAIT_SECONDS = elapsed
+    return elapsed
+
+
+def record_queue_wait(wait_seconds: float) -> None:
+    """Record a queue wait duration in seconds."""
+    global _LAST_QUEUE_WAIT_SECONDS
+    _LAST_QUEUE_WAIT_SECONDS = max(0.0, float(wait_seconds))
+
+
+def _current_queue_wait_seconds() -> float:
+    active_starts = list(_IN_FLIGHT_QUEUE_WAITS.copy().values())
+    if active_starts:
+        now = time.monotonic()
+        return max(0.0, *(now - started for started in active_starts))
+    return _LAST_QUEUE_WAIT_SECONDS
+
+
+if "BROWSER_POOL_ACTIVE_PAGES_METRIC" not in globals():
+    BROWSER_POOL_ACTIVE_PAGES_METRIC = Gauge(
+        "crawl4ai_browser_pool_active_pages",
+        "Number of active browser pages in the crawler pool",
+    )
+    BROWSER_POOL_ACTIVE_PAGES_METRIC.set_function(_count_active_browser_pages)
+    BROWSER_POOL_ACTIVE_CONTEXTS_METRIC = Gauge(
+        "crawl4ai_browser_pool_active_contexts",
+        "Number of active browser contexts in the crawler pool",
+    )
+    BROWSER_POOL_ACTIVE_CONTEXTS_METRIC.set_function(_count_active_browser_contexts)
+    BROWSER_POOL_QUEUE_WAIT_METRIC = Gauge(
+        "crawl4ai_browser_pool_queue_wait_seconds",
+        "Browser pool admission queue wait duration in seconds",
+    )
+    BROWSER_POOL_QUEUE_WAIT_METRIC.set_function(_current_queue_wait_seconds)
 
 
 @dataclass
@@ -213,20 +312,24 @@ def _check_admission_memory() -> None:
 
 
 async def _acquire_admission() -> BinaryIO:
+    wait_id, wait_started = start_queue_wait()
     wait_seconds = _admission_wait_seconds()
-    deadline = time.monotonic() + wait_seconds
+    deadline = wait_started + wait_seconds
     try:
-        if ADMISSION_SEM.locked():
-            await asyncio.wait_for(ADMISSION_SEM.acquire(), wait_seconds)
-        else:
-            await ADMISSION_SEM.acquire()
-    except asyncio.TimeoutError as error:
-        raise BrowserCapacityError() from error
-    try:
-        return await PAGE_BUDGET.acquire(max(0, deadline - time.monotonic()))
-    except BaseException:
-        ADMISSION_SEM.release()
-        raise
+        try:
+            if ADMISSION_SEM.locked():
+                await asyncio.wait_for(ADMISSION_SEM.acquire(), wait_seconds)
+            else:
+                await ADMISSION_SEM.acquire()
+        except asyncio.TimeoutError as error:
+            raise BrowserCapacityError() from error
+        try:
+            return await PAGE_BUDGET.acquire(max(0, deadline - time.monotonic()))
+        except BaseException:
+            ADMISSION_SEM.release()
+            raise
+    finally:
+        finish_queue_wait(wait_id, wait_started)
 
 
 def _attach_admission(crawler: AsyncWebCrawler, lease: BinaryIO) -> None:

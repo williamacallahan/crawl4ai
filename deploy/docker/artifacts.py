@@ -30,6 +30,7 @@ ARTIFACT_TTL_SECONDS = int(os.environ.get("CRAWL4AI_ARTIFACT_TTL_SECONDS", "3600
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
 _KIND = {
     "png": (".png", "image/png"),
+    "webp": (".webp", "image/webp"),
     "pdf": (".pdf", "application/pdf"),
 }
 _STORE_LOCK = threading.Lock()

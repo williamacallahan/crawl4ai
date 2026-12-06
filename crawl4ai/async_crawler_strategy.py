@@ -55,6 +55,20 @@ from .user_agent_generator import UAGen, ValidUAGenerator
 from .utils import RobotsParser, RobotsPolicyRefusal
 
 
+def _encode_screenshot_bytes(
+    png_bytes: bytes,
+    screenshot_format: str = "png",
+    screenshot_quality: int = 85,
+) -> str:
+    """Encode raw Playwright PNG screenshot bytes to base64 PNG or WebP."""
+    if screenshot_format == "webp":
+        buffered = BytesIO()
+        with Image.open(BytesIO(png_bytes)) as img:
+            img.save(buffered, format="WEBP", quality=screenshot_quality)
+        return base64.b64encode(buffered.getvalue()).decode("utf-8")
+    return base64.b64encode(png_bytes).decode("utf-8")
+
+
 _TARGET_NAVIGATION_REFUSALS: Final = (
     "net::ERR_NAME_NOT_RESOLVED",
     "net::ERR_CONNECTION_REFUSED",
@@ -1554,7 +1568,9 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     screenshot_height_threshold=config.screenshot_height_threshold,
                     force_viewport_screenshot=config.force_viewport_screenshot,
                     scan_full_page=config.scan_full_page,
-                    scroll_delay=config.scroll_delay
+                    scroll_delay=config.scroll_delay,
+                    screenshot_format=config.screenshot_format,
+                    screenshot_quality=config.screenshot_quality,
                 )
 
             if screenshot_data or pdf_data or mhtml_data:
@@ -2223,16 +2239,27 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         # Check if viewport-only screenshot is forced
         force_viewport = kwargs.get('force_viewport_screenshot', False)
         scan_full_page = kwargs.get('scan_full_page', True)
+        screenshot_format = kwargs.get('screenshot_format', 'png')
+        screenshot_quality = kwargs.get('screenshot_quality', 85)
+
+        async def _capture_naive():
+            if screenshot_format == 'png':
+                return await self.take_screenshot_naive(page)
+            return await self.take_screenshot_naive(
+                page,
+                screenshot_format=screenshot_format,
+                screenshot_quality=screenshot_quality,
+            )
 
         if force_viewport or not scan_full_page:
             # Use viewport-only screenshot
-            return await self.take_screenshot_naive(page)
+            return await _capture_naive()
 
         need_scroll = await self.page_need_scroll(page)
 
         if not need_scroll:
             # Page is short enough, just take a screenshot
-            return await self.take_screenshot_naive(page)
+            return await _capture_naive()
         else:
             # Page is too long, try to take a full-page screenshot
             return await self.take_screenshot_scroller(page, **kwargs)
@@ -2342,7 +2369,15 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
 
             buffered = BytesIO()
             stitched = stitched.convert("RGB")
-            stitched.save(buffered, format="PNG")
+            screenshot_format = kwargs.get("screenshot_format", "png")
+            if screenshot_format == "webp":
+                stitched.save(
+                    buffered,
+                    format="WEBP",
+                    quality=kwargs.get("screenshot_quality", 85),
+                )
+            else:
+                stitched.save(buffered, format="PNG")
             encoded = base64.b64encode(buffered.getvalue()).decode("utf-8")
 
             return encoded
@@ -2358,7 +2393,12 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         # finally:
         #     await page.close()
 
-    async def take_screenshot_naive(self, page: Page) -> Optional[str]:
+    async def take_screenshot_naive(
+        self,
+        page: Page,
+        screenshot_format: str = "png",
+        screenshot_quality: int = 85,
+    ) -> Optional[str]:
         """
         Takes a screenshot of the current page.
 
@@ -2367,6 +2407,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
 
         Args:
             page (Page): The Playwright page instance
+            screenshot_format (str): Target output format ('png' or 'webp')
+            screenshot_quality (int): Compression quality (1-100) for 'webp'
 
         Returns:
             Optional[str]: Base64-encoded screenshot, or None when capture failed
@@ -2374,6 +2416,13 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         try:
             # The page is already loaded, just take the screenshot
             screenshot = await page.screenshot(full_page=False)
+            if screenshot_format == "webp":
+                return await asyncio.to_thread(
+                    _encode_screenshot_bytes,
+                    screenshot,
+                    screenshot_format,
+                    screenshot_quality,
+                )
             return base64.b64encode(screenshot).decode("utf-8")
         except Exception as e:
             self._raise_if_page_crashed(page)

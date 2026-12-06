@@ -977,6 +977,21 @@ class AsyncWebCrawler:
             )
         # === END PREFETCH SHORT-CIRCUIT ===
 
+        # === SCREENSHOT-ONLY PAYLOAD SHORT-CIRCUIT ===
+        if getattr(config, "screenshot_only_payload", False) and getattr(config, "screenshot", False):
+            return CrawlResult(
+                url=url,
+                html="",
+                success=True,
+                screenshot=screenshot_data,
+                pdf=pdf_data,
+                status_code=kwargs.get("status_code"),
+                response_headers=kwargs.get("response_headers"),
+                redirected_url=kwargs.get("redirected_url"),
+                ssl_certificate=kwargs.get("ssl_certificate"),
+            )
+        # === END SCREENSHOT-ONLY PAYLOAD SHORT-CIRCUIT ===
+
         cleaned_html = ""
         try:
             _url = url if not kwargs.get("is_raw_html", False) else "Raw HTML"

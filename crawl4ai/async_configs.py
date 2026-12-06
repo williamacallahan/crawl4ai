@@ -288,7 +288,8 @@ UNTRUSTED_FIELD_ALLOWLIST = {
         "remove_overlay_elements", "remove_consent_popups", "virtual_scroll_config",
         # media / capture
         "screenshot", "screenshot_wait_for", "screenshot_height_threshold",
-        "force_viewport_screenshot", "pdf", "capture_mhtml",
+        "force_viewport_screenshot", "screenshot_only_payload",
+        "screenshot_format", "screenshot_quality", "pdf", "capture_mhtml",
         "image_description_min_word_threshold", "image_score_threshold",
         "table_score_threshold",
         # links / images filtering
@@ -525,12 +526,31 @@ def _clamp_untrusted(type_name: str, params: dict) -> dict:
             ("image_description_min_word_threshold", 0, 100_000),
             ("image_score_threshold", 0, 100),
             ("table_score_threshold", 0, 100),
+            ("screenshot_quality", 1, 100),
         ):
             if field in params and params[field] is not None:
                 params[field] = _bounded_number(
                     type_name, field, params[field], minimum=minimum,
                     maximum=maximum, integer=True,
                 )
+        if "screenshot_only_payload" in params:
+            val = params["screenshot_only_payload"]
+            if val is None:
+                params.pop("screenshot_only_payload")
+            elif not isinstance(val, bool):
+                raise UntrustedConfigError(
+                    "field 'screenshot_only_payload' on CrawlerRunConfig must be a boolean"
+                )
+        if "screenshot_format" in params:
+            fmt = params["screenshot_format"]
+            if fmt is None:
+                params.pop("screenshot_format")
+            elif not isinstance(fmt, str) or fmt not in ("png", "webp"):
+                raise UntrustedConfigError(
+                    "field 'screenshot_format' on CrawlerRunConfig must be 'png' or 'webp'"
+                )
+        if params.get("screenshot_quality") is None:
+            params.pop("screenshot_quality", None)
         if "wait_for" in params and params["wait_for"] is not None:
             wait_for = params["wait_for"]
             if not isinstance(wait_for, str):
@@ -1866,6 +1886,13 @@ class CrawlerRunConfig():
         force_viewport_screenshot (bool): If True, always take viewport-only screenshots regardless of page height.
                                           When False, uses automatic decision (viewport for short pages, full-page for long pages).
                                           Default: False.
+        screenshot_only_payload (bool): If True (and screenshot=True), skip heavy HTML/markdown/media/links extraction
+                                        and strip those heavy fields from serialized crawl results.
+                                        Default: False.
+        screenshot_format (str): Output image format for screenshots ('png' or 'webp').
+                                 Default: 'png'.
+        screenshot_quality (int): Compression quality (1-100) for 'webp' screenshots.
+                                  Default: 85.
         pdf (bool): Whether to generate a PDF of the page.
                     Default: False.
         image_description_min_word_threshold (int): Minimum words for image description extraction.
@@ -2028,6 +2055,9 @@ class CrawlerRunConfig():
         screenshot_wait_for: float = None,
         screenshot_height_threshold: int = SCREENSHOT_HEIGHT_TRESHOLD,
         force_viewport_screenshot: bool = False,
+        screenshot_only_payload: bool = False,
+        screenshot_format: str = "png",
+        screenshot_quality: Optional[int] = 85,
         pdf: bool = False,
         capture_mhtml: bool = False,
         image_description_min_word_threshold: int = IMAGE_DESCRIPTION_MIN_WORD_THRESHOLD,
@@ -2175,10 +2205,25 @@ class CrawlerRunConfig():
         self.adjust_viewport_to_content = adjust_viewport_to_content
 
         # Media Handling Parameters
+        if not isinstance(screenshot_only_payload, bool):
+            raise ValueError("screenshot_only_payload must be a boolean")
+        if screenshot_format not in ("png", "webp"):
+            raise ValueError("screenshot_format must be 'png' or 'webp'")
+        if screenshot_quality is None:
+            screenshot_quality = 85
+        if (
+            isinstance(screenshot_quality, bool)
+            or not isinstance(screenshot_quality, int)
+            or not (1 <= screenshot_quality <= 100)
+        ):
+            raise ValueError("screenshot_quality must be an integer between 1 and 100")
         self.screenshot = screenshot
         self.screenshot_wait_for = screenshot_wait_for
         self.screenshot_height_threshold = screenshot_height_threshold
         self.force_viewport_screenshot = force_viewport_screenshot
+        self.screenshot_only_payload = screenshot_only_payload
+        self.screenshot_format = screenshot_format
+        self.screenshot_quality = screenshot_quality
         self.pdf = pdf
         self.capture_mhtml = capture_mhtml
         self.image_description_min_word_threshold = image_description_min_word_threshold
@@ -2551,6 +2596,9 @@ class CrawlerRunConfig():
             "screenshot_wait_for": self.screenshot_wait_for,
             "screenshot_height_threshold": self.screenshot_height_threshold,
             "force_viewport_screenshot": self.force_viewport_screenshot,
+            "screenshot_only_payload": self.screenshot_only_payload,
+            "screenshot_format": self.screenshot_format,
+            "screenshot_quality": self.screenshot_quality,
             "pdf": self.pdf,
             "capture_mhtml": self.capture_mhtml,
             "image_description_min_word_threshold": self.image_description_min_word_threshold,

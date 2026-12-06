@@ -17,6 +17,23 @@ class CrawlRequest(BaseModel):
         ),
     )
     result_fields: list[str] | None = None
+    screenshot_only_payload: bool = Field(
+        default=False,
+        description=(
+            "When true (and screenshot is enabled), skip heavy HTML/markdown/media/links "
+            "extraction and omit those fields from serialized crawl results."
+        ),
+    )
+    screenshot_format: Literal["png", "webp"] = Field(
+        default="png",
+        description="Output image format for captured screenshots ('png' or 'webp').",
+    )
+    screenshot_quality: int = Field(
+        default=85,
+        ge=1,
+        le=100,
+        description="Compression quality (1-100) when screenshot_format is 'webp'.",
+    )
 
     @field_validator("result_fields", mode="before")
     @classmethod
@@ -108,6 +125,16 @@ class ScreenshotRequest(BaseModel):
     url: str
     screenshot_wait_for: float | None = Field(default=2, ge=0, le=5)
     wait_for_images: bool | None = False
+    screenshot_format: Literal["png", "webp"] = Field(
+        default="png",
+        description="Output image format for the captured screenshot ('png' or 'webp').",
+    )
+    screenshot_quality: int = Field(
+        default=85,
+        ge=1,
+        le=100,
+        description="Compression quality (1-100) when screenshot_format is 'webp'.",
+    )
     # Deprecated no-op: results are written only to the server artifact store.
     output_path: str | None = Field(
         default=None,

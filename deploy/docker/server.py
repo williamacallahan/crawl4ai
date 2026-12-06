@@ -1086,6 +1086,8 @@ async def generate_screenshot(
             screenshot=True,
             screenshot_wait_for=body.screenshot_wait_for,
             wait_for_images=body.wait_for_images,
+            screenshot_format=body.screenshot_format,
+            screenshot_quality=body.screenshot_quality,
         )
         crawler = await get_crawler(get_default_browser_config())
         results = await _arun_before_deadline(crawler, body.url, cfg)
@@ -1095,7 +1097,7 @@ async def generate_screenshot(
             raise HTTPException(500, detail="The page loaded but its screenshot capture failed")
         art = await asyncio.to_thread(
             _store_artifact,
-            "png",
+            body.screenshot_format,
             base64.b64decode(screenshot_data),
         )
         response = {"success": True, "screenshot": screenshot_data, **art}
@@ -1371,6 +1373,48 @@ async def health(request: Request):
             )
 
 
+_REQUEST_SCREENSHOT_FIELDS = (
+    "screenshot_only_payload",
+    "screenshot_format",
+    "screenshot_quality",
+)
+
+
+def _apply_screenshot_overrides(target: dict, overrides: dict) -> dict:
+    if not overrides or not isinstance(target, dict):
+        return target
+    if target.get("type") == "CrawlerRunConfig" and isinstance(target.get("params"), dict):
+        params = dict(target["params"])
+        for key, value in overrides.items():
+            params.setdefault(key, value)
+        return {**target, "params": params}
+    if "type" in target:
+        return target
+    merged = dict(target)
+    for key, value in overrides.items():
+        merged.setdefault(key, value)
+    return merged
+
+
+def _merge_crawl_request_screenshot_options(
+    crawl_request: CrawlRequestWithHooks,
+) -> tuple[dict, list[dict] | None]:
+    overrides = {
+        field: getattr(crawl_request, field)
+        for field in _REQUEST_SCREENSHOT_FIELDS
+        if field in crawl_request.model_fields_set
+    }
+    if not overrides:
+        return crawl_request.crawler_config, crawl_request.crawler_configs
+    merged_config = _apply_screenshot_overrides(crawl_request.crawler_config, overrides)
+    merged_configs = (
+        [_apply_screenshot_overrides(item, overrides) for item in crawl_request.crawler_configs]
+        if crawl_request.crawler_configs is not None
+        else None
+    )
+    return merged_config, merged_configs
+
+
 @app.post("/crawl")
 @limiter.limit(config["rate_limiting"]["default_limit"])
 @mcp_tool("crawl")
@@ -1388,10 +1432,13 @@ async def crawl(
         raise HTTPException(400, "At least one URL required")
     if crawl_request.hooks and (crawl_request.hooks.hooks or crawl_request.hooks.code) and not HOOKS_ENABLED:
         _reject_disabled_hooks(crawl_request.hooks)
+    effective_crawler_config, effective_crawler_configs = _merge_crawl_request_screenshot_options(
+        crawl_request
+    )
     # Check whether it is a redirection for a streaming request
     try:
         crawler_config = CrawlerRunConfig.load(
-            crawl_request.crawler_config, provenance=Provenance.UNTRUSTED
+            effective_crawler_config, provenance=Provenance.UNTRUSTED
         )
     except UntrustedConfigError as e:
         raise HTTPException(400, f"Rejected config: {e}")
@@ -1406,10 +1453,10 @@ async def crawl(
     results = await handle_crawl_request(
         urls=crawl_request.urls,
         browser_config=crawl_request.browser_config,
-        crawler_config=crawl_request.crawler_config,
+        crawler_config=effective_crawler_config,
         config=config,
         hooks_config=hooks_config,
-        crawler_configs=crawl_request.crawler_configs,
+        crawler_configs=effective_crawler_configs,
         result_fields=crawl_request.result_fields,
         redis=redis,
     )
@@ -1456,14 +1503,27 @@ async def stream_process(crawl_request: CrawlRequestWithHooks):
     hooks_config = None
     if crawl_request.hooks and crawl_request.hooks.hooks:
         hooks_config = {'hooks': crawl_request.hooks.hooks}
-    
+
+    effective_crawler_config, effective_crawler_configs = _merge_crawl_request_screenshot_options(
+        crawl_request
+    )
+    try:
+        loaded_stream_cfg = CrawlerRunConfig.load(
+            effective_crawler_config, provenance=Provenance.UNTRUSTED
+        )
+    except UntrustedConfigError as e:
+        raise HTTPException(400, f"Rejected config: {e}")
+    screenshot_only_payload = bool(
+        loaded_stream_cfg.screenshot_only_payload and loaded_stream_cfg.screenshot
+    )
+
     crawler, gen, hooks_info, request_id = await handle_stream_crawl_request(
         urls=crawl_request.urls,
         browser_config=crawl_request.browser_config,
-        crawler_config=crawl_request.crawler_config,
+        crawler_config=effective_crawler_config,
         config=config,
         hooks_config=hooks_config,
-        crawler_configs=crawl_request.crawler_configs,
+        crawler_configs=effective_crawler_configs,
         redis=redis,
     )
     
@@ -1480,7 +1540,13 @@ async def stream_process(crawl_request: CrawlRequestWithHooks):
         headers["X-Hooks-Warning"] = _HOOKS_CODE_WARNING
     
     return StreamingResponse(
-        stream_results(crawler, gen, request_id, result_fields=crawl_request.result_fields),
+        stream_results(
+            crawler,
+            gen,
+            request_id,
+            result_fields=crawl_request.result_fields,
+            screenshot_only_payload=screenshot_only_payload,
+        ),
         media_type="application/x-ndjson",
         headers=headers,
     )
