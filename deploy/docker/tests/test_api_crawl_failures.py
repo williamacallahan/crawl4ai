@@ -522,3 +522,83 @@ def test_markdown_auth_failure_does_not_report_target_denial(stock_client, serve
     )
     assert response.status_code in (401, 403)
     assert "Crawl4AI-Target-Denial" not in response.headers
+
+
+@pytest.mark.parametrize("first_hop,landed,truncated", [
+    (200, 401, False),
+    (302, 403, False),
+    (200, 403, True),
+])
+def test_markdown_success_header_reports_landed_https_denial(
+    stock_client, server_module, monkeypatch, first_hop, landed, truncated
+):
+    from auth import create_access_token
+
+    requested = "https://tracker.example/article"
+    _install_markdown_crawler(monkeypatch, CrawlResult(
+        url=requested, html="<p>Access denied</p>", success=True,
+        status_code=first_hop, redirected_url="https://publisher.example/article",
+        redirected_status_code=landed,
+        html_original_bytes=9_000_000 if truncated else None,
+        markdown=MarkdownGenerationResult(
+            raw_markdown="Access denied", fit_markdown="Access denied",
+            markdown_with_citations="Access denied", references_markdown="",
+        ),
+        response_headers={"Crawl4AI-Target-Denial": "451", "X-Publisher-Secret": "secret"},
+    ))
+    token = create_access_token({"sub": "test@example.com"})
+    response = stock_client.post(
+        "/md", json={"url": requested, "f": "raw"},
+        headers={"Authorization": f"Bearer {token}", "Crawl4AI-Target-Denial": "451"},
+    )
+
+    assert response.status_code == 200
+    assert response.headers.get_list("Crawl4AI-Target-Denial") == [str(landed)]
+    assert "X-Publisher-Secret" not in response.headers
+    if truncated:
+        assert response.headers["X-Crawl4ai-Html-Truncated"] == "9000000"
+    else:
+        assert "X-Crawl4ai-Html-Truncated" not in response.headers
+    payload = response.json()
+    assert payload["url"] == requested
+    assert payload["status_code"] == first_hop
+    assert payload["redirected_url"] == "https://publisher.example/article"
+    assert payload["redirected_status_code"] == landed
+    assert payload["markdown"] == "Access denied"
+    assert payload["success"] is True
+
+
+@pytest.mark.parametrize("requested,first_hop,landed_url,landed", [
+    ("https://example.com/", 200, "https://example.com/", 200),
+    ("https://example.com/", 403, "https://example.com/", 200),
+    ("https://example.com/", 200, "https://example.com/", 451),
+    ("https://example.com/", 200, None, None),
+    ("http://example.com/", 403, "http://example.com/", 403),
+    ("https://example.com/", 403, "about:blank", 403),
+    ("raw:<p>inline</p>", 200, "https://example.com/", 403),
+])
+def test_markdown_success_omits_target_denial_without_observed_https_denial(
+    stock_client, server_module, monkeypatch, requested, first_hop, landed_url, landed
+):
+    from auth import create_access_token
+
+    _install_markdown_crawler(monkeypatch, CrawlResult(
+        url=requested, html="<p>captured</p>", success=True,
+        status_code=first_hop, redirected_url=landed_url, redirected_status_code=landed,
+        markdown=MarkdownGenerationResult(
+            raw_markdown="captured", fit_markdown="captured",
+            markdown_with_citations="captured", references_markdown="",
+        ),
+        response_headers={"Crawl4AI-Target-Denial": "403"},
+    ))
+    token = create_access_token({"sub": "test@example.com"})
+    response = stock_client.post(
+        "/md", json={"url": requested, "f": "raw"},
+        headers={"Authorization": f"Bearer {token}", "Crawl4AI-Target-Denial": "403"},
+    )
+
+    assert response.status_code == 200
+    assert "Crawl4AI-Target-Denial" not in response.headers
+    payload = response.json()
+    assert payload["success"] is True
+    assert payload["redirected_status_code"] == (None if requested.startswith("raw:") else landed)

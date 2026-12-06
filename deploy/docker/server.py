@@ -733,6 +733,20 @@ def _correlation_field(
     )}
 
 
+def _markdown_target_denial(capture: dict) -> Optional[str]:
+    """Return the publisher denial status when the landed document is HTTPS 401/403."""
+    landed_status = capture["redirected_status_code"]
+    landed_url = capture["redirected_url"]
+    # The egress proxy can generate a plain-HTTP 403 without a publisher response.
+    if (
+        landed_status in (401, 403)
+        and isinstance(landed_url, str)
+        and landed_url.startswith("https://")
+    ):
+        return str(landed_status)
+    return None
+
+
 @app.exception_handler(_StarletteHTTPException)
 async def _http_exception_handler(request: Request, exc: _StarletteHTTPException):
     # 500 is the raw-str(e) leak vector -> genericize with a correlation id.
@@ -752,13 +766,10 @@ async def _http_exception_handler(request: Request, exc: _StarletteHTTPException
     if isinstance(exc, MarkdownFailure):
         capture = markdown_capture(exc.result)
         payload.update(capture)
-        landed_status = capture["redirected_status_code"]
         route = request.scope.get("route")
-        landed_url = capture["redirected_url"]
-        # The egress proxy can generate a plain-HTTP 403 without a publisher response.
-        if (getattr(route, "path", None) == "/md" and 500 <= exc.status_code < 600
-                and landed_status in (401, 403) and landed_url and landed_url.startswith("https://")):
-            headers = {**(headers or {}), "Crawl4AI-Target-Denial": str(landed_status)}
+        denial = _markdown_target_denial(capture)
+        if getattr(route, "path", None) == "/md" and 500 <= exc.status_code < 600 and denial is not None:
+            headers = {**(headers or {}), "Crawl4AI-Target-Denial": denial}
     return JSONResponse(
         payload,
         status_code=exc.status_code,
@@ -904,6 +915,12 @@ async def get_markdown(
     )
     capture = markdown_capture(result)
     original_bytes = capture["html_original_bytes"]
+    headers = {}
+    if capture["html_truncated"] and original_bytes is not None:
+        headers["X-Crawl4ai-Html-Truncated"] = str(original_bytes)
+    denial = _markdown_target_denial(capture)
+    if denial is not None:
+        headers["Crawl4AI-Target-Denial"] = denial
     response = JSONResponse(
         {
             "url": body.url,
@@ -914,11 +931,7 @@ async def get_markdown(
             "markdown": markdown,
             "success": True,
         },
-        headers=(
-            {"X-Crawl4ai-Html-Truncated": str(original_bytes)}
-            if capture["html_truncated"] and original_bytes is not None
-            else None
-        ),
+        headers=headers or None,
     )
     return response
 
