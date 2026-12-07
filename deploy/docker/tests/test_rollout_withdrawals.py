@@ -369,3 +369,79 @@ def test_docker_helper_raises_named_command_error_instead_of_called_process_erro
     assert failure.value.exit_code == 1
     assert "docker node ls" in str(failure.value)
     assert "permission denied" in str(failure.value)
+
+
+def test_probe_remaining_logs_preserves_peer_docker_command_error(monkeypatch, tmp_path):
+    nodes = {"node1id": "private-worker-1", "node2id": "private-worker-2", "node3id": "private-worker-3"}
+    collector = _collector_for_nodes(monkeypatch, tmp_path, nodes)
+    monkeypatch.setattr(withdrawals, "census", lambda _app: [])
+    monkeypatch.setattr(withdrawals.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(collector, "_create", lambda name, *_args: name)
+    monkeypatch.setattr(collector, "_marker", lambda *_args: None)
+    monkeypatch.setattr(
+        collector, "_task",
+        lambda service, pending=False: {
+            "ID": f"task-{service}", "NodeID": service.rsplit("-", 1)[-1],
+            "Status": {"State": "complete", "ContainerStatus": {"ContainerID": f"c-{service}", "ExitCode": 0}},
+        },
+    )
+    monkeypatch.setattr(collector, "_guard", lambda *_args, **_kwargs: None)
+
+    def run(command, **_kwargs):
+        node = command[-1].rsplit("-", 1)[-1]
+        if node == "node1id":
+            return withdrawals.subprocess.CompletedProcess(
+                command, 0, '{"complete": true, "events": []}\n', ""
+            )
+        if node == "node2id":
+            return withdrawals.subprocess.CompletedProcess(
+                command, 1, "",
+                "Error grabbing logs: rpc error: code = Unavailable desc = node node2id is not available\n",
+            )
+        return withdrawals.subprocess.CompletedProcess(
+            command, 1, "", "Error response from daemon: No such service\n"
+        )
+
+    monkeypatch.setattr(withdrawals.subprocess, "run", run)
+    with pytest.raises(withdrawals.NodeLogsUnavailableError) as failure:
+        collector.finish([])
+    message = str(failure.value)
+    assert "node2id" in message
+    assert "node3id" in message
+    assert "No such service" in message
+    assert "node1id" not in message
+    assert "private-worker-" not in message
+
+
+def test_docker_helper_reports_timeout_as_docker_command_error(monkeypatch):
+    def slow_docker(command, **kwargs):
+        raise withdrawals.subprocess.TimeoutExpired(
+            command, kwargs["timeout"], stderr=b"daemon stalled"
+        )
+
+    monkeypatch.setattr(withdrawals.subprocess, "run", slow_docker)
+    with pytest.raises(withdrawals.DockerCommandError) as failure:
+        withdrawals._docker("service", "ps", "--no-trunc", "-q", "crawl4ai")
+    assert failure.value.exit_code is None
+    assert "docker service ps" in str(failure.value)
+    assert "timed out" in str(failure.value)
+    assert "daemon stalled" in str(failure.value)
+
+
+def test_logs_reports_invalid_json_as_docker_command_error(monkeypatch, tmp_path):
+    collector = _collector_for_nodes(monkeypatch, tmp_path, {"node1id": "private-worker-1"})
+    service = collector.collectors["node1id"][0]
+    monkeypatch.setattr(
+        withdrawals.subprocess, "run",
+        lambda command, **_kwargs: withdrawals.subprocess.CompletedProcess(
+            command, 0, '{"ready": true}\nnot-json\n', ""
+        ),
+    )
+    with pytest.raises(withdrawals.DockerCommandError) as failure:
+        collector._logs(service)
+    assert not isinstance(failure.value, withdrawals.NodeLogsUnavailableError)
+    assert failure.value.exit_code is None
+    assert "node1id" in str(failure.value)
+    assert "invalid JSON" in str(failure.value)
+    assert f"docker service logs --raw {service}" in str(failure.value)
+    assert "private-worker-1" not in str(failure.value)

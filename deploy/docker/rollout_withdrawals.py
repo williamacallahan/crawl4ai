@@ -12,9 +12,7 @@ from pathlib import Path
 from typing import NoReturn, TypedDict
 
 
-_UNAVAILABLE_NODE_PATTERN = re.compile(
-    r"\bnode\s+([A-Za-z0-9_.-]+)\s+is not available\b", re.IGNORECASE
-)
+_UNAVAILABLE_NODE_PATTERN = re.compile(r"\bnode\s+([A-Za-z0-9_.-]+)\s+is not available\b", re.IGNORECASE)
 
 
 class StateError(RuntimeError):
@@ -351,24 +349,20 @@ class Withdrawals:
             records.append(record)
         return records
 
-    def _probe_remaining_logs(
-        self, first_node: str, first_error: NodeLogsUnavailableError, skip: set[str]
-    ) -> NoReturn:
-        failures: dict[str, NodeLogsUnavailableError] = {first_node: first_error}
+    def _probe_remaining_logs(self, first_node: str, first_error: NodeLogsUnavailableError, skip: set[str]) -> NoReturn:
+        failures: dict[str, DockerCommandError] = {first_node: first_error}
         for other_node, (other_service, _, _) in self.collectors.items():
             if other_node == first_node or other_node in skip:
                 continue
             try:
                 self._logs(other_service, node=other_node)
-            except NodeLogsUnavailableError as error:
+            except DockerCommandError as error:
                 failures[other_node] = error
-            except DockerCommandError:
-                pass
         if len(failures) == 1:
             raise first_error
         exit_codes = {err.exit_code for err in failures.values() if err.exit_code is not None}
         raise NodeLogsUnavailableError(
-            f"withdrawal collector logs unavailable on {len(failures)} nodes ({', '.join(failures)}): "
+            f"withdrawal collector logs failed on {len(failures)} nodes ({', '.join(failures)}): "
             + "; ".join(str(err) for err in failures.values()),
             exit_code=next(iter(exit_codes)) if len(exit_codes) == 1 else None,
         )
