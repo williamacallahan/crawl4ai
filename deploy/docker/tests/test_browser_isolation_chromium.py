@@ -308,7 +308,10 @@ async def test_fifty_popups_leave_no_extra_pages_and_later_crawl_works(browser_p
         return page
 
     probe.crawler.crawler_strategy.set_hook("on_page_context_created", observe)
-    result, _ = await probe.crawl(hostile_site.base + "/popups")
+    # The load handler opens 50 windows synchronously, so the page spends its own
+    # budget starting 50 renderers; CI run 47823486114 (arm64) spent all 4 s there
+    # at body_wait. The assertions are about closing popups, not that speed.
+    result, _ = await probe.crawl(hostile_site.base + "/popups", timeout_ms=10000)
     assert result.success, result.error_message
     assert 'data-attempts="50"' in result.html, "popup payload did not run"
     manager = probe.crawler.crawler_strategy.browser_manager
