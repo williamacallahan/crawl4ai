@@ -357,7 +357,11 @@ async def test_bounded_allocation_attack_fails_and_releases_rss(browser_probe, h
     kills_before = getattr(crawler_pool, "RENDERER_KILLS", {}).get("rss", 0)
     task = asyncio.create_task(probe.crawl(
         hostile_site.base + path, timeout_ms=8000,
-        delay_before_return_html=2,
+        # The crawl must still be waiting when the page finishes allocating.
+        # On a slow arm64 runner the 28 chunks outlast a 2 s hold, the page
+        # returned its HTML first, and the watchdog never fired (runs
+        # 9c31ad9a and 47830889438).
+        delay_before_return_html=6,
     ))
     await hostile_site.armed("memory")
     peak = probe.rss()
