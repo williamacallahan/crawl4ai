@@ -308,9 +308,8 @@ async def test_fifty_popups_leave_no_extra_pages_and_later_crawl_works(browser_p
         return page
 
     probe.crawler.crawler_strategy.set_hook("on_page_context_created", observe)
-    # The load handler opens 50 windows synchronously, so the page spends its own
-    # budget starting 50 renderers; CI run 47823486114 (arm64) spent all 4 s there
-    # at body_wait. The assertions are about closing popups, not that speed.
+    # 50 synchronous window.open calls spent the whole 4 s budget on arm64 CI
+    # (run 47823486114); this test checks popup cleanup, not startup speed.
     result, _ = await probe.crawl(hostile_site.base + "/popups", timeout_ms=10000)
     assert result.success, result.error_message
     assert 'data-attempts="50"' in result.html, "popup payload did not run"
@@ -357,10 +356,8 @@ async def test_bounded_allocation_attack_fails_and_releases_rss(browser_probe, h
     kills_before = getattr(crawler_pool, "RENDERER_KILLS", {}).get("rss", 0)
     task = asyncio.create_task(probe.crawl(
         hostile_site.base + path, timeout_ms=8000,
-        # The crawl must still be waiting when the page finishes allocating.
-        # On a slow arm64 runner the 28 chunks outlast a 2 s hold, the page
-        # returned its HTML first, and the watchdog never fired (runs
-        # 9c31ad9a and 47830889438).
+        # Slow arm64 runners outlast a 2 s hold, return HTML before the
+        # watchdog fires (runs 9c31ad9a, 47830889438); hold until it does.
         delay_before_return_html=6,
     ))
     await hostile_site.armed("memory")
