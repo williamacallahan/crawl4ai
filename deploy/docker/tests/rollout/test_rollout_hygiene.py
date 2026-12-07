@@ -44,7 +44,6 @@ def test_no_rollout_subcommand_is_usage_error():
     ("subcommand", "setting", "configured_value"),
     [
         ("deploy", "CRAWL4AI_LLM_BASE_URL", None),
-        ("deploy", "CRAWL4AI_REDIS_NODE", " "),
         ("deploy", "CRAWL4AI_REDIS_SERVICE", None),
         ("deploy", "CRAWL4AI_HEALTH_URLS", None),
         ("deploy", "CRAWL4AI_HEALTH_URLS", "https://crawler.example/health"),

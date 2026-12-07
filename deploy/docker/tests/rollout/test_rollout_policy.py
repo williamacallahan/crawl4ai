@@ -5,7 +5,7 @@ import pytest
 
 import rollout_policy
 import rollout_tasks
-from conftest import BASELINE, CANDIDATE, application, service_spec
+from conftest import BASELINE, CANDIDATE, REDIS_NODE, application, service_spec
 
 
 def test_container_healthcheck_uses_liveness_and_public_proof_uses_readiness():
@@ -20,14 +20,14 @@ def redis_tasks(state="Running 19 hours ago", node=None):
         {
             "ID": "redis1",
             "Name": "crawl4ai-redis.1",
-            "Node": node or rollout_policy.redis_node(),
+            "Node": node or REDIS_NODE,
             "DesiredState": "Running",
             "CurrentState": state,
         },
         {
             "ID": "redis0",
             "Name": "crawl4ai-redis.1",
-            "Node": rollout_policy.redis_node(),
+            "Node": REDIS_NODE,
             "DesiredState": "Shutdown",
             "CurrentState": "Shutdown 30 hours ago",
         },
@@ -47,7 +47,7 @@ def redis_spec():
                 },
             },
             "Placement": {
-                "Constraints": [f"node.hostname=={rollout_policy.redis_node()}"],
+                "Constraints": [f"node.hostname=={REDIS_NODE}"],
                 "MaxReplicas": 1,
             },
         },
@@ -107,8 +107,23 @@ def test_redis_proof_rejects_durability_drift(monkeypatch):
     relaxed["TaskTemplate"]["ContainerSpec"]["Healthcheck"]["StartPeriod"] = 60_000_000_000
     check(spec=relaxed)
 
+    # The pin is read from the live spec: a renamed node is not drift while
+    # its single task runs there, but a task elsewhere is.
+    renamed = redis_spec()
+    renamed["TaskTemplate"]["Placement"]["Constraints"] = ["node.hostname==node-10"]
+    check(spec=renamed, tasks=redis_tasks(node="node-10"))
+    with pytest.raises(RuntimeError, match="did not converge"):
+        check(spec=renamed)
+
     drifted = redis_spec()
-    drifted["TaskTemplate"]["Placement"]["Constraints"] = ["node.hostname==node-10"]
+    drifted["TaskTemplate"]["Placement"]["Constraints"] = [
+        f"node.hostname=={REDIS_NODE}", "node.labels.role==db"
+    ]
+    with pytest.raises(ValueError, match="placement"):
+        check(spec=drifted)
+
+    drifted = redis_spec()
+    drifted["TaskTemplate"]["Placement"]["Constraints"] = ["node.labels.role==db"]
     with pytest.raises(ValueError, match="placement"):
         check(spec=drifted)
 

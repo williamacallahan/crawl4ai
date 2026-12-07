@@ -8,7 +8,7 @@ import rollout_http
 import rollout_tasks
 import rollout_dokploy
 import verify_rollout as rollout
-from conftest import BASELINE, CANDIDATE, ELIGIBLE_NODES, INSTANCES, REVISION, _deploy_env, application, health, service_spec, task_proof
+from conftest import BASELINE, CANDIDATE, ELIGIBLE_NODES, INSTANCES, REDIS_NODE, REVISION, _deploy_env, application, health, service_spec, task_proof
 
 
 PRIOR_UPDATE_STARTED = "2026-10-21T10:00:00.123456789Z"
@@ -205,7 +205,7 @@ def test_deploy_proves_an_already_deployed_candidate_with_a_non_redis_spare_down
     rollout.deploy()
 
     assert len(ready) == rollout_policy.REPLICAS
-    assert down_node not in ready and rollout_policy.redis_node() in ready
+    assert down_node not in ready and REDIS_NODE in ready
     assert rollout_policy.placement_capacity(len(ready), placement) < (
         rollout_policy.REPLICAS + rollout_policy.PARALLELISM
     )

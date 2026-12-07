@@ -112,7 +112,6 @@ def _eligible_nodes() -> tuple[frozenset[str], frozenset[str]]:
 def _verify_redis() -> None:
     """Prove the external Redis is still durable, pinned and single before
     rolling anything that depends on it."""
-    redis_node = rollout_policy.redis_node()
     redis_service = rollout_policy.redis_service()
     spec = _service_spec(redis_service)
     task = spec.get("TaskTemplate") or {}
@@ -127,10 +126,13 @@ def _verify_redis() -> None:
     for field, floor in rollout_policy.REDIS_HEALTHCHECK_FLOORS.items():
         if int(healthcheck.get(field) or 0) < floor:
             raise ValueError(f"Crawl4AI Redis healthcheck {field} fell below its floor")
-    if task.get("Placement") != {
-        "Constraints": [f"node.hostname=={redis_node}"],
-        "MaxReplicas": 1,
-    }:
+    # The service owns its pin, so the node is read from the live spec; a
+    # hand-kept copy of it went stale when the node was renamed.
+    placement = task.get("Placement") or {}
+    constraints = placement.get("Constraints") or []
+    pin = "node.hostname=="
+    redis_node = constraints[0][len(pin):].strip() if len(constraints) == 1 and constraints[0].startswith(pin) else ""
+    if not redis_node or set(placement) != {"Constraints", "MaxReplicas"} or placement["MaxReplicas"] != 1:
         raise ValueError("Crawl4AI Redis placement drifted")
     if spec.get("Mode") != {"Replicated": {"Replicas": 1}}:
         raise ValueError("Crawl4AI Redis must stay single-replica")

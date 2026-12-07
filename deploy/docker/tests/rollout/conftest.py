@@ -34,7 +34,6 @@ UNAVAILABLE_NODE = "node-2"
 def rollout_environment(monkeypatch):
     monkeypatch.setenv("CRAWL4AI_LLM_BASE_URL", "https://gateway.example/v1")
     monkeypatch.setenv("CRAWL4AI_HEALTH_URLS", "https://crawler.example/health, https://crawler-alt.example/health")
-    monkeypatch.setenv("CRAWL4AI_REDIS_NODE", REDIS_NODE)
     monkeypatch.setenv("CRAWL4AI_REDIS_SERVICE", "crawl4ai-redis-test")
 
 
@@ -185,12 +184,12 @@ def _healed_baseline_rows():
     # Every other slot runs on its own Ready node beside its withdrawn
     # predecessor on the next one, leaving one Ready node spare.
     rows = [
-        {"ID": "task1", "Name": "crawl4ai.1", "Node": rollout_policy.redis_node(),
+        {"ID": "task1", "Name": "crawl4ai.1", "Node": REDIS_NODE,
          "DesiredState": "Running", "CurrentState": "Running 1m"},
         {"ID": "ghost1", "Name": "crawl4ai.1", "Node": UNAVAILABLE_NODE,
          "DesiredState": "Shutdown", "CurrentState": "Running 12 hours ago"},
     ]
-    nodes = sorted(ELIGIBLE_NODES - {rows[1]["Node"], rollout_policy.redis_node()})
+    nodes = sorted(ELIGIBLE_NODES - {rows[1]["Node"], REDIS_NODE})
     for slot in SLOTS[1:]:
         rows += [
             {"ID": f"task{slot}", "Name": f"crawl4ai.{slot}", "Node": nodes[slot - 2],

@@ -109,13 +109,6 @@ def health_urls() -> tuple[str, ...]:
     return urls
 
 
-def redis_node() -> str:
-    node = os.environ.get("CRAWL4AI_REDIS_NODE", "").strip()
-    if not node:
-        raise ValueError("CRAWL4AI_REDIS_NODE is required")
-    return node
-
-
 def redis_service() -> str:
     service = os.environ.get("CRAWL4AI_REDIS_SERVICE", "").strip()
     if not service:

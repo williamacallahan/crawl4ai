@@ -7,7 +7,7 @@ import rollout_policy
 import rollout_http
 import rollout_tasks
 import verify_rollout as rollout
-from conftest import BASELINE, CANDIDATE, ELIGIBLE_NODES, REVISION, _healed_baseline_rows, _wire_verify_tasks, health
+from conftest import BASELINE, CANDIDATE, ELIGIBLE_NODES, REDIS_NODE, REVISION, _healed_baseline_rows, _wire_verify_tasks, health
 
 
 @pytest.mark.parametrize("state,stamp", [(None, "old"), ("updating", "submitted"), ("rollback_completed", "old")])
@@ -262,12 +262,12 @@ def test_eligible_nodes_excludes_a_down_member_without_failing(monkeypatch):
     monkeypatch.setattr(rollout.subprocess, "run", _node_commands([
         ("node-9", False, "ready", "active"),
         *(
-            (node, True, "down", "drain") if node == rollout_policy.redis_node() else (node, True, "ready", "active")
+            (node, True, "down", "drain") if node == REDIS_NODE else (node, True, "ready", "active")
             for node in sorted(ELIGIBLE_NODES)
         ),
     ]))
     assert rollout_tasks._eligible_nodes() == (
-        ELIGIBLE_NODES, ELIGIBLE_NODES - {rollout_policy.redis_node()}
+        ELIGIBLE_NODES, ELIGIBLE_NODES - {REDIS_NODE}
     )
 
 

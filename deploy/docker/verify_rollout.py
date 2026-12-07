@@ -23,7 +23,6 @@ import rollout_tasks
 def _deploy() -> None:
     health_urls = rollout_policy.health_urls()
     rollout_policy.llm_base_url()
-    rollout_policy.redis_node()
     rollout_policy.redis_service()
     base = os.environ["DOKPLOY_URL"]
     api_key = os.environ["DOKPLOY_API_KEY"]
