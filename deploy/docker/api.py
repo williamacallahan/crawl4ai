@@ -1211,7 +1211,7 @@ async def handle_markdown_request(
     except Exception as error:
         orig_ft = getattr(error, "failure_telemetry", None)
         if isinstance(error, asyncio.TimeoutError):
-            timeout_ft = orig_ft if isinstance(orig_ft, dict) else resolve_failure_telemetry(
+            timeout_ft = dict(orig_ft) if isinstance(orig_ft, dict) else resolve_failure_telemetry(
                 raw_message=str(error),
                 status_code=504,
                 error=error,
@@ -1223,7 +1223,7 @@ async def handle_markdown_request(
             error = HTTPException(status_code=400, detail=str(error))
         elif not isinstance(error, HTTPException):
             logger.error("Markdown error: %s", error, exc_info=True)
-            resolved_ft = orig_ft if isinstance(orig_ft, dict) else resolve_failure_telemetry(
+            resolved_ft = dict(orig_ft) if isinstance(orig_ft, dict) else resolve_failure_telemetry(
                 raw_message=str(error),
                 status_code=500,
                 error=error,
@@ -1618,12 +1618,14 @@ async def stream_results(
             try:
                 server_memory_mb = _get_memory_mb()
                 crash_telemetry = getattr(result, "renderer_crash_telemetry", None)
+                failure_telemetry = getattr(result, "failure_telemetry", None)
                 result_dict = await asyncio.to_thread(result.model_dump)
                 if result_dict.get("error_message"):
                     result_dict["error_message"] = public_crawl_error(
                         result_dict["error_message"],
                         result_dict.get("url"),
                         crash_telemetry=crash_telemetry,
+                        failure_telemetry=failure_telemetry,
                     )
                 if result_dict.get("success"):
                     any_url_succeeded = True

@@ -86,7 +86,6 @@ def test_async_crawl_job_worker_logs_actual_url_reason_hop_phase_keeping_public_
     monkeypatch.setattr(crawler_pool, "_get_admitted_crawler", admit_failed_crawler)
 
     stream = f"crawl-jobs-telemetry-{uuid4().hex}"
-    task_id = f"crawl_tele_{uuid4().hex[:8]}"
 
     async def run_job():
         redis = aioredis.from_url(redis_url, decode_responses=False)
@@ -170,7 +169,6 @@ def test_async_crawl_job_worker_exception_logs_reason_hop_and_phase(
 ):
     monkeypatch.setattr("crawl_job_queue.validate_url_destination", lambda _url: None)
     stream = f"crawl-jobs-exc-{uuid4().hex}"
-    task_id = f"crawl_exc_{uuid4().hex[:8]}"
 
     async def run_job():
         redis = aioredis.from_url(redis_url, decode_responses=True)
@@ -213,7 +211,6 @@ def test_job_queue_result_too_large_overrides_reason_and_emits_redis_telemetry(
 ):
     monkeypatch.setattr("crawl_job_queue.validate_url_destination", lambda _url: None)
     stream = f"crawl-jobs-big-{uuid4().hex}"
-    task_id = f"crawl_big_{uuid4().hex[:8]}"
 
     async def run_job():
         redis = aioredis.from_url(redis_url, decode_responses=True)

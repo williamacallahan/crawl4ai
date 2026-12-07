@@ -207,10 +207,17 @@ def _record_dial_outcome(
             if error.startswith("ERR_")
             else (error if error == DESTINATION_REFUSED or error.startswith("net::ERR_") else None)
         )
+    elif (
+        proxy_route == "upstream_proxy"
+        and isinstance(error, BaseException)
+        and not isinstance(
+            error, (_UpstreamConnectError, TargetUnresolvable, TargetResolutionUnavailable)
+        )
+        and not is_policy_refusal(error)
+    ):
+        code = "net::ERR_PROXY_CONNECTION_FAILED"
     else:
         code = _dial_failure_code(error)
-    if code is None and isinstance(error, BaseException) and proxy_route == "upstream_proxy":
-        code = "net::ERR_PROXY_CONNECTION_FAILED"
     now = time.monotonic()
     telemetry = _default_telemetry_for_dial(
         error,

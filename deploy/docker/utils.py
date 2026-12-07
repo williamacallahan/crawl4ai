@@ -781,6 +781,7 @@ _REASON_DEFAULT_HOP_PHASE: dict[str, tuple[str, str]] = {
     "all_urls_failed": ("worker", "html_capture"),
 }
 _GENERIC_FAILURE_REASONS = frozenset({"unknown", "unclassified", "withheld_server_fault", "all_urls_failed"})
+_UNSPECIFIC_META_REASONS = frozenset({RETRY_BUDGET_EXHAUSTED, "all_urls_failed"})
 _SPECIFIC_BROWSER_PHASES = frozenset({
     "admit_page", "robots_check", "body_wait", "wait_for", "js_eval",
     "dom_processing", "html_capture", "export",
@@ -969,21 +970,46 @@ def resolve_failure_telemetry(
         _REASON_DEFAULT_HOP_PHASE.get(final_reason, (None, None)),
     )
     resolved_hop = clean_input_ft.get("hop")
-    if proxy_tel and proxy_tel.get("hop") and (not resolved_hop or resolved_hop == "target" and proxy_tel["hop"] in ("upstream_proxy", "dns", "egress_policy")):
+    if (
+        proxy_tel
+        and proxy_tel.get("hop")
+        and (
+            not resolved_hop
+            or (
+                resolved_hop == "target"
+                and proxy_tel["hop"] in ("upstream_proxy", "egress_proxy", "dns", "egress_policy")
+            )
+        )
+    ):
         resolved_hop = proxy_tel["hop"]
-    if not resolved_hop:
+    if not resolved_hop or (
+        resolved_hop == "target"
+        and default_hop
+        and default_hop != "target"
+        and underlying_reason not in _UNSPECIFIC_META_REASONS
+    ):
         resolved_hop = default_hop
 
     input_phase = clean_input_ft.get("phase")
     proxy_phase = proxy_tel.get("phase") if proxy_tel else None
-    if proxy_phase in _DIAL_PHASES and (not input_phase or input_phase == "navigation"):
+    if proxy_phase in _DIAL_PHASES and (not input_phase or input_phase in ("navigation", "admit_page")):
         resolved_phase = proxy_phase
-    elif input_phase in _SPECIFIC_BROWSER_PHASES or (input_phase and input_phase != "navigation"):
+    elif (
+        input_phase in _SPECIFIC_BROWSER_PHASES
+        and not (
+            input_phase == "admit_page"
+            and default_phase
+            and default_phase != "admit_page"
+            and underlying_reason != "page_timeout"
+        )
+    ) or (input_phase and input_phase not in ("navigation", "admit_page")):
         resolved_phase = input_phase
     elif proxy_phase:
         resolved_phase = proxy_phase
-    else:
+    elif underlying_reason in _UNSPECIFIC_META_REASONS:
         resolved_phase = input_phase or default_phase
+    else:
+        resolved_phase = default_phase or input_phase
 
     out: Dict[str, Any] = {}
     if final_reason and final_reason not in ("unknown", "unclassified"):

@@ -145,3 +145,34 @@ async def test_async_webcrawler_preserves_failure_telemetry_without_exposing_in_
     }
     dumped = result.model_dump()
     assert "failure_telemetry" not in dumped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [403, 429])
+async def test_async_webcrawler_empty_403_429_sets_anti_bot_reason(tmp_path, status_code):
+    async_response = AsyncCrawlResponse(
+        html="",
+        response_headers={},
+        status_code=status_code,
+        redirected_url="https://blocked.example/",
+        failure_telemetry={"phase": "html_capture", "status_code": status_code},
+    )
+
+    strategy = MagicMock()
+    strategy.crawl = AsyncMock(return_value=async_response)
+    crawler = AsyncWebCrawler(
+        crawler_strategy=strategy,
+        config=BrowserConfig(headless=True),
+        base_directory=str(tmp_path),
+    )
+    crawler.ready = True
+
+    container = await crawler.arun(
+        url="https://blocked.example/",
+        config=CrawlerRunConfig(check_robots_txt=False, cache_mode=CacheMode.BYPASS),
+    )
+    result = container[0]
+
+    assert result.success is False
+    assert result.failure_telemetry is not None
+    assert result.failure_telemetry["reason"] == "anti_bot"

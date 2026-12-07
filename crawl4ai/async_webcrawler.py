@@ -764,7 +764,7 @@ class AsyncWebCrawler:
                                 merged_ft.setdefault("phase", "html_capture")
                                 if not (crawl_result.html or "").strip():
                                     if crawl_result.status_code in (403, 429):
-                                        merged_ft.setdefault("reason", "antibot")
+                                        merged_ft.setdefault("reason", "anti_bot")
                                     elif crawl_result.status_code is not None and crawl_result.status_code >= 400:
                                         merged_ft.setdefault("reason", "target_http_error")
                                     else:
