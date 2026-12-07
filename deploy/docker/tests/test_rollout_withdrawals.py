@@ -224,3 +224,148 @@ def test_unreadable_collector_logs_keep_the_guard_failure(monkeypatch, tmp_path)
     monkeypatch.setattr(withdrawals.subprocess, "run", slow_logs)
     detail = guard_detail(collector)
     assert detail["state"] == "failed" and "timed out after 30 seconds" in detail["output"]
+
+
+def _collector_for_nodes(monkeypatch, tmp_path, nodes):
+    monkeypatch.setattr(withdrawals, "ready_nodes", lambda: nodes)
+    collector = withdrawals.Withdrawals("crawl4ai", "image", tmp_path / "lifecycle.json", 30)
+    for node in nodes:
+        collector.collectors[node] = (f"{collector.prefix}-{node}", f"task-{node}", f"container-{node}")
+    return collector
+
+
+def test_logs_reports_unreadable_node_and_command_when_node_unavailable(monkeypatch, tmp_path):
+    collector = _collector_for_nodes(
+        monkeypatch, tmp_path, {"node1id": "private-worker-1", "node2id": "private-worker-2"}
+    )
+    service = collector.collectors["node2id"][0]
+
+    def run(command, **_kwargs):
+        return withdrawals.subprocess.CompletedProcess(
+            command, 1, "",
+            "Error grabbing logs: rpc error: code = Unavailable desc = node node2id is not available\n",
+        )
+
+    monkeypatch.setattr(withdrawals.subprocess, "run", run)
+    with pytest.raises(withdrawals.NodeLogsUnavailableError) as failure:
+        collector._logs(service)
+    message = str(failure.value)
+    assert failure.value.exit_code == 1
+    assert "node2id" in message
+    assert f"docker service logs --raw {service}" in message
+    assert "is not available" in message
+    assert "private-worker-2" not in message
+
+
+@pytest.mark.parametrize(("returncode", "stdout", "stderr"), [
+    (1, '{"ready": true}\n', "Error grabbing logs: rpc error: code = Unavailable desc = node node1id is not available\n"),
+    (0, '{"ready": true}\n', "Error grabbing logs: rpc error: code = Unavailable desc = node node1id is not available\n"),
+])
+def test_logs_fails_closed_on_partial_stdout_or_zero_exit_log_error(
+    monkeypatch, tmp_path, returncode, stdout, stderr
+):
+    collector = _collector_for_nodes(monkeypatch, tmp_path, {"node1id": "private-worker-1"})
+    service = collector.collectors["node1id"][0]
+    monkeypatch.setattr(
+        withdrawals.subprocess, "run",
+        lambda command, **_kwargs: withdrawals.subprocess.CompletedProcess(command, returncode, stdout, stderr),
+    )
+    with pytest.raises(withdrawals.NodeLogsUnavailableError) as failure:
+        collector._logs(service)
+    message = str(failure.value)
+    assert failure.value.exit_code == returncode
+    assert "node1id" in message
+    assert "partial_lines=1" in message
+    assert f"docker service logs --raw {service}" in message
+
+
+def test_logs_reports_timeout_as_unreadable_node_with_command(monkeypatch, tmp_path):
+    collector = _collector_for_nodes(monkeypatch, tmp_path, {"node1id": "private-worker-1"})
+    service = collector.collectors["node1id"][0]
+
+    def slow_logs(command, **kwargs):
+        raise withdrawals.subprocess.TimeoutExpired(
+            command, kwargs["timeout"],
+            output=b'{"ready": true}\n',
+            stderr=b"Error grabbing logs: rpc error: code = Unavailable desc = node node1id is not available",
+        )
+
+    monkeypatch.setattr(withdrawals.subprocess, "run", slow_logs)
+    with pytest.raises(withdrawals.NodeLogsUnavailableError) as failure:
+        collector._logs(service)
+    message = str(failure.value)
+    assert failure.value.exit_code is None
+    assert "timed out" in message
+    assert "node1id" in message
+    assert "partial_lines=1" in message
+    assert f"docker service logs --raw {service}" in message
+
+
+def test_finish_and_start_diagnose_all_unreadable_nodes(monkeypatch, tmp_path):
+    nodes = {"node1id": "private-worker-1", "node2id": "private-worker-2", "node3id": "private-worker-3"}
+    collector = _collector_for_nodes(monkeypatch, tmp_path, nodes)
+    monkeypatch.setattr(withdrawals, "census", lambda _app: [])
+    monkeypatch.setattr(withdrawals.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(collector, "_create", lambda name, *_args: name)
+    monkeypatch.setattr(collector, "_marker", lambda *_args: None)
+    monkeypatch.setattr(
+        collector, "_task",
+        lambda service, pending=False: {
+            "ID": f"task-{service}", "NodeID": service.rsplit("-", 1)[-1],
+            "Status": {"State": "complete", "ContainerStatus": {"ContainerID": f"c-{service}", "ExitCode": 0}},
+        },
+    )
+    monkeypatch.setattr(collector, "_guard", lambda *_args, **_kwargs: None)
+
+    def run(command, **_kwargs):
+        service = command[-1]
+        node = service.rsplit("-", 1)[-1]
+        if node == "node1id":
+            return withdrawals.subprocess.CompletedProcess(
+                command, 0, '{"ready": true}\n{"armed": true}\n{"complete": true, "events": []}\n', ""
+            )
+        return withdrawals.subprocess.CompletedProcess(
+            command, 1, "",
+            f"Error grabbing logs: rpc error: code = Unavailable desc = node {node} is not available\n",
+        )
+
+    monkeypatch.setattr(withdrawals.subprocess, "run", run)
+    with pytest.raises(withdrawals.NodeLogsUnavailableError) as finish_failure:
+        collector.finish([])
+    finish_msg = str(finish_failure.value)
+    assert "node2id" in finish_msg and "node3id" in finish_msg
+    assert "node1id" not in finish_msg
+    assert "private-worker-" not in finish_msg
+
+    # Verify start() also reports all unreadable nodes together.
+    collector_start = withdrawals.Withdrawals("crawl4ai", "image", tmp_path / "start.json", 30)
+    monkeypatch.setattr(collector_start, "_create", lambda name, *_args: name)
+    monkeypatch.setattr(collector_start, "_marker", lambda *_args: None)
+    monkeypatch.setattr(
+        collector_start, "_task",
+        lambda service, pending=False: {
+            "ID": f"task-{service}", "NodeID": service.rsplit("-", 1)[-1],
+            "Status": {"State": "running", "ContainerStatus": {"ContainerID": f"c-{service}"}},
+        },
+    )
+    with pytest.raises(withdrawals.NodeLogsUnavailableError) as start_failure:
+        collector_start.start()
+    start_msg = str(start_failure.value)
+    assert "node2id" in start_msg and "node3id" in start_msg
+    assert "node1id" not in start_msg
+    assert "private-worker-" not in start_msg
+
+
+def test_docker_helper_raises_named_command_error_instead_of_called_process_error(monkeypatch):
+    monkeypatch.setattr(
+        withdrawals.subprocess, "run",
+        lambda command, **_kwargs: withdrawals.subprocess.CompletedProcess(
+            command, 1, "", "permission denied\n"
+        ),
+    )
+    with pytest.raises(withdrawals.DockerCommandError) as failure:
+        withdrawals._docker("node", "ls", "-q")
+    assert not isinstance(failure.value, withdrawals.subprocess.CalledProcessError)
+    assert failure.value.exit_code == 1
+    assert "docker node ls" in str(failure.value)
+    assert "permission denied" in str(failure.value)

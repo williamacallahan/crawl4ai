@@ -4,11 +4,17 @@ from __future__ import annotations
 
 import inspect
 import json
+import re
 import subprocess
 import time
 import uuid
 from pathlib import Path
-from typing import TypedDict
+from typing import NoReturn, TypedDict
+
+
+_UNAVAILABLE_NODE_PATTERN = re.compile(
+    r"\bnode\s+([A-Za-z0-9_.-]+)\s+is not available\b", re.IGNORECASE
+)
 
 
 class StateError(RuntimeError):
@@ -23,6 +29,18 @@ class StateError(RuntimeError):
         super().__init__(message)
         self.state = state
         self.exit_code = exit_code
+
+
+class DockerCommandError(RuntimeError):
+    """A Docker CLI invocation failed or timed out; stderr stays private."""
+
+    def __init__(self, message: str, exit_code: int | None = None) -> None:
+        super().__init__(message)
+        self.exit_code = exit_code
+
+
+class NodeLogsUnavailableError(DockerCommandError):
+    """One or more Swarm nodes could not serve withdrawal collector logs."""
 
 
 class Task(TypedDict):
@@ -155,9 +173,29 @@ def _collect(app: str, arm: str, finish: str, seconds: int) -> None:
     raise RuntimeError("Engine withdrawal journal expired")
 
 
+def _run_docker(command: list[str]) -> tuple[int | None, str, str, subprocess.TimeoutExpired | None]:
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        return result.returncode, result.stdout or "", (result.stderr or "").strip(), None
+    except subprocess.TimeoutExpired as error:
+        stdout = error.stdout.decode("utf-8", errors="replace") if isinstance(error.stdout, bytes) else (error.stdout or "")
+        stderr = error.stderr.decode("utf-8", errors="replace") if isinstance(error.stderr, bytes) else (error.stderr or "")
+        return None, stdout, stderr.strip(), error
+
+
 def _docker(*arguments: str) -> str:
-    return subprocess.run(["docker", *arguments], check=True, capture_output=True,
-                          text=True, timeout=30).stdout.strip()
+    label = (
+        f"docker {arguments[0]} {arguments[1]}"
+        if arguments and arguments[0] in {"node", "service"} and len(arguments) >= 2
+        else (f"docker {arguments[0]}" if arguments else "docker")
+    )
+    returncode, stdout, stderr, timed_out = _run_docker(["docker", *arguments])
+    detail = f": {stderr}" if stderr else ""
+    if timed_out is not None:
+        raise DockerCommandError(f"{label} timed out after {timed_out.timeout}s{detail}") from timed_out
+    if returncode != 0:
+        raise DockerCommandError(f"{label} failed (exit {returncode}){detail}", exit_code=returncode)
+    return stdout.strip()
 
 
 def ready_nodes() -> dict[str, str]:
@@ -277,8 +315,70 @@ class Withdrawals:
             time.sleep(1)
         raise TimeoutError("withdrawal marker did not complete")
 
-    def _logs(self, service: str) -> list[dict]:
-        return [json.loads(line) for line in _docker("service", "logs", "--raw", service).splitlines() if line]
+    def _logs(self, service: str, node: str | None = None) -> list[dict]:
+        target_node = node if node is not None else next(
+            (n for n, (svc, _, _) in self.collectors.items() if svc == service), None
+        )
+        command = ["docker", "service", "logs", "--raw", service]
+        command_text = " ".join(command)
+        returncode, stdout, stderr, timed_out = _run_docker(command)
+        stdout_lines = [line for line in stdout.splitlines() if line]
+        unavailable = list(dict.fromkeys(_UNAVAILABLE_NODE_PATTERN.findall(stderr)))
+        log_error = bool(unavailable) or "error grabbing logs" in stderr.lower()
+        if timed_out is not None or returncode != 0 or log_error:
+            nodes = list(dict.fromkeys([*unavailable, *([target_node] if target_node else [])]))
+            node_label = ", ".join(nodes) if nodes else "unknown"
+            status = f"timed out after {timed_out.timeout}s" if timed_out is not None else f"exit {returncode}"
+            partial = f", partial_lines={len(stdout_lines)}" if stdout_lines else ""
+            detail = f": {stderr}" if stderr else ""
+            error_cls = NodeLogsUnavailableError if (log_error or timed_out is not None) else DockerCommandError
+            raise error_cls(
+                f"withdrawal collector logs failed for node {node_label} via `{command_text}` ({status}){partial}{detail}",
+                exit_code=returncode,
+            ) from timed_out
+        records = []
+        for line in stdout_lines:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as error:
+                raise DockerCommandError(
+                    f"withdrawal collector logs returned invalid JSON for node {target_node or 'unknown'} via `{command_text}`: {error}"
+                ) from error
+            if not isinstance(record, dict):
+                raise DockerCommandError(
+                    f"withdrawal collector logs returned non-object JSON for node {target_node or 'unknown'} via `{command_text}`"
+                )
+            records.append(record)
+        return records
+
+    def _probe_remaining_logs(
+        self, first_node: str, first_error: NodeLogsUnavailableError, skip: set[str]
+    ) -> NoReturn:
+        failures: dict[str, NodeLogsUnavailableError] = {first_node: first_error}
+        for other_node, (other_service, _, _) in self.collectors.items():
+            if other_node == first_node or other_node in skip:
+                continue
+            try:
+                self._logs(other_service, node=other_node)
+            except NodeLogsUnavailableError as error:
+                failures[other_node] = error
+            except DockerCommandError:
+                pass
+        if len(failures) == 1:
+            raise first_error
+        exit_codes = {err.exit_code for err in failures.values() if err.exit_code is not None}
+        raise NodeLogsUnavailableError(
+            f"withdrawal collector logs unavailable on {len(failures)} nodes ({', '.join(failures)}): "
+            + "; ".join(str(err) for err in failures.values()),
+            exit_code=next(iter(exit_codes)) if len(exit_codes) == 1 else None,
+        )
+
+    def _wait_log_flag(self, node: str, service: str, key: str) -> None:
+        while True:
+            self._guard(node)
+            if any(row.get(key) for row in self._logs(service, node=node)):
+                return
+            time.sleep(1)
 
     def start(self) -> list[Task]:
         if not self.nodes:
@@ -304,16 +404,18 @@ class Withdrawals:
                 if state in {"failed", "rejected", "complete", "shutdown"} or time.monotonic() >= self.deadline:
                     raise RuntimeError("withdrawal collector did not start")
                 time.sleep(1)
-            while not any(row.get("ready") for row in self._logs(service)):
-                self._guard(node)
-                time.sleep(1)
-            # The collector has already observed its initial native cache anchor.
-            marker = f"{self.prefix}-{node}-arm"
-            marker_service = self._create(marker, node, "pass")
-            while not any(row.get("armed") for row in self._logs(service)):
-                self._guard(node)
-                time.sleep(1)
-            self._marker(marker_service, node)
+        verified: set[str] = set()
+        for node, (service, _, _) in list(self.collectors.items()):
+            try:
+                self._wait_log_flag(node, service, "ready")
+                # The collector has already observed its initial native cache anchor.
+                marker = f"{self.prefix}-{node}-arm"
+                marker_service = self._create(marker, node, "pass")
+                self._wait_log_flag(node, service, "armed")
+                self._marker(marker_service, node)
+                verified.add(node)
+            except NodeLogsUnavailableError as error:
+                self._probe_remaining_logs(node, error, verified)
         self.baseline = census(self.app)
         if ready_nodes() != self.nodes:
             raise RuntimeError("eligible nodes changed while arming withdrawal journals")
@@ -355,7 +457,11 @@ class Withdrawals:
         for node, (service, _, _) in self.collectors.items():
             while True:
                 self._guard(node, complete=True)
-                records = [row for row in self._logs(service) if row.get("complete")]
+                try:
+                    rows = self._logs(service, node=node)
+                except NodeLogsUnavailableError as error:
+                    self._probe_remaining_logs(node, error, set(events))
+                records = [row for row in rows if row.get("complete")]
                 if records:
                     if len(records) != 1:
                         raise RuntimeError("withdrawal collector produced duplicate final records")

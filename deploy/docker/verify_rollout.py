@@ -299,7 +299,7 @@ def _public_failure(command: str, error: Exception) -> str:
     exit_code = (
         error.curl_exit if isinstance(error, rollout_http.CurlError)
         else error.returncode if isinstance(error, subprocess.CalledProcessError)
-        else error.exit_code if isinstance(error, withdrawals.StateError)
+        else error.exit_code if isinstance(error, (withdrawals.StateError, withdrawals.DockerCommandError))
         else None
     )
     if exit_code is not None:
