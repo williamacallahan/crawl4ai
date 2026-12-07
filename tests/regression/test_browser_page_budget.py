@@ -8,6 +8,7 @@ import pytest
 
 from crawl4ai.async_configs import BrowserConfig, CrawlerRunConfig
 from crawl4ai.async_crawler_strategy import AsyncPlaywrightCrawlerStrategy
+from crawl4ai.async_logger import AsyncLogger
 from crawl4ai.browser_budget import page_deadline, within_page_budget
 
 
@@ -327,3 +328,27 @@ def test_iframe_limit_requires_a_positive_integer(value):
 def test_termination_timeout_requires_a_positive_number(value):
     with pytest.raises(ValueError, match="page_termination_timeout"):
         CrawlerRunConfig(page_termination_timeout=value)
+
+
+@pytest.mark.asyncio
+async def test_page_budget_expiry_reaches_console_with_verbose_off():
+    """The server runs verbose=False; the timeout line must still name the step."""
+    lines = []
+
+    class RecordingConsole:
+        def print(self, line):
+            lines.append(str(line))
+
+    strategy = AsyncPlaywrightCrawlerStrategy.__new__(AsyncPlaywrightCrawlerStrategy)
+    strategy.logger = AsyncLogger(verbose=False)
+    strategy.logger.console = RecordingConsole()
+
+    async def never_finishes(url, config, **kwargs):
+        await asyncio.Event().wait()
+
+    strategy._crawl_web_impl = never_finishes
+
+    with pytest.raises(asyncio.TimeoutError):
+        await strategy._crawl_web("https://example.com/slow", CrawlerRunConfig(page_timeout=50))
+
+    assert any("Page timeout after 50ms at" in line and "https://example.com/slow" in line for line in lines)

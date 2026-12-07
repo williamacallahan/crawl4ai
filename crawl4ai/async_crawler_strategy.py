@@ -707,10 +707,13 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         except asyncio.TimeoutError as error:
             # The step names source text, so it stays in the server log; the
             # message reaches clients through crawl_stats and error_message.
+            # force_verbose: the server runs with verbose off, and this line is
+            # the only place the operator sees which step spent the budget.
             self.logger.warning(
                 message="Page timeout after {timeout}ms at {step}: {url}",
                 tag="TIMEOUT",
                 params={"timeout": config.page_timeout, "step": _interrupted_step(error), "url": url},
+                force_verbose=True,
             )
             timeout_error = asyncio.TimeoutError(f"Page timeout after {config.page_timeout}ms")
             _attach_failure_telemetry(timeout_error, telemetry_state)
