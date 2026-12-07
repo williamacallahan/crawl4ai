@@ -31,11 +31,13 @@ import logging
 import os
 import time
 from collections import OrderedDict
+from typing import Any
 from urllib.parse import unquote, urlsplit
 
 from egress_broker import (
     DESTINATION_REFUSED,
     EgressBlocked,
+    TargetResolutionUnavailable,
     TargetUnresolvable,
     is_policy_refusal,
     resolve_and_pin,
@@ -65,10 +67,41 @@ _STOP_SWEEP_S = 0.1
 _DIAL_FAILURE_TTL_S = 60.0
 _DIAL_FAILURE_CAPACITY = 1024
 _dial_failures: OrderedDict[tuple[str, int], tuple[str, float]] = OrderedDict()
+_dial_telemetry: OrderedDict[tuple[str, int], tuple[dict[str, Any], float]] = OrderedDict()
+
+
+class _UpstreamConnectError(ConnectionError):
+    """Upstream HTTP proxy rejected CONNECT with an explicit HTTP status."""
+
+    def __init__(
+        self, status_code: int | None, message: str = "upstream proxy refused CONNECT"
+    ) -> None:
+        self.status_code = status_code
+        super().__init__(message)
+
+
+def _trim_lru(mapping: OrderedDict, capacity: int = _DIAL_FAILURE_CAPACITY) -> None:
+    while len(mapping) > capacity:
+        mapping.popitem(last=False)
+
+
+def _url_host_port(url: str) -> tuple[str, int] | None:
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return None
+    if not parsed.hostname:
+        return None
+    return (parsed.hostname.lower(), port)
 
 
 def _dial_failure_code(error: BaseException) -> str | None:
-    """The Chromium code for a direct dial that failed with ``error``."""
+    """The Chromium code for a direct or upstream dial that failed with ``error``."""
+    if isinstance(error, _UpstreamConnectError):
+        if error.status_code == 407:
+            return "net::ERR_UNEXPECTED_PROXY_AUTH"
+        return "net::ERR_PROXY_CONNECTION_FAILED"
     if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
         return "net::ERR_CONNECTION_TIMED_OUT"
     if isinstance(error, TargetUnresolvable):
@@ -82,31 +115,151 @@ def _dial_failure_code(error: BaseException) -> str | None:
     return None
 
 
-def _record_dial_outcome(host: str, port: int, error: BaseException | None) -> None:
+def _default_telemetry_for_dial(
+    error: BaseException | str,
+    code: str | None,
+    *,
+    hop: str | None = None,
+    phase: str | None = None,
+    proxy_route: str | None = None,
+    proxy_connect_status: int | None = None,
+) -> dict[str, Any]:
+    telemetry: dict[str, Any] = {}
+    if isinstance(error, _UpstreamConnectError):
+        status = proxy_connect_status if proxy_connect_status is not None else error.status_code
+        telemetry.update({
+            "reason": "err_unexpected_proxy_auth" if status == 407 else "err_proxy_connection_failed",
+            "hop": hop or "upstream_proxy",
+            "phase": phase or "proxy_connect",
+            "proxy_route": proxy_route or "upstream_proxy",
+        })
+        if status is not None:
+            telemetry["proxy_connect_status"] = status
+        return telemetry
+    if isinstance(error, TargetResolutionUnavailable):
+        telemetry.update({
+            "reason": "dns_unavailable",
+            "hop": hop or "dns",
+            "phase": phase or "resolve",
+        })
+        if proxy_route:
+            telemetry["proxy_route"] = proxy_route
+        return telemetry
+    if isinstance(error, TargetUnresolvable):
+        telemetry.update({
+            "reason": "err_name_not_resolved",
+            "hop": hop or "dns",
+            "phase": phase or "resolve",
+        })
+        if proxy_route:
+            telemetry["proxy_route"] = proxy_route
+        return telemetry
+    if isinstance(error, BaseException) and is_policy_refusal(error):
+        telemetry.update({
+            "reason": DESTINATION_REFUSED,
+            "hop": hop or "egress_policy",
+            "phase": phase or "validate_destination",
+        })
+        return telemetry
+    if code == "net::ERR_UNEXPECTED_PROXY_AUTH":
+        telemetry["reason"] = "err_unexpected_proxy_auth"
+    elif code and code.startswith("net::ERR_"):
+        telemetry["reason"] = code[5:].lower()
+    elif code == DESTINATION_REFUSED:
+        telemetry["reason"] = DESTINATION_REFUSED
+    if hop:
+        telemetry["hop"] = hop
+    elif proxy_route == "upstream_proxy":
+        telemetry["hop"] = "upstream_proxy"
+    elif code is not None:
+        telemetry["hop"] = "target"
+    if phase:
+        telemetry["phase"] = phase
+    elif proxy_route == "upstream_proxy":
+        telemetry["phase"] = "proxy_connect"
+    elif code is not None:
+        telemetry["phase"] = "connect"
+    if proxy_route:
+        telemetry["proxy_route"] = proxy_route
+    if proxy_connect_status is not None:
+        telemetry["proxy_connect_status"] = proxy_connect_status
+    return telemetry
+
+
+def _record_dial_outcome(
+    host: str,
+    port: int,
+    error: BaseException | str | None,
+    *,
+    hop: str | None = None,
+    phase: str | None = None,
+    proxy_route: str | None = None,
+    proxy_connect_status: int | None = None,
+) -> None:
     key = (host.strip("[]").lower(), port)  # urlsplit().hostname drops IPv6 brackets
-    code = _dial_failure_code(error) if error is not None else None
+    if error is None:
+        _dial_failures.pop(key, None)
+        _dial_telemetry.pop(key, None)
+        return
+    if isinstance(error, str):
+        code = (
+            f"net::{error}"
+            if error.startswith("ERR_")
+            else (error if error == DESTINATION_REFUSED or error.startswith("net::ERR_") else None)
+        )
+    else:
+        code = _dial_failure_code(error)
+    if code is None and isinstance(error, BaseException) and proxy_route == "upstream_proxy":
+        code = "net::ERR_PROXY_CONNECTION_FAILED"
+    now = time.monotonic()
+    telemetry = _default_telemetry_for_dial(
+        error,
+        code,
+        hop=hop,
+        phase=phase,
+        proxy_route=proxy_route,
+        proxy_connect_status=proxy_connect_status,
+    )
     if code is None:
         _dial_failures.pop(key, None)
-        return
-    _dial_failures[key] = (code, time.monotonic())
-    _dial_failures.move_to_end(key)
-    while len(_dial_failures) > _DIAL_FAILURE_CAPACITY:
-        _dial_failures.popitem(last=False)
+    else:
+        _dial_failures[key] = (code, now)
+        _dial_failures.move_to_end(key)
+        _trim_lru(_dial_failures)
+    if telemetry:
+        _dial_telemetry[key] = (telemetry, now)
+        _dial_telemetry.move_to_end(key)
+        _trim_lru(_dial_telemetry)
+    else:
+        _dial_telemetry.pop(key, None)
 
 
 def tunnel_failure_code(url: str) -> str | None:
     """The target-side code behind a recent tunnel failure to ``url``, if any."""
-    try:
-        parsed = urlsplit(url)
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    except ValueError:
+    key = _url_host_port(url)
+    if key is None:
         return None
-    if not parsed.hostname:
-        return None
-    recorded = _dial_failures.get((parsed.hostname.lower(), port))
+    recorded = _dial_failures.get(key)
     if recorded is None or time.monotonic() - recorded[1] > _DIAL_FAILURE_TTL_S:
         return None
     return recorded[0]
+
+
+def tunnel_failure_telemetry(url: str) -> dict[str, Any] | None:
+    """Sanitized hop/phase/proxy telemetry behind a recent egress failure to ``url``."""
+    key = _url_host_port(url)
+    if key is None:
+        return None
+    now = time.monotonic()
+    code = tunnel_failure_code(url)
+    recorded_t = _dial_telemetry.get(key)
+    if recorded_t is not None and now - recorded_t[1] <= _DIAL_FAILURE_TTL_S:
+        telemetry = dict(recorded_t[0])
+        if code is not None or telemetry.get("reason") == "dns_unavailable":
+            return telemetry
+    if code is not None:
+        return _default_telemetry_for_dial(code, code, proxy_route="egress_proxy")
+    return None
 
 
 def _request_body_length(headers: bytes) -> int | None:
@@ -390,11 +543,39 @@ class PinningProxy:
         # Drain the rest of the client's CONNECT headers.
         await self._drain_headers(client_reader)
 
+        upstream = _use_upstream(pin)
+        route = "upstream_proxy" if upstream is not None else "egress_proxy"
         try:
             up_reader, up_writer = await self._dial(pin, port)
         except (OSError, ConnectionError, asyncio.TimeoutError) as error:
-            # A failure reaching an operator upstream proxy is not the target's.
-            _record_dial_outcome(host, port, error if _use_upstream(pin) is None else None)
+            if isinstance(error, _UpstreamConnectError) or upstream is not None:
+                connect_status = getattr(error, "status_code", None)
+                _record_dial_outcome(
+                    host,
+                    port,
+                    error,
+                    hop="upstream_proxy",
+                    phase="proxy_connect",
+                    proxy_route="upstream_proxy",
+                    proxy_connect_status=connect_status,
+                )
+                logger.warning(
+                    "egress dial failed method=CONNECT hop=upstream_proxy phase=proxy_connect proxy_route=upstream_proxy%s",
+                    f" proxy_connect_status={connect_status}" if connect_status is not None else "",
+                )
+            else:
+                _record_dial_outcome(
+                    host,
+                    port,
+                    error,
+                    hop="target",
+                    phase="connect",
+                    proxy_route=route,
+                )
+                logger.warning(
+                    "egress dial failed method=CONNECT hop=target phase=connect proxy_route=%s",
+                    route,
+                )
             await self._reply(client_writer, _BLOCKED)
             return
         _record_dial_outcome(host, port, None)
@@ -459,12 +640,29 @@ class PinningProxy:
         out += b"\r\n" + headers + b"\r\n"
 
         destination = (upstream[0], upstream[1]) if upstream else (pin.ip, port)
+        route = "upstream_proxy" if upstream is not None else "egress_proxy"
         try:
             up_reader, up_writer = await asyncio.wait_for(
                 asyncio.open_connection(*destination), timeout=30
             )
         except (OSError, ConnectionError, asyncio.TimeoutError) as error:
-            _record_dial_outcome(sp.hostname, port, error if upstream is None else None)
+            hop = "upstream_proxy" if upstream is not None else "target"
+            phase = "proxy_connect" if upstream is not None else "connect"
+            _record_dial_outcome(
+                sp.hostname,
+                port,
+                error,
+                hop=hop,
+                phase=phase,
+                proxy_route=route,
+            )
+            logger.warning(
+                "egress dial failed method=%s hop=%s phase=%s proxy_route=%s",
+                method,
+                hop,
+                phase,
+                route,
+            )
             await self._reply(client_writer, _BLOCKED)
             return
         _record_dial_outcome(sp.hostname, port, None)
@@ -507,8 +705,14 @@ class PinningProxy:
             status = await asyncio.wait_for(reader.readline(), timeout=30)
             parts = status.split()
             if len(parts) < 2 or parts[1] != b"200":
-                logger.warning("upstream proxy refused CONNECT: %r", status[:64])
-                raise ConnectionError("upstream proxy refused CONNECT")
+                connect_status = (
+                    int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
+                )
+                logger.warning(
+                    "upstream proxy refused CONNECT hop=upstream_proxy phase=proxy_connect proxy_route=upstream_proxy proxy_connect_status=%s",
+                    connect_status if connect_status is not None else "invalid",
+                )
+                raise _UpstreamConnectError(connect_status, "upstream proxy refused CONNECT")
             await self._drain_headers(reader)
         except BaseException:
             # A cancel during the upstream handshake must close it too.

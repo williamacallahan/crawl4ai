@@ -7,13 +7,18 @@ import time
 import uuid
 from typing import Callable
 
-from utils import failure_reason
+from utils import (
+    failure_reason,
+    resolve_failure_telemetry,
+    sanitize_failure_telemetry,
+)
 
 MARKDOWN_PATH = "/md"
 CLIENT_CLOSED_REQUEST = 499
 STATE_CORRELATION_ID = "md_correlation_id"
 STATE_REASON = "md_reason"
 STATE_CRASH_TELEMETRY = "md_crash_telemetry"
+STATE_FAILURE_TELEMETRY = "md_failure_telemetry"
 
 
 def note_failure(
@@ -23,13 +28,25 @@ def note_failure(
     detail: object,
     status_code: int,
     crash_telemetry=None,
+    failure_telemetry=None,
+    error: BaseException | None = None,
 ) -> str:
-    """Record the id and reason a /md 5xx response and its terminal event share."""
+    """Record the id and sanitized telemetry a /md 5xx response and its terminal event share."""
     cid = correlation_id or state.get(STATE_CORRELATION_ID) or uuid.uuid4().hex[:12]
     state[STATE_CORRELATION_ID] = cid
-    state[STATE_REASON] = failure_reason(detail, status_code)
+    resolved = resolve_failure_telemetry(
+        detail=detail,
+        status_code=status_code,
+        failure_telemetry=failure_telemetry,
+        crash_telemetry=crash_telemetry,
+        error=error,
+    )
+    state[STATE_REASON] = resolved.get("reason") or failure_reason(detail, status_code)
     if crash_telemetry is not None:
         state[STATE_CRASH_TELEMETRY] = crash_telemetry
+    clean_ft = sanitize_failure_telemetry(resolved)
+    if clean_ft is not None:
+        state[STATE_FAILURE_TELEMETRY] = clean_ft
     return cid
 
 
@@ -78,8 +95,14 @@ class MarkdownTerminalMiddleware:
             correlation_id=None,
             reason=None,
             crash_telemetry=None,
+            failure_telemetry=None,
         ):
-            if crash_telemetry is not None:
+            if failure_telemetry is not None:
+                self.emit(
+                    started, status_code, outcome, trace_id, client_request_id,
+                    correlation_id, reason, crash_telemetry, failure_telemetry,
+                )
+            elif crash_telemetry is not None:
                 self.emit(
                     started, status_code, outcome, trace_id, client_request_id,
                     correlation_id, reason, crash_telemetry,
@@ -96,10 +119,23 @@ class MarkdownTerminalMiddleware:
                 emit(503, "server_shutdown")
             raise
         except Exception as error:
-            cid = note_failure(state, correlation_id=getattr(error, "correlation_id", None),
-                               detail=None, status_code=500)
+            cid = note_failure(
+                state,
+                correlation_id=getattr(error, "correlation_id", None),
+                detail=None,
+                status_code=500,
+                failure_telemetry=getattr(error, "failure_telemetry", None),
+                error=error,
+            )
             error.correlation_id = cid
-            emit(500, "crawl_failure", cid, state[STATE_REASON])
+            emit(
+                500,
+                "crawl_failure",
+                cid,
+                state[STATE_REASON],
+                state.get(STATE_CRASH_TELEMETRY),
+                state.get(STATE_FAILURE_TELEMETRY),
+            )
             raise
         if disconnected:
             emit(CLIENT_CLOSED_REQUEST, "client_cancelled")
@@ -112,6 +148,7 @@ class MarkdownTerminalMiddleware:
                 state.get(STATE_CORRELATION_ID),
                 state.get(STATE_REASON),
                 state.get(STATE_CRASH_TELEMETRY),
+                state.get(STATE_FAILURE_TELEMETRY),
             )
         elif sent_status >= 400:
             emit(sent_status, "client_error")

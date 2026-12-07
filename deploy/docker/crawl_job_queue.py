@@ -17,13 +17,10 @@ from egress_broker import TargetResolutionUnavailable
 from crawl_job_outbox import APPEND_OUTBOX_LUA, CrawlJobOutbox
 from schemas import CrawlRequest
 from utils import (
-    DEFAULT_CONFIG,
-    ResultEncoding, ResultTooLarge, TaskStatus, encode_task_result,
-    MAX_SERIALIZED_RESULT_BYTES, MAX_STORED_RESULT_BYTES,
-    failure_reason,
-    format_renderer_crash_fields,
-    get_redis_task_ttl,
-    validate_url_destination,
+    DEFAULT_CONFIG, ResultEncoding, ResultTooLarge, TaskStatus, encode_task_result,
+    MAX_SERIALIZED_RESULT_BYTES, MAX_STORED_RESULT_BYTES, failure_reason,
+    format_failure_telemetry_fields, format_renderer_crash_fields, get_redis_task_ttl,
+    resolve_complete_telemetry, validate_url_destination,
 )
 from work_queue import principal_lease_key
 
@@ -411,7 +408,7 @@ def _field(fields: Mapping[Any, Any] | list[Any], name: str) -> str | None:
 def _log_job_terminal(
     task_id: str, payload: dict | None, attempt_number: int, status: str, error: str | None = None,
     reason: str | None = None, crash_telemetry: Mapping[str, Any] | None = None,
-    correlation_id: str | None = None,
+    correlation_id: str | None = None, failure_telemetry: Mapping[str, Any] | None = None,
 ) -> None:
     """One record per finished job, joinable to the caller's trace like md_terminal.
 
@@ -424,7 +421,12 @@ def _log_job_terminal(
         f"attempt={attempt_number}",
     ]
     if status == TaskStatus.FAILED.value:
-        fields.append(f"reason={reason or failure_reason(error, 500)}")
+        effective_reason = (
+            (failure_telemetry.get("reason") if isinstance(failure_telemetry, Mapping) else None)
+            or reason
+            or failure_reason(error, 500)
+        )
+        fields.append(f"reason={effective_reason}")
     if payload is not None:
         queued_at = datetime.fromisoformat(payload["created_at"]).replace(tzinfo=timezone.utc)
         fields.append(
@@ -435,6 +437,8 @@ def _log_job_terminal(
     if correlation_id:
         fields.append(f"correlation_id={correlation_id}")
     fields.extend(format_renderer_crash_fields(crash_telemetry))
+    if status == TaskStatus.FAILED.value:
+        fields.extend(format_failure_telemetry_fields(failure_telemetry, include_reason=False))
     logger.info(" ".join(fields))
 
 
@@ -659,7 +663,8 @@ class CrawlJobQueue(CrawlJobOutbox):
     async def complete(self, entry: CrawlJobEntry, payload: dict, attempt: CrawlJobAttempt, *,
         result: dict | None = None, error: str | None = None,
         reason: str | None = None, crash_telemetry: Mapping[str, Any] | None = None,
-        correlation_id: str | None = None) -> tuple[str, dict | None, str | None]:
+        correlation_id: str | None = None,
+        failure_telemetry: Mapping[str, Any] | None = None) -> tuple[str, dict | None, str | None]:
         """Commit the bounded result and webhook together, under the attempt fence."""
         try:
             encoded = encode_task_result(result, ResultEncoding.ZLIB,
@@ -667,6 +672,8 @@ class CrawlJobQueue(CrawlJobOutbox):
                 max_stored_bytes=self.settings.max_stored_result_bytes) if result is not None else ""
         except ResultTooLarge as oversized:
             result, encoded, error = None, "", f"result_too_large: {oversized}"
+            reason = "result_too_large"
+            failure_telemetry = {"reason": "result_too_large", "hop": "redis", "phase": "result_store"}
         status = TaskStatus.COMPLETED.value if error is None else TaskStatus.FAILED.value
         event, include_result = self._webhook_event(entry.task_id, payload, status, error)
         completed = await self.redis.eval(
@@ -682,9 +689,14 @@ class CrawlJobQueue(CrawlJobOutbox):
             raise CrawlJobLeaseLost(
                 f"crawl job {entry.task_id} lease held by {attempt.consumer} was claimed by another worker"
             )
+        effective_cid = correlation_id or getattr(result, "correlation_id", None) or getattr(error, "correlation_id", None)
+        terminal_ft = (
+            resolve_complete_telemetry(result=result, error=error, reason=reason, crash_telemetry=crash_telemetry, failure_telemetry=failure_telemetry)
+            if status == TaskStatus.FAILED.value else None
+        )
         _log_job_terminal(
             entry.task_id, payload, attempt.number, status, error, reason,
-            crash_telemetry=crash_telemetry, correlation_id=correlation_id,
+            crash_telemetry=crash_telemetry, correlation_id=effective_cid, failure_telemetry=terminal_ft,
         )
         return status, result, error
 
@@ -717,8 +729,11 @@ class CrawlJobQueue(CrawlJobOutbox):
             raise CrawlJobLeaseLost(
                 f"crawl job {entry.task_id} missing-payload cleanup lost its lease"
             )
-        _log_job_terminal(entry.task_id, None, 0, TaskStatus.FAILED.value,
-                          "Durable crawl job payload is missing")
+        _log_job_terminal(
+            entry.task_id, None, 0, TaskStatus.FAILED.value,
+            "Durable crawl job payload is missing",
+            failure_telemetry={"reason": "payload_missing", "hop": "redis", "phase": "claim"},
+        )
 
     @staticmethod
     def _stream_entries(response: Any) -> list[CrawlJobEntry]:

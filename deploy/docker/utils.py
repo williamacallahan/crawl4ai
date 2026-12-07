@@ -20,9 +20,15 @@ from error_reporting import (
     sanitize_renderer_crash_telemetry,
 )
 from fastapi import HTTPException, Request
+from redis.exceptions import OutOfMemoryError as RedisOutOfMemoryError, RedisError
 
-from egress_broker import DESTINATION_REFUSED
-from egress_proxy import tunnel_failure_code
+from crawl4ai.utils import RobotsPolicyRefusal
+from egress_broker import (
+    DESTINATION_REFUSED,
+    TargetResolutionUnavailable,
+    TargetUnresolvable,
+)
+from egress_proxy import tunnel_failure_code, tunnel_failure_telemetry
 
 
 class TaskStatus(str, Enum):
@@ -477,7 +483,11 @@ class DestinationRefusedError(HTTPException):
         super().__init__(status_code=400, detail=detail)
 
 
-def public_error_detail(error_message: Optional[str]) -> str:
+def public_error_detail(
+    error_message: Optional[str],
+    *,
+    failing_url: Optional[str] = None,
+) -> str:
     """Client-safe form of a failed CrawlResult's error_message.
 
     The library's catch-all error_message (unexpected_error_message) embeds container
@@ -500,14 +510,12 @@ def public_error_detail(error_message: Optional[str]) -> str:
         # other clean upstream-failure messages (anti-bot, cert, DNS, timeouts)
         # still pass through verbatim per the documented pass-through contract.
         navigation = _NAVIGATION_ERROR_CODE.search(message)
-        if (
-            navigation is not None
-            and navigation.group(1) == _TUNNEL_CONNECTION_FAILED
-            and navigation.group(2)
-        ):
-            swapped = tunnel_failure_code(navigation.group(2))
-            if swapped:
-                return f"Crawl failed: {swapped}"
+        if navigation is not None and navigation.group(1) == _TUNNEL_CONNECTION_FAILED:
+            for candidate_url in (failing_url, navigation.group(2)):
+                if candidate_url:
+                    swapped = tunnel_failure_code(candidate_url)
+                    if swapped:
+                        return f"Crawl failed: {swapped}"
         return message[:500]
     navigation = _NAVIGATION_ERROR_CODE.search(message)
     if navigation is None:
@@ -518,10 +526,15 @@ def public_error_detail(error_message: Optional[str]) -> str:
         )
         return f"Crawl failed: {target_outcome.group(1)}" if target_outcome else "Crawl failed"
     code, navigated_url = navigation.groups()
-    if code == _TUNNEL_CONNECTION_FAILED and navigated_url:
+    if code == _TUNNEL_CONNECTION_FAILED:
         # The pinning proxy dials for the browser, so a dead target surfaces as a
         # tunnel failure; restore the code a direct dial would have produced.
-        code = tunnel_failure_code(navigated_url) or code
+        for candidate_url in (failing_url, navigated_url):
+            if candidate_url:
+                swapped = tunnel_failure_code(candidate_url)
+                if swapped:
+                    code = swapped
+                    break
     return f"Crawl failed: {code}"
 
 
@@ -579,11 +592,17 @@ def format_renderer_crash_fields(
 
 
 class CorrelatedError(str):
-    """Client-safe detail paired with its private log correlation id."""
+    """Client-safe detail paired with its private log correlation id and telemetry."""
 
-    def __new__(cls, detail: str, correlation_id: Optional[str] = None):
+    def __new__(
+        cls,
+        detail: str,
+        correlation_id: Optional[str] = None,
+        failure_telemetry: Optional[Mapping[str, Any]] = None,
+    ):
         value = super().__new__(cls, detail)
         value.correlation_id = correlation_id
+        value.failure_telemetry = sanitize_failure_telemetry(failure_telemetry)
         return value
 
 
@@ -594,6 +613,7 @@ def correlated_error(
     level: int = logging.ERROR,
     *,
     crash_telemetry: Optional[Mapping[str, Any]] = None,
+    failure_telemetry: Optional[Mapping[str, Any]] = None,
     target_url: Optional[str] = None,
 ) -> CorrelatedError:
     """Stamp a client-safe message with the correlation id its full text is logged under.
@@ -605,7 +625,9 @@ def correlated_error(
     cid = uuid.uuid4().hex[:12]
     clean_crash = sanitize_renderer_crash_telemetry(crash_telemetry)
     crash_fields = format_renderer_crash_fields(clean_crash)
-    log_context = f"{context} {' '.join(crash_fields)}" if crash_fields else context
+    failure_fields = format_failure_telemetry_fields(failure_telemetry, include_reason=True)
+    context_parts = [context, *failure_fields, *crash_fields]
+    log_context = " ".join(part for part in context_parts if part)
     safe_url = sanitize_log_url(target_url) if target_url else None
     log_extra = None
     if clean_crash is not None:
@@ -623,6 +645,7 @@ def correlated_error(
         ):
             if key in clean_crash:
                 log_extra[key] = clean_crash[key]
+    clean_failure = sanitize_failure_telemetry(failure_telemetry)
     with renderer_crash_sentry_scope(
         clean_crash, correlation_id=cid, target_url=safe_url,
     ):
@@ -635,17 +658,34 @@ def correlated_error(
             exc_info=detail if isinstance(detail, BaseException) else False,
             extra=log_extra,
         )
-    return CorrelatedError(f"{public} (correlation_id={cid})", cid)
+    return CorrelatedError(f"{public} (correlation_id={cid})", cid, clean_failure)
 
 
 _KNOWN_NAVIGATION_CODES = frozenset({
     "ERR_ABORTED", "ERR_ADDRESS_UNREACHABLE", "ERR_CERT_AUTHORITY_INVALID",
-    "ERR_CERT_COMMON_NAME_INVALID", "ERR_CERT_DATE_INVALID", "ERR_CONNECTION_CLOSED",
-    "ERR_CONNECTION_REFUSED", "ERR_CONNECTION_RESET", "ERR_CONNECTION_TIMED_OUT",
-    "ERR_EMPTY_RESPONSE", "ERR_FAILED", "ERR_HTTP2_PROTOCOL_ERROR",
-    "ERR_INTERNET_DISCONNECTED", "ERR_NAME_NOT_RESOLVED", "ERR_SSL_PROTOCOL_ERROR",
-    "ERR_TOO_MANY_REDIRECTS", "ERR_TUNNEL_CONNECTION_FAILED",
+    "ERR_CERT_COMMON_NAME_INVALID", "ERR_CERT_DATE_INVALID", "ERR_CERT_REVOKED",
+    "ERR_CONNECTION_ABORTED", "ERR_CONNECTION_CLOSED", "ERR_CONNECTION_REFUSED",
+    "ERR_CONNECTION_RESET", "ERR_CONNECTION_TIMED_OUT", "ERR_EMPTY_RESPONSE",
+    "ERR_FAILED", "ERR_HTTP2_PROTOCOL_ERROR", "ERR_INTERNET_DISCONNECTED",
+    "ERR_NAME_NOT_RESOLVED", "ERR_NAME_RESOLUTION_FAILED",
+    "ERR_PROXY_CONNECTION_FAILED", "ERR_SSL_PROTOCOL_ERROR",
+    "ERR_SSL_UNRECOGNIZED_NAME_ALERT", "ERR_SSL_VERSION_OR_CIPHER_MISMATCH",
+    "ERR_TIMED_OUT", "ERR_TOO_MANY_REDIRECTS", "ERR_TUNNEL_CONNECTION_FAILED",
+    "ERR_UNEXPECTED_PROXY_AUTH",
 })
+_VALID_FAILURE_HOPS = frozenset({
+    "target", "egress_proxy", "upstream_proxy", "dns", "egress_policy",
+    "robots", "renderer", "browser_pool", "archive_cache", "llm_filter",
+    "redis", "worker", "server",
+})
+_VALID_FAILURE_PHASES = frozenset({
+    "validate_destination", "resolve", "prefetch", "admit_page", "robots_check",
+    "proxy_connect", "connect", "tls", "navigation", "body_wait", "wait_for",
+    "js_eval", "dom_processing", "html_capture", "export", "markdown_filter",
+    "result_store", "claim", "queue", "retry", "shutdown",
+})
+_VALID_PROXY_ROUTES = frozenset({"egress_proxy", "upstream_proxy", "direct"})
+_SAFE_REASON_TOKEN = re.compile(r"^[a-z0-9_]{1,64}$")
 # Each shape is anchored at the start: the public detail and the library's own
 # lines begin with these prefixes, while upstream text and echoed URLs never do.
 RETRY_BUDGET_EXHAUSTED = "retry_budget_exhausted"
@@ -663,12 +703,454 @@ _FAILURE_REASON_PATTERNS = (
     (_RENDERER_RESOURCE_OUTCOME, lambda _m: "renderer_resource_limit"),
     (re.compile(rf"Crawl failed: {DESTINATION_REFUSED}"),
      lambda _m: DESTINATION_REFUSED),
+    (re.compile(r"Destination host is blocked|URL blocked"),
+     lambda _m: DESTINATION_REFUSED),
+    (re.compile(r"Archive prefetch exhausted|archive_budget_spent:"), lambda _m: "archive_budget_spent"),
+    (re.compile(r"Cannot resolve URL host"), lambda _m: "dns_unresolved"),
+    (re.compile(r"Temporary DNS resolution failure|TargetResolutionUnavailable"),
+     lambda _m: "dns_unavailable"),
+    (re.compile(r"LLM markdown filter returned no content"), lambda _m: "llm_filter_empty"),
+    (re.compile(r"Empty HTML returned"), lambda _m: "empty_response"),
+    (re.compile(r"Too many LLM requests|LlmCapacityBusy"), lambda _m: "llm_capacity_busy"),
+    (re.compile(r"No browser capacity|BrowserCapacityError"), lambda _m: "browser_capacity"),
+    (re.compile(r"Target page crashed|RendererCrashError"), lambda _m: "renderer_crash"),
+    (re.compile(r"Redis memory capacity reached"), lambda _m: "redis_memory_full"),
+    (re.compile(r"Redis temporarily unavailable"), lambda _m: "redis_unavailable"),
+    (re.compile(r"html_too_large"), lambda _m: "html_too_large"),
+    (re.compile(r"(?:Robots policy|robots\.txt).*unavailable", re.IGNORECASE),
+     lambda _m: "robots_unavailable"),
+    (re.compile(r"Robots policy.*(?:blocked|disallowed|refused)|Publisher policy", re.IGNORECASE),
+     lambda _m: "robots_refused"),
     (re.compile(r"Blocked by anti-bot protection"), lambda _m: "anti_bot"),
     (re.compile(r"Every crawled URL failed"), lambda _m: "all_urls_failed"),
     (re.compile(r"Crawl job exhausted its retry budget"), lambda _m: RETRY_BUDGET_EXHAUSTED),
     (re.compile(r"result_too_large"), lambda _m: "result_too_large"),
     (re.compile(r"Durable crawl job payload is missing"), lambda _m: "payload_missing"),
 )
+_REASON_DEFAULT_HOP_PHASE: dict[str, tuple[str, str]] = {
+    "err_unexpected_proxy_auth": ("upstream_proxy", "proxy_connect"),
+    "err_proxy_connection_failed": ("upstream_proxy", "proxy_connect"),
+    "err_name_not_resolved": ("dns", "resolve"),
+    "err_name_resolution_failed": ("dns", "resolve"),
+    "dns_unresolved": ("dns", "resolve"),
+    "dns_unavailable": ("dns", "resolve"),
+    "err_connection_refused": ("target", "connect"),
+    "err_address_unreachable": ("target", "connect"),
+    "err_connection_timed_out": ("target", "connect"),
+    "err_tunnel_connection_failed": ("egress_proxy", "connect"),
+    "err_cert_authority_invalid": ("target", "tls"),
+    "err_cert_common_name_invalid": ("target", "tls"),
+    "err_cert_date_invalid": ("target", "tls"),
+    "err_cert_revoked": ("target", "tls"),
+    "err_ssl_protocol_error": ("target", "tls"),
+    "err_ssl_unrecognized_name_alert": ("target", "tls"),
+    "err_ssl_version_or_cipher_mismatch": ("target", "tls"),
+    "err_connection_closed": ("target", "navigation"),
+    "err_connection_reset": ("target", "navigation"),
+    "err_connection_aborted": ("target", "navigation"),
+    "err_empty_response": ("target", "navigation"),
+    "err_http2_protocol_error": ("target", "navigation"),
+    "err_too_many_redirects": ("target", "navigation"),
+    "err_aborted": ("target", "navigation"),
+    "err_failed": ("target", "navigation"),
+    "err_timed_out": ("target", "navigation"),
+    "navigation_timeout": ("target", "navigation"),
+    "navigation_error_other": ("target", "navigation"),
+    "page_timeout": ("target", "navigation"),
+    "time_limit": ("target", "navigation"),
+    DESTINATION_REFUSED: ("egress_policy", "validate_destination"),
+    "robots_refused": ("robots", "robots_check"),
+    "robots_unavailable": ("robots", "robots_check"),
+    "robots_policy_refused": ("robots", "robots_check"),
+    "anti_bot": ("target", "html_capture"),
+    "empty_response": ("target", "html_capture"),
+    "target_http_error": ("target", "html_capture"),
+    "html_too_large": ("target", "html_capture"),
+    "renderer_crash": ("renderer", "navigation"),
+    "renderer_resource_limit": ("renderer", "navigation"),
+    "browser_drained": ("renderer", "navigation"),
+    "browser_capacity": ("browser_pool", "admit_page"),
+    "archive_budget_spent": ("archive_cache", "prefetch"),
+    "llm_filter_empty": ("llm_filter", "markdown_filter"),
+    "llm_capacity_busy": ("llm_filter", "markdown_filter"),
+    "result_too_large": ("redis", "result_store"),
+    "payload_missing": ("redis", "claim"),
+    "redis_unavailable": ("redis", "queue"),
+    "redis_memory_full": ("redis", "queue"),
+    RETRY_BUDGET_EXHAUSTED: ("worker", "retry"),
+    "all_urls_failed": ("worker", "html_capture"),
+}
+_GENERIC_FAILURE_REASONS = frozenset({"unknown", "unclassified", "withheld_server_fault", "all_urls_failed"})
+_SPECIFIC_BROWSER_PHASES = frozenset({
+    "admit_page", "robots_check", "body_wait", "wait_for", "js_eval",
+    "dom_processing", "html_capture", "export",
+})
+_DIAL_PHASES = frozenset({"validate_destination", "resolve", "proxy_connect", "connect"})
+
+
+def sanitize_failure_telemetry(
+    raw: Optional[Mapping[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Keep only closed-vocabulary hop/phase/proxy fields; drop URLs, paths, and text."""
+    if not isinstance(raw, Mapping):
+        return None
+    cleaned: Dict[str, Any] = {}
+    reason = raw.get("reason")
+    if isinstance(reason, str) and _SAFE_REASON_TOKEN.match(reason):
+        cleaned["reason"] = reason
+    hop = raw.get("hop")
+    if isinstance(hop, str) and hop in _VALID_FAILURE_HOPS:
+        cleaned["hop"] = hop
+    phase = raw.get("phase")
+    if isinstance(phase, str) and phase in _VALID_FAILURE_PHASES:
+        cleaned["phase"] = phase
+    proxy_route = raw.get("proxy_route")
+    if isinstance(proxy_route, str) and proxy_route in _VALID_PROXY_ROUTES:
+        cleaned["proxy_route"] = proxy_route
+    connect_status = raw.get("proxy_connect_status")
+    if (
+        isinstance(connect_status, int)
+        and not isinstance(connect_status, bool)
+        and 100 <= connect_status <= 599
+    ):
+        cleaned["proxy_connect_status"] = connect_status
+    redirect_hops = raw.get("redirect_hops")
+    if (
+        isinstance(redirect_hops, int)
+        and not isinstance(redirect_hops, bool)
+        and 1 <= redirect_hops <= 100
+    ):
+        cleaned["redirect_hops"] = redirect_hops
+    return cleaned or None
+
+
+def format_failure_telemetry_fields(
+    telemetry: Optional[Mapping[str, Any]],
+    *,
+    include_reason: bool = False,
+) -> list[str]:
+    """Structured key=value tokens for md_terminal and job_terminal log attribution."""
+    clean = sanitize_failure_telemetry(telemetry)
+    if clean is None:
+        return []
+    fields_out: list[str] = []
+    if include_reason and "reason" in clean:
+        fields_out.append(f"reason={clean['reason']}")
+    for key in ("hop", "phase", "proxy_route", "proxy_connect_status", "redirect_hops"):
+        if key in clean:
+            fields_out.append(f"{key}={clean[key]}")
+    return fields_out
+
+
+def _reason_from_exception(error: Optional[BaseException]) -> Optional[str]:
+    if error is None:
+        return None
+    if isinstance(error, ResultTooLarge):
+        return "result_too_large"
+    if isinstance(error, TargetResolutionUnavailable):
+        return "dns_unavailable"
+    if isinstance(error, TargetUnresolvable):
+        return "dns_unresolved"
+    if isinstance(error, DestinationRefusedError):
+        return DESTINATION_REFUSED
+    if isinstance(error, RobotsPolicyRefusal):
+        if error.status_code == 503:
+            return "robots_unavailable"
+        if error.status_code == 403:
+            return "robots_refused"
+        return "robots_policy_refused"
+    if isinstance(error, RedisOutOfMemoryError):
+        return "redis_memory_full"
+    if isinstance(error, RedisError):
+        return "redis_unavailable"
+    if isinstance(error, TimeoutError):
+        return "page_timeout"
+    exc_name = type(error).__name__
+    if exc_name == "ArchiveBudgetSpent":
+        return "archive_budget_spent"
+    if exc_name == "BrowserCapacityError":
+        return "browser_capacity"
+    if exc_name == "LlmCapacityBusy":
+        return "llm_capacity_busy"
+    if exc_name == "RendererResourceLimitError":
+        return "renderer_resource_limit"
+    if exc_name == "RendererCrashError":
+        return "renderer_crash"
+    return None
+
+
+def _proxy_telemetry_applicable(
+    message: str,
+    raw_ft: Optional[Mapping[str, Any]],
+    error: Optional[BaseException],
+) -> bool:
+    if raw_ft and (raw_ft.get("failed_request_url") or raw_ft.get("requestfailed_error")):
+        return True
+    if _NAVIGATION_ERROR_CODE.search(message) is not None:
+        return True
+    if "URL blocked" in message or DESTINATION_REFUSED in message:
+        return True
+    if isinstance(error, (ConnectionError, TargetResolutionUnavailable, TargetUnresolvable, DestinationRefusedError)):
+        return True
+    return False
+
+
+def resolve_failure_telemetry(
+    *,
+    raw_message: Optional[str] = None,
+    detail: object = None,
+    status_code: int = 502,
+    url: Optional[str] = None,
+    redirected_url: Optional[str] = None,
+    failure_telemetry: Optional[Mapping[str, Any]] = None,
+    crash_telemetry: Optional[Mapping[str, Any]] = None,
+    error: Optional[BaseException] = None,
+    override_reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Resolve one canonical, sanitized failure telemetry dict from producer signals."""
+    raw_ft = dict(failure_telemetry) if isinstance(failure_telemetry, Mapping) else {}
+    raw_msg = (raw_message or (str(detail) if detail is not None else "") or "").strip()
+    nav_match = _NAVIGATION_ERROR_CODE.search(raw_msg)
+    nav_url = nav_match.group(2) if nav_match else None
+
+    failed_req_url = raw_ft.get("failed_request_url") if isinstance(raw_ft.get("failed_request_url"), str) else None
+    failing_url = failed_req_url or nav_url or redirected_url or url
+
+    proxy_tel: Optional[Dict[str, Any]] = None
+    if _proxy_telemetry_applicable(raw_msg, raw_ft, error):
+        seen_candidates: set[str] = set()
+        for candidate in (failed_req_url, nav_url, redirected_url, url):
+            if isinstance(candidate, str) and candidate and candidate not in seen_candidates:
+                seen_candidates.add(candidate)
+                matched = tunnel_failure_telemetry(candidate)
+                if matched:
+                    proxy_tel = matched
+                    break
+
+    clean_crash = sanitize_renderer_crash_telemetry(crash_telemetry)
+    clean_input_ft = sanitize_failure_telemetry(raw_ft) or {}
+
+    resolved_reason: Optional[str] = clean_input_ft.get("reason")
+    if proxy_tel and proxy_tel.get("reason"):
+        if not resolved_reason or resolved_reason in _GENERIC_FAILURE_REASONS or resolved_reason == "err_tunnel_connection_failed":
+            resolved_reason = proxy_tel["reason"]
+    if not resolved_reason:
+        resolved_reason = _reason_from_exception(error)
+    if not resolved_reason and clean_crash is not None:
+        resolved_reason = (
+            "renderer_resource_limit" if "watchdog_kill_reason" in clean_crash else "renderer_crash"
+        )
+    if not resolved_reason and raw_ft.get("phase") == "html_capture":
+        target_status = raw_ft.get("status_code")
+        if isinstance(target_status, int) and not isinstance(target_status, bool):
+            if target_status in (403, 429):
+                resolved_reason = "anti_bot"
+            elif target_status >= 400:
+                resolved_reason = "target_http_error"
+            else:
+                resolved_reason = "empty_response"
+    if not resolved_reason:
+        public = public_error_detail(raw_msg, failing_url=failing_url) if raw_msg else ""
+        candidate_text = detail if (detail is not None and not raw_msg) else (public or raw_msg)
+        resolved_reason = failure_reason(candidate_text, status_code)
+    if resolved_reason in _GENERIC_FAILURE_REASONS and isinstance(raw_ft.get("requestfailed_error"), str):
+        req_fail_reason = failure_reason(f"Page.goto: {raw_ft['requestfailed_error']}", status_code)
+        if req_fail_reason not in _GENERIC_FAILURE_REASONS:
+            resolved_reason = req_fail_reason
+    if status_code == 504 and resolved_reason in ("unknown", "unclassified", "time_limit"):
+        input_phase = clean_input_ft.get("phase")
+        resolved_reason = "page_timeout" if input_phase in _SPECIFIC_BROWSER_PHASES else "time_limit"
+
+    underlying_reason = resolved_reason
+    final_reason = override_reason or resolved_reason
+
+    default_hop, default_phase = _REASON_DEFAULT_HOP_PHASE.get(
+        underlying_reason,
+        _REASON_DEFAULT_HOP_PHASE.get(final_reason, (None, None)),
+    )
+    resolved_hop = clean_input_ft.get("hop")
+    if proxy_tel and proxy_tel.get("hop") and (not resolved_hop or resolved_hop == "target" and proxy_tel["hop"] in ("upstream_proxy", "dns", "egress_policy")):
+        resolved_hop = proxy_tel["hop"]
+    if not resolved_hop:
+        resolved_hop = default_hop
+
+    input_phase = clean_input_ft.get("phase")
+    proxy_phase = proxy_tel.get("phase") if proxy_tel else None
+    if proxy_phase in _DIAL_PHASES and (not input_phase or input_phase == "navigation"):
+        resolved_phase = proxy_phase
+    elif input_phase in _SPECIFIC_BROWSER_PHASES or (input_phase and input_phase != "navigation"):
+        resolved_phase = input_phase
+    elif proxy_phase:
+        resolved_phase = proxy_phase
+    else:
+        resolved_phase = input_phase or default_phase
+
+    out: Dict[str, Any] = {}
+    if final_reason and final_reason not in ("unknown", "unclassified"):
+        out["reason"] = final_reason
+    elif override_reason:
+        out["reason"] = override_reason
+    if resolved_hop:
+        out["hop"] = resolved_hop
+    if resolved_phase:
+        out["phase"] = resolved_phase
+    proxy_route = clean_input_ft.get("proxy_route") or (proxy_tel.get("proxy_route") if proxy_tel else None)
+    if proxy_route:
+        out["proxy_route"] = proxy_route
+    connect_status = clean_input_ft.get("proxy_connect_status") or (
+        proxy_tel.get("proxy_connect_status") if proxy_tel else None
+    )
+    if connect_status is not None:
+        out["proxy_connect_status"] = connect_status
+    if "redirect_hops" in clean_input_ft:
+        out["redirect_hops"] = clean_input_ft["redirect_hops"]
+    return sanitize_failure_telemetry(out) or {}
+
+
+def resolve_job_result_telemetry(
+    crawl_result: Mapping[str, Any],
+    *,
+    error: Optional[str] = None,
+    override_reason: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Derive sanitized failure telemetry for a failed crawl-job result without leaking URLs."""
+    results = crawl_result.get("results") if isinstance(crawl_result, Mapping) else None
+    failed_entry: Any = None
+    if isinstance(results, list):
+        for entry in results:
+            if isinstance(entry, Mapping):
+                if entry.get("success") is False:
+                    failed_entry = entry
+                    break
+            elif getattr(entry, "success", None) is False:
+                failed_entry = entry
+                break
+        if failed_entry is None and results:
+            failed_entry = results[0]
+
+    def _get(obj: Any, attr: str) -> Any:
+        return obj.get(attr) if isinstance(obj, Mapping) else getattr(obj, attr, None)
+
+    container_ft = getattr(crawl_result, "failure_telemetry", None) or (
+        crawl_result.get("failure_telemetry") if isinstance(crawl_result, Mapping) else None
+    )
+    entry_ft = _get(failed_entry, "failure_telemetry") if failed_entry is not None else None
+    merged_ft: Dict[str, Any] = {}
+    if isinstance(container_ft, Mapping):
+        merged_ft.update(container_ft)
+    if isinstance(entry_ft, Mapping):
+        merged_ft.update(entry_ft)
+
+    entry_msg = _get(failed_entry, "error_message") if failed_entry is not None else None
+    entry_status = _get(failed_entry, "status_code") if failed_entry is not None else None
+    telemetry = resolve_failure_telemetry(
+        raw_message=entry_msg or error,
+        detail=error,
+        status_code=entry_status if isinstance(entry_status, int) else 502,
+        url=_get(failed_entry, "url") if failed_entry is not None else None,
+        redirected_url=_get(failed_entry, "redirected_url") if failed_entry is not None else None,
+        failure_telemetry=merged_ft,
+        crash_telemetry=_get(failed_entry, "renderer_crash_telemetry") if failed_entry is not None else None,
+        override_reason=override_reason,
+    )
+    resolved_reason = telemetry.get("reason")
+    if error == "Every crawled URL failed" and (not resolved_reason or resolved_reason in _GENERIC_FAILURE_REASONS):
+        telemetry["reason"] = "all_urls_failed"
+        telemetry.setdefault("hop", "worker")
+        telemetry.setdefault("phase", "html_capture")
+    return sanitize_failure_telemetry(telemetry) or {}
+
+
+def resolve_job_exception_telemetry(
+    error: BaseException,
+    *,
+    is_last_attempt: bool = False,
+    retryable: bool = False,
+) -> Dict[str, Any]:
+    """Derive sanitized failure telemetry for an exception raised in a crawl job worker."""
+    detail = getattr(error, "detail", None)
+    status_code = getattr(error, "status_code", None)
+    err_ft = getattr(error, "failure_telemetry", None)
+    err_crash = getattr(error, "telemetry", None)
+    if hasattr(err_crash, "to_dict"):
+        err_crash = err_crash.to_dict()
+    override = RETRY_BUDGET_EXHAUSTED if (is_last_attempt and retryable) else None
+    return resolve_failure_telemetry(
+        raw_message=str(detail) if detail is not None else str(error),
+        detail=detail if detail is not None else str(error),
+        status_code=status_code if isinstance(status_code, int) else 500,
+        failure_telemetry=err_ft if isinstance(err_ft, Mapping) else None,
+        crash_telemetry=err_crash if isinstance(err_crash, Mapping) else None,
+        error=error,
+        override_reason=override,
+    )
+
+
+def resolve_complete_telemetry(
+    *,
+    result: Any = None,
+    error: Optional[str] = None,
+    reason: Optional[str] = None,
+    crash_telemetry: Optional[Mapping[str, Any]] = None,
+    failure_telemetry: Optional[Mapping[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Resolve sanitized job_terminal telemetry from CrawlJobQueue.complete() inputs."""
+    if isinstance(failure_telemetry, Mapping):
+        return resolve_failure_telemetry(
+            raw_message=error,
+            detail=error,
+            failure_telemetry=failure_telemetry,
+            crash_telemetry=crash_telemetry,
+            override_reason=reason,
+        )
+    if isinstance(result, Mapping):
+        return resolve_job_result_telemetry(result, error=error, override_reason=reason)
+    err_ft = getattr(error, "failure_telemetry", None)
+    return resolve_failure_telemetry(
+        raw_message=error,
+        detail=error,
+        status_code=500,
+        failure_telemetry=err_ft if isinstance(err_ft, Mapping) else None,
+        crash_telemetry=crash_telemetry,
+        override_reason=reason,
+    )
+
+
+def worker_exception_outcome(
+    error: BaseException,
+    task_id: str,
+    attempt_number: int,
+    max_attempts: int,
+) -> tuple[CorrelatedError, bool, bool]:
+    """Classify and format a CrawlJobWorker attempt exception cleanly."""
+    terminal_input = isinstance(error, HTTPException) and error.status_code in {400, 422}
+    is_terminal = terminal_input or attempt_number >= max_attempts
+    exc_telemetry = (
+        resolve_job_exception_telemetry(
+            error,
+            is_last_attempt=is_terminal and not terminal_input,
+            retryable=not terminal_input,
+        )
+        if is_terminal
+        else None
+    )
+    if isinstance(error, HTTPException) and error.status_code < 500:
+        return (
+            CorrelatedError(str(error.detail), failure_telemetry=exc_telemetry),
+            terminal_input,
+            is_terminal,
+        )
+    upstream = isinstance(error, TargetResolutionUnavailable) or (
+        isinstance(error, HTTPException) and error.status_code in {502, 503, 504}
+    )
+    message = correlated_error(
+        "Crawl job failed",
+        error,
+        f"crawl job={task_id}",
+        logging.WARNING if upstream else logging.ERROR,
+        failure_telemetry=exc_telemetry,
+    )
+    return message, terminal_input, is_terminal
 
 
 def failure_reason(detail: object, status_code: int) -> str:
@@ -695,6 +1177,7 @@ def public_crawl_error(
     url: Optional[str] = None,
     *,
     crash_telemetry: Optional[Mapping[str, Any]] = None,
+    failure_telemetry: Optional[Mapping[str, Any]] = None,
 ) -> CorrelatedError:
     """Client-safe form of a failed result's error_message.
 
@@ -704,17 +1187,32 @@ def public_crawl_error(
     merely capped, and an empty message all leave the log alone.
     """
     message = (raw or "").strip()
-    public = public_error_detail(raw)
+    failing_url = (
+        failure_telemetry.get("failed_request_url")
+        if isinstance(failure_telemetry, Mapping)
+        else None
+    )
+    public = public_error_detail(
+        raw,
+        failing_url=failing_url if isinstance(failing_url, str) and failing_url else url,
+    )
     safe_url = sanitize_log_url(url)
     clean_crash = sanitize_renderer_crash_telemetry(crash_telemetry)
+    clean_failure = resolve_failure_telemetry(
+        raw_message=raw,
+        url=url,
+        failure_telemetry=failure_telemetry,
+        crash_telemetry=clean_crash,
+    )
     if _RENDERER_RESOURCE_OUTCOME.fullmatch(message):
         return correlated_error(
             public, raw, f"crawl failure url={safe_url}", logging.WARNING,
             crash_telemetry=clean_crash,
+            failure_telemetry=clean_failure,
             target_url=safe_url if url else None,
         )
     if not message or (public == message[:500] and clean_crash is None):
-        return CorrelatedError(public)
+        return CorrelatedError(public, failure_telemetry=clean_failure)
     # A recovered Chromium code or goto timeout means the target site failed, so
     # it stays below the ERROR level that Sentry reports. A bare "Crawl failed"
     # withheld a traceback or container path: a server-side fault.
@@ -723,6 +1221,7 @@ def public_crawl_error(
     return correlated_error(
         public, raw, f"crawl failure url={safe_url}", level,
         crash_telemetry=clean_crash,
+        failure_telemetry=clean_failure,
         target_url=safe_url if url else None,
     )
 

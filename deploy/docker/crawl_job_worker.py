@@ -22,14 +22,14 @@ from crawl_job_queue import (
 from crawler_pool import close_all, janitor, use_worker_admission_wait
 from egress_broker import TargetResolutionUnavailable
 from egress_proxy import start_pinning_proxy, stop_pinning_proxy
-from fastapi import HTTPException, status
+from fastapi import HTTPException
 from redis import asyncio as aioredis
 from redis.exceptions import AuthenticationError as RedisAuthenticationError
 from redis.exceptions import AuthorizationError as RedisAuthorizationError
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 from redis_config import RESILIENT_CLIENT_KWARGS, build_redis_url
-from utils import RETRY_BUDGET_EXHAUSTED, correlated_error, load_config, setup_logging
+from utils import RETRY_BUDGET_EXHAUSTED, load_config, setup_logging, worker_exception_outcome
 from webhook import WebhookDeliveryService
 
 logger = logging.getLogger(__name__)
@@ -360,30 +360,10 @@ class CrawlJobWorker:
             # reach the task hash /crawl/job/{id} returns and the webhook. A
             # deliberate 4xx detail is already client-facing; a 5xx detail and
             # a bare exception (which routinely names container paths) are not.
-            if isinstance(error, HTTPException) and error.status_code < 500:
-                error_message = str(error.detail)
-            else:
-                # 502/503/504 are a failed target, a busy server, or a crawl
-                # deadline; a server-side fault behind a 502 was already logged
-                # at ERROR by public_crawl_error.
-                upstream = isinstance(error, TargetResolutionUnavailable) or (
-                    isinstance(error, HTTPException) and error.status_code in {
-                        status.HTTP_502_BAD_GATEWAY,
-                        status.HTTP_503_SERVICE_UNAVAILABLE,
-                        status.HTTP_504_GATEWAY_TIMEOUT,
-                    }
-                )
-                error_message = correlated_error(
-                    "Crawl job failed",
-                    error,
-                    f"crawl job={entry.task_id}",
-                    logging.WARNING if upstream else logging.ERROR,
-                )
-            terminal_input = isinstance(error, HTTPException) and error.status_code in {
-                status.HTTP_400_BAD_REQUEST,
-                status.HTTP_422_UNPROCESSABLE_CONTENT,
-            }
-            if terminal_input or attempt.number >= self.queue.settings.max_attempts:
+            error_message, terminal_input, is_terminal = worker_exception_outcome(
+                error, entry.task_id, attempt.number, self.queue.settings.max_attempts
+            )
+            if is_terminal:
                 spent = {} if terminal_input else {"reason": RETRY_BUDGET_EXHAUSTED}
                 return await self.queue.complete(entry, payload, attempt, error=error_message, **spent)
             else:

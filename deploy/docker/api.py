@@ -44,6 +44,7 @@ from utils import (
     public_error_detail,
     correlated_error,
     public_crawl_error,
+    resolve_failure_telemetry,
     validate_llm_provider,
     validate_url_destination,
     validate_webhook_url,
@@ -506,6 +507,10 @@ class MarkdownFailure(HTTPException):
         self.code = getattr(error, "code", None)
         self.correlation_id = error.detail.correlation_id if isinstance(error.detail, CorrelatedError) else None
         self.result = result
+        self.failure_telemetry = (
+            getattr(error, "failure_telemetry", None)
+            or getattr(result, "failure_telemetry", None)
+        )
         original_bytes = result.html_original_bytes
         if result.html_truncated and original_bytes is not None:
             self.headers = {**(self.headers or {}), "X-Crawl4ai-Html-Truncated": str(original_bytes)}
@@ -521,32 +526,57 @@ class CrawlResponse(dict):
         crash_telemetry: Optional[Dict[str, Any]] = None,
         correlation_id: Optional[str] = None,
         robots_refusal: Optional[CrawlResult] = None,
+        failure_telemetry: Optional[Dict[str, Any]] = None,
     ):
         super().__init__(data)
         self.crash_telemetry = crash_telemetry
         self.correlation_id = correlation_id
         self.robots_refusal = robots_refusal
+        self.failure_telemetry = failure_telemetry
 
 
 def _raise_for_crawl_failure(result, *, url: Optional[str] = None, correlate_error: bool = False):
     if not result.success:
+        failure_telemetry = getattr(result, "failure_telemetry", None)
+        crash_telemetry = getattr(result, "renderer_crash_telemetry", None)
+        resolved_ft = resolve_failure_telemetry(
+            raw_message=result.error_message,
+            status_code=getattr(result, "status_code", None) or 502,
+            url=url or getattr(result, "url", None),
+            redirected_url=getattr(result, "redirected_url", None),
+            failure_telemetry=failure_telemetry,
+            crash_telemetry=crash_telemetry,
+        )
         if getattr(result, "robots_policy_refused", False):
-            raise HTTPException(
+            exc = HTTPException(
                 status_code=result.status_code,
                 detail=result.error_message,
                 headers=result.response_headers,
             )
-        crash_telemetry = getattr(result, "renderer_crash_telemetry", None)
+            exc.failure_telemetry = resolved_ft  # type: ignore[attr-defined]
+            raise exc
+        failing_url = (
+            (failure_telemetry or {}).get("failed_request_url")
+            if isinstance(failure_telemetry, dict)
+            else None
+        ) or getattr(result, "redirected_url", None) or url or getattr(result, "url", None)
         detail = (
             public_crawl_error(
-                result.error_message, url, crash_telemetry=crash_telemetry
+                result.error_message,
+                url,
+                crash_telemetry=crash_telemetry,
+                failure_telemetry=failure_telemetry,
             )
             if correlate_error
-            else public_error_detail(result.error_message)
+            else public_error_detail(result.error_message, failing_url=failing_url)
         )
-        if public_error_detail(result.error_message) == f"Crawl failed: {DESTINATION_REFUSED}":
-            raise DestinationRefusedError(detail)
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
+        if public_error_detail(result.error_message, failing_url=failing_url) == f"Crawl failed: {DESTINATION_REFUSED}":
+            exc = DestinationRefusedError(detail)
+            exc.failure_telemetry = resolved_ft  # type: ignore[attr-defined]
+            raise exc
+        exc = HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=detail)
+        exc.failure_telemetry = resolved_ft  # type: ignore[attr-defined]
+        raise exc
 
 
 # --- Helper to get memory ---
@@ -1157,10 +1187,16 @@ async def handle_markdown_request(
                 response.choices[0].message.content or "",
             )["content"]
             if not markdown:
-                raise HTTPException(
+                empty_err = HTTPException(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail="LLM markdown filter returned no content",
                 )
+                empty_err.failure_telemetry = {  # type: ignore[attr-defined]
+                    "reason": "llm_filter_empty",
+                    "hop": "llm_filter",
+                    "phase": "markdown_filter",
+                }
+                raise empty_err
             return markdown, result
 
         return (
@@ -1173,13 +1209,28 @@ async def handle_markdown_request(
     except TargetResolutionUnavailable:
         raise
     except Exception as error:
+        orig_ft = getattr(error, "failure_telemetry", None)
         if isinstance(error, asyncio.TimeoutError):
+            timeout_ft = orig_ft if isinstance(orig_ft, dict) else resolve_failure_telemetry(
+                raw_message=str(error),
+                status_code=504,
+                error=error,
+            )
+            timeout_ft.setdefault("reason", "page_timeout")
             error = HTTPException(status_code=504, detail="Crawl exceeded the time limit")
+            error.failure_telemetry = timeout_ft  # type: ignore[attr-defined]
         elif isinstance(error, LLMProviderNotAllowed):
             error = HTTPException(status_code=400, detail=str(error))
         elif not isinstance(error, HTTPException):
             logger.error("Markdown error: %s", error, exc_info=True)
-            error = HTTPException(status_code=500, detail=str(error))
+            resolved_ft = orig_ft if isinstance(orig_ft, dict) else resolve_failure_telemetry(
+                raw_message=str(error),
+                status_code=500,
+                error=error,
+            )
+            wrapped = HTTPException(status_code=500, detail=str(error))
+            wrapped.failure_telemetry = resolved_ft  # type: ignore[attr-defined]
+            error = wrapped
         if result is None:
             raise error
         raise MarkdownFailure(error, result) from error
@@ -1764,6 +1815,8 @@ async def handle_crawl_request(
         first_error = None
         first_crash_telemetry = None
         first_crash_correlation_id = None
+        first_failure_telemetry = None
+        first_failure_correlation_id = None
         robots_refusal = None
         for idx, result in enumerate(results):
             try:
@@ -1771,6 +1824,7 @@ async def handle_crawl_request(
                 if len(urls) == 1 and isinstance(result, CrawlResult) and result.robots_policy_refused:
                     robots_refusal = result
                 crash_telemetry = getattr(result, "renderer_crash_telemetry", None)
+                failure_telemetry = getattr(result, "failure_telemetry", None)
                 # Check if result has model_dump method (is a proper CrawlResult)
                 if hasattr(result, 'model_dump'):
                     result_dict = await asyncio.to_thread(result.model_dump)
@@ -1799,18 +1853,31 @@ async def handle_crawl_request(
 
                 # Sanitize before projection so a caller-requested
                 # error_message field carries the client-safe text.
-                if result_dict.get("error_message"):
+                raw_error_message = result_dict.get("error_message")
+                if raw_error_message:
                     sanitized_error = public_crawl_error(
-                        result_dict["error_message"],
+                        raw_error_message,
                         result_dict.get("url"),
                         crash_telemetry=crash_telemetry,
+                        failure_telemetry=failure_telemetry,
                     )
                     result_dict["error_message"] = sanitized_error
+                    if first_failure_correlation_id is None:
+                        first_failure_correlation_id = getattr(sanitized_error, "correlation_id", None)
                     if crash_telemetry and first_crash_telemetry is None:
                         first_crash_telemetry = crash_telemetry
                         first_crash_correlation_id = getattr(sanitized_error, "correlation_id", None)
                 elif crash_telemetry and first_crash_telemetry is None:
                     first_crash_telemetry = crash_telemetry
+                if not result_dict.get("success") and first_failure_telemetry is None:
+                    first_failure_telemetry = resolve_failure_telemetry(
+                        raw_message=raw_error_message or getattr(result, "error_message", None),
+                        status_code=result_dict.get("status_code") or 502,
+                        url=result_dict.get("url"),
+                        redirected_url=result_dict.get("redirected_url"),
+                        failure_telemetry=failure_telemetry,
+                        crash_telemetry=crash_telemetry,
+                    )
                 # Read the per-URL verdict before projection: result_fields may
                 # omit "success", and the caller-visible aggregate below must
                 # not depend on what the caller asked to see.
@@ -1878,12 +1945,17 @@ async def handle_crawl_request(
         if hooks_config:
             response["hooks"] = hooks_status
 
-        if first_crash_telemetry is not None or robots_refusal is not None:
+        if (
+            first_crash_telemetry is not None
+            or robots_refusal is not None
+            or first_failure_telemetry is not None
+        ):
             return CrawlResponse(
                 response,
                 crash_telemetry=first_crash_telemetry,
-                correlation_id=first_crash_correlation_id,
+                correlation_id=first_crash_correlation_id or first_failure_correlation_id,
                 robots_refusal=robots_refusal,
+                failure_telemetry=first_failure_telemetry,
             )
         return response
 
@@ -1893,9 +1965,16 @@ async def handle_crawl_request(
         # error; the finally below records it on the monitor.
         raise HTTPException(status_code=400, detail=f"Rejected request: {e}")
 
-    except asyncio.TimeoutError:
+    except asyncio.TimeoutError as error:
         # Per-crawl wall-clock deadline exceeded.
-        raise HTTPException(status_code=504, detail="Crawl exceeded the time limit")
+        timeout_exc = HTTPException(status_code=504, detail="Crawl exceeded the time limit")
+        timeout_ft = getattr(error, "failure_telemetry", None)
+        timeout_exc.failure_telemetry = (  # type: ignore[attr-defined]
+            dict(timeout_ft)
+            if isinstance(timeout_ft, dict)
+            else {"reason": "page_timeout", "hop": "target", "phase": "navigation"}
+        )
+        raise timeout_exc
 
     except (HTTPException, TargetResolutionUnavailable):
         # Deliberate status (e.g. 400 SSRF "URL blocked") must pass through

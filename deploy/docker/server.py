@@ -98,6 +98,7 @@ from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipResponder, IdentityResponder
 from utils import (
+    format_failure_telemetry_fields,
     format_renderer_crash_fields,
     get_browser_extra_args,
     load_config,
@@ -693,6 +694,7 @@ def _log_markdown_terminal(
     correlation_id: str | None = None,
     reason: str | None = None,
     crash_telemetry=None,
+    failure_telemetry=None,
 ) -> None:
     fields = [
         "event=md_terminal",
@@ -709,6 +711,7 @@ def _log_markdown_terminal(
     if correlation_id:
         fields.append(f"correlation_id={correlation_id}")
     fields.extend(format_renderer_crash_fields(crash_telemetry))
+    fields.extend(format_failure_telemetry_fields(failure_telemetry, include_reason=False))
     logger.info(" ".join(fields))
 
 
@@ -723,13 +726,20 @@ def _correlation_field(
     """For a /md 5xx, the id its body and its md_terminal event share."""
     if request.scope["path"] != MARKDOWN_PATH or status_code < 500:
         return {}
-    crash_telemetry = getattr(getattr(exc, "result", None), "renderer_crash_telemetry", None)
+    result_obj = getattr(exc, "result", None)
+    crash_telemetry = getattr(result_obj, "renderer_crash_telemetry", None)
+    failure_telemetry = (
+        getattr(exc, "failure_telemetry", None)
+        or getattr(result_obj, "failure_telemetry", None)
+    )
     return {"correlation_id": note_failure(
         request.scope.setdefault("state", {}),
         correlation_id=getattr(exc, "correlation_id", None),
         detail=detail,
         status_code=status_code,
         crash_telemetry=crash_telemetry,
+        failure_telemetry=failure_telemetry,
+        error=exc,
     )}
 
 
@@ -839,7 +849,11 @@ async def _validation_exception_handler(request: Request, exc: RequestValidation
 
 @app.exception_handler(Exception)
 async def _unhandled_exception_handler(request: Request, exc: Exception):
-    cid = getattr(exc, "correlation_id", None) or uuid.uuid4().hex[:12]
+    cid = (
+        _correlation_field(request, exc, 500, None).get("correlation_id")
+        or getattr(exc, "correlation_id", None)
+        or uuid.uuid4().hex[:12]
+    )
     logger.exception("unhandled exception [cid=%s]", cid)
     return JSONResponse(
         {"error": "Internal server error", "correlation_id": cid},

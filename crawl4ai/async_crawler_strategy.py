@@ -125,6 +125,41 @@ RENDERER_KILL_CRASH_WINDOW_SECONDS = 10.0
 RENDERER_KILL_ATTRIBUTION_WINDOW_SECONDS = 2.0
 
 
+def _count_redirect_hops(request_obj: Any, *, max_hops: int = 32) -> int:
+    """Count main-frame redirect hops without trusting cyclic or unbounded mock chains."""
+    hops = 0
+    current = getattr(request_obj, "redirected_from", None)
+    seen: set[int] = set()
+    while current is not None:
+        ident = id(current)
+        if ident in seen or hops >= max_hops:
+            return 0
+        seen.add(ident)
+        hops += 1
+        current = getattr(current, "redirected_from", None)
+    return hops
+
+
+def _attach_failure_telemetry(
+    error: BaseException,
+    telemetry: Optional[Dict[str, Any]],
+    *,
+    status_code: Optional[int] = None,
+) -> None:
+    """Attach a shallow copy of failure telemetry to ``error`` without masking its type."""
+    if not telemetry:
+        return
+    if getattr(error, "failure_telemetry", None) is not None:
+        return
+    snapshot = dict(telemetry)
+    if status_code is not None and snapshot.get("status_code") is None:
+        snapshot["status_code"] = status_code
+    try:
+        error.failure_telemetry = snapshot  # type: ignore[attr-defined]
+    except (AttributeError, TypeError):
+        pass
+
+
 def _interrupted_step(error: BaseException) -> str:
     """Name the crawl step an expired page budget interrupted.
 
@@ -659,10 +694,14 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         # or iframe work. They all spend the same budget, starting at admission.
         seconds = config.page_timeout / 1000
         token = page_deadline.set(asyncio.get_running_loop().time() + seconds)
+        telemetry_state: Dict[str, Any] = {"hop": "target", "phase": "admit_page"}
         try:
             crawl = (
-                self._crawl_web_impl(url, config, robots_parser=robots_parser)
-                if robots_parser is not None else self._crawl_web_impl(url, config)
+                self._crawl_web_impl(
+                    url, config, robots_parser=robots_parser, telemetry_state=telemetry_state
+                )
+                if robots_parser is not None
+                else self._crawl_web_impl(url, config, telemetry_state=telemetry_state)
             )
             return await asyncio.wait_for(crawl, seconds)
         except asyncio.TimeoutError as error:
@@ -673,9 +712,9 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 tag="TIMEOUT",
                 params={"timeout": config.page_timeout, "step": _interrupted_step(error), "url": url},
             )
-            raise asyncio.TimeoutError(
-                f"Page timeout after {config.page_timeout}ms"
-            ) from error
+            timeout_error = asyncio.TimeoutError(f"Page timeout after {config.page_timeout}ms")
+            _attach_failure_telemetry(timeout_error, telemetry_state)
+            raise timeout_error from error
         finally:
             page_deadline.reset(token)
 
@@ -715,7 +754,12 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             pass
 
     async def _crawl_web_impl(
-        self, url: str, config: CrawlerRunConfig, *, robots_parser: RobotsParser | None = None
+        self,
+        url: str,
+        config: CrawlerRunConfig,
+        *,
+        robots_parser: RobotsParser | None = None,
+        telemetry_state: Optional[Dict[str, Any]] = None,
     ) -> AsyncCrawlResponse:
         """
         Internal method to crawl web URLs with the specified configuration.
@@ -736,6 +780,9 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         redirected_status_code = None
         document_response = None
         navigation_response = None
+        telemetry = telemetry_state if telemetry_state is not None else {}
+        telemetry.setdefault("hop", "target")
+        telemetry["phase"] = "admit_page"
 
         # Reset downloaded files list for new crawl
         self._downloaded_files = []
@@ -778,10 +825,14 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             or config.process_iframes
             or config.fetch_ssl_certificate
         ):
-            raise RobotsPolicyRefusal(
+            refusal = RobotsPolicyRefusal(
                 "Publisher policy requires an isolated Chromium page without separate document reads",
                 status_code=400,
             )
+            telemetry["hop"] = "robots"
+            telemetry["phase"] = "robots_check"
+            _attach_failure_telemetry(refusal, telemetry)
+            raise refusal
         page = None
         context = None
         execution_session = None
@@ -864,6 +915,30 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     document_response = navigation_response
                 navigation_response = None
 
+        def on_document_request_failed(request):
+            try:
+                is_nav = request.is_navigation_request()
+                frame = request.frame
+            except Exception:
+                return
+            if isinstance(is_nav, bool) and is_nav and frame == page.main_frame:
+                req_url = getattr(request, "url", None)
+                failure = getattr(request, "failure", None)
+                if isinstance(failure, str) and failure:
+                    failed_error = failure
+                elif isinstance(failure, dict):
+                    failed_error = failure.get("errorText") or None
+                else:
+                    failed_error = None
+                if isinstance(req_url, str) and req_url:
+                    telemetry["failed_request_url"] = req_url
+                if failed_error:
+                    telemetry["requestfailed_error"] = failed_error
+                hops = _count_redirect_hops(request)
+                if hops > 0:
+                    telemetry["redirect_hops"] = hops
+                telemetry.setdefault("hop", "target")
+
         def on_crash(crashed_page):
             nonlocal renderer_crashed, crashed_at, crash_cleanup, renderer_kill
             renderer_crashed = True
@@ -908,6 +983,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             page.on("crash", on_crash)
             page.on("response", on_document_response)
             page.on("framenavigated", on_document_commit)
+            page.on("requestfailed", on_document_request_failed)
             # Attaching CDP to an already-busy renderer can itself hang. Attach
             # while this page is still blank, before hooks/navigation run JS.
             if getattr(self.browser_config, "browser_type", None) == "chromium":
@@ -943,6 +1019,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 if proxy is not None and (
                     not isinstance(proxy, ProxyConfig) or proxy.username or proxy.password
                 ):
+                    telemetry["hop"] = "robots"
+                    telemetry["phase"] = "robots_check"
                     raise RobotsPolicyRefusal.unavailable()
                 robots_navigation = RobotsNavigation(
                     execution_session,
@@ -950,9 +1028,12 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     override_ua or configured_user_agent(self.browser_config),
                 )
                 try:
+                    telemetry["hop"] = "robots"
+                    telemetry["phase"] = "robots_check"
                     await within_page_budget(robots_navigation.start())
                 except (Error, KeyError, TimeoutError) as error:
                     raise RobotsPolicyRefusal.unavailable() from error
+                telemetry["hop"] = "target"
 
             # await page.goto(URL)
 
@@ -1145,6 +1226,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                                 }
                             )
 
+                        telemetry["phase"] = "navigation"
                         response = await page.goto(
                             url, wait_until=config.wait_until, timeout=config.page_timeout
                         )
@@ -1192,6 +1274,9 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     else:
                         first_resp = response
                         req = response.request
+                        _nav_hops = _count_redirect_hops(req)
+                        if _nav_hops > 0:
+                            telemetry["redirect_hops"] = _nav_hops
                         while req and req.redirected_from:
                             prev_req = req.redirected_from
                             prev_resp = await prev_req.response()
@@ -1211,6 +1296,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 response_headers = {}
 
             # Wait for body element and visibility
+            telemetry["phase"] = "body_wait"
             try:
                 await page.wait_for_selector("body", state="attached", timeout=30000)
 
@@ -1410,6 +1496,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
 
             # Execute js_code_before_wait (for triggering loading that wait_for checks)
             if config.js_code_before_wait:
+                telemetry["phase"] = "js_eval"
                 bw_result = await self.robust_execute_user_script(
                     page, config.js_code_before_wait
                 )
@@ -1432,6 +1519,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             # --- Phase 2: Wait for page readiness ---
 
             if config.wait_for:
+                telemetry["phase"] = "wait_for"
                 try:
                     timeout = config.wait_for_timeout if config.wait_for_timeout is not None else config.page_timeout
                     await self.smart_wait(
@@ -1452,6 +1540,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             # --- Phase 3: Post-wait JS (runs on fully-loaded page) ---
 
             if config.js_code:
+                telemetry["phase"] = "js_eval"
                 execution_result = await self.robust_execute_user_script(
                     page, config.js_code
                 )
@@ -1486,6 +1575,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     )
 
             # Process iframes if needed
+            if config.process_iframes or config.remove_consent_popups or config.remove_overlay_elements:
+                telemetry["phase"] = "dom_processing"
             if config.process_iframes:
                 page = await within_page_budget(self.process_iframes(page, config.max_iframes))
 
@@ -1498,6 +1589,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 await self.remove_overlay_elements(page)
 
             # --- Phase 5: HTML capture ---
+            telemetry["phase"] = "html_capture"
 
             if config.flatten_shadow_dom:
                 # Use JS to serialize the full DOM including shadow roots
@@ -1540,6 +1632,9 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 if document_response is not None:
                     redirected_url = document_response.url
                     redirected_status_code = document_response.status
+                    doc_hops = _count_redirect_hops(getattr(document_response, "request", None))
+                    if doc_hops > 0:
+                        telemetry["redirect_hops"] = doc_hops
                 if urldefrag(redirected_url)[0] != urldefrag(landed_url)[0]:
                     redirected_status_code = None
                 redirected_url = landed_url
@@ -1554,6 +1649,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             screenshot_data = None
             mhtml_data = None
 
+            if config.pdf or config.capture_mhtml or config.screenshot:
+                telemetry["phase"] = "export"
             if config.pdf:
                 pdf_data = await self.export_pdf(page)
 
@@ -1618,11 +1715,30 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             if robots_navigation is not None:
                 robots_navigation.raise_if_refused()
             if renderer_crashed:
-                telemetry = await _resolve_crash_telemetry(allow_yield=True)
+                crash_info = await _resolve_crash_telemetry(allow_yield=True)
                 if renderer_kill is not None:
-                    raise RendererResourceLimitError(renderer_kill, telemetry=telemetry)
-                raise RendererCrashError("Target page crashed", telemetry=telemetry)
+                    err = RendererResourceLimitError(renderer_kill, telemetry=crash_info)
+                else:
+                    err = RendererCrashError("Target page crashed", telemetry=crash_info)
+                _attach_failure_telemetry(
+                    err, {**telemetry, "hop": "renderer"}
+                )
+                raise err
             self.browser_manager.consecutive_failures = 0
+            response_failure_telemetry = None
+            if not html or not html.strip():
+                response_failure_telemetry = {**telemetry, "phase": "html_capture"}
+                if status_code is not None:
+                    response_failure_telemetry["status_code"] = status_code
+            elif any(
+                telemetry.get(key) is not None
+                for key in ("redirect_hops", "failed_request_url", "requestfailed_error")
+            ):
+                response_failure_telemetry = {
+                    key: telemetry[key]
+                    for key in ("redirect_hops", "failed_request_url", "requestfailed_error")
+                    if telemetry.get(key) is not None
+                }
             return AsyncCrawlResponse(
                 html=html,
                 response_headers=response_headers,
@@ -1641,11 +1757,16 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 # Include captured data if enabled
                 network_requests=captured_requests if config.capture_network_requests else None,
                 console_messages=captured_console if config.capture_console_messages else None,
+                failure_telemetry=response_failure_telemetry,
             )
 
         except BaseException as error:
             if robots_navigation is not None:
                 robots_navigation.close_admission()
+            if isinstance(error, RobotsPolicyRefusal):
+                telemetry["hop"] = "robots"
+                telemetry["phase"] = "robots_check"
+                _attach_failure_telemetry(error, telemetry, status_code=error.status_code)
             # Timeout cancellation reaches here before finally closes the page.
             # Playwright navigation errors may wrap its TimeoutError in RuntimeError.
             failure = str(error).lower()
@@ -1664,14 +1785,20 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 if renderer_kill is None:
                     self.browser_manager.consecutive_failures += 1
             if renderer_crashed:
-                telemetry = await _resolve_crash_telemetry(allow_yield=not cancelled)
+                crash_info = await _resolve_crash_telemetry(allow_yield=not cancelled)
                 if renderer_kill is not None:
-                    if isinstance(error, RendererResourceLimitError) and error.telemetry is telemetry:
+                    if isinstance(error, RendererResourceLimitError) and error.telemetry is crash_info:
+                        _attach_failure_telemetry(error, {**telemetry, "hop": "renderer"})
                         raise
-                    raise RendererResourceLimitError(renderer_kill, telemetry=telemetry) from error
-                if isinstance(error, RendererCrashError) and error.telemetry is telemetry:
+                    err = RendererResourceLimitError(renderer_kill, telemetry=crash_info)
+                    _attach_failure_telemetry(err, {**telemetry, "hop": "renderer"})
+                    raise err from error
+                if isinstance(error, RendererCrashError) and error.telemetry is crash_info:
+                    _attach_failure_telemetry(error, {**telemetry, "hop": "renderer"})
                     raise
-                raise RendererCrashError("Target page crashed", telemetry=telemetry) from error
+                err = RendererCrashError("Target page crashed", telemetry=crash_info)
+                _attach_failure_telemetry(err, {**telemetry, "hop": "renderer"})
+                raise err from error
             closed = (
                 "target closed" in failure
                 or "targetclosed" in failure
@@ -1682,9 +1809,12 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 # kill, a resource-driven recycle, or teardown), so a page,
                 # context or protocol call closed by that drain is a designed
                 # rejection, not an unexpected fault.
-                raise Error(
+                drain_err = Error(
                     "Target closed: browser drained by the resource watchdog"
-                ) from error
+                )
+                _attach_failure_telemetry(drain_err, {**telemetry, "hop": "renderer"})
+                raise drain_err from error
+            _attach_failure_telemetry(error, telemetry, status_code=status_code)
             raise
 
         finally:
@@ -1698,6 +1828,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     page.remove_listener("crash", on_crash)
                     page.remove_listener("response", on_document_response)
                     page.remove_listener("framenavigated", on_document_commit)
+                    page.remove_listener("requestfailed", on_document_request_failed)
                     if cdp_crash_listener_attached and execution_session is not None:
                         try:
                             remove_fn = getattr(execution_session, "remove_listener", None)

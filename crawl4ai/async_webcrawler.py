@@ -28,6 +28,7 @@ from .async_crawler_strategy import (
     AsyncCrawlerStrategy,
     AsyncPlaywrightCrawlerStrategy,
     AsyncCrawlResponse,
+    RendererCrashError,
     RendererResourceLimitError,
     TargetNavigationError,
 )
@@ -280,6 +281,7 @@ class AsyncWebCrawler:
             html = ""
             original_bytes = None
             _renderer_crash_telemetry = None
+            _failure_telemetry = None
             try:
                 self.logger.verbose = config.verbose
 
@@ -573,6 +575,10 @@ class AsyncWebCrawler:
                                     crawl_result.cache_status = "miss"
 
                                     crawl_result.html_original_bytes = original_bytes
+                                    _resp_ft = getattr(async_response, "failure_telemetry", None)
+                                    if isinstance(_resp_ft, dict):
+                                        crawl_result.failure_telemetry = dict(_resp_ft)
+                                        _failure_telemetry = dict(_resp_ft)
                                     # A later attempt can throw before it produces a replacement result.
                                     selected_verdict = _blocked, _block_reason, async_response.placeholder_html
 
@@ -596,6 +602,21 @@ class AsyncWebCrawler:
                                         _renderer_crash_telemetry = _err_telemetry.to_dict()
                                     elif isinstance(_err_telemetry, dict):
                                         _renderer_crash_telemetry = dict(_err_telemetry)
+                                    _err_ft = getattr(_crawl_err, "failure_telemetry", None)
+                                    if isinstance(_err_ft, dict):
+                                        _failure_telemetry = dict(_err_ft)
+                                    if isinstance(_crawl_err, RendererResourceLimitError):
+                                        _failure_telemetry = {
+                                            **(_failure_telemetry or {}),
+                                            "reason": _crawl_err.outcome,
+                                            "hop": "renderer",
+                                        }
+                                    elif isinstance(_crawl_err, RendererCrashError):
+                                        _failure_telemetry = {
+                                            **(_failure_telemetry or {}),
+                                            "reason": "renderer_crash",
+                                            "hop": "renderer",
+                                        }
                                     _target_outcome = (
                                         _proxy is None
                                         and isinstance(_crawl_err, TargetNavigationError)
@@ -735,6 +756,22 @@ class AsyncWebCrawler:
                             if _blocked:
                                 crawl_result.success = False
                                 crawl_result.error_message = f"Blocked by anti-bot protection: {_block_reason_for_result}"
+                            if not crawl_result.success:
+                                merged_ft = dict(getattr(crawl_result, "failure_telemetry", None) or {})
+                                if crawl_result.status_code is not None and merged_ft.get("status_code") is None:
+                                    merged_ft["status_code"] = crawl_result.status_code
+                                merged_ft.setdefault("hop", "target")
+                                merged_ft.setdefault("phase", "html_capture")
+                                if not (crawl_result.html or "").strip():
+                                    if crawl_result.status_code in (403, 429):
+                                        merged_ft.setdefault("reason", "antibot")
+                                    elif crawl_result.status_code is not None and crawl_result.status_code >= 400:
+                                        merged_ft.setdefault("reason", "target_http_error")
+                                    else:
+                                        merged_ft.setdefault("reason", "empty_response")
+                                elif _blocked:
+                                    merged_ft.setdefault("reason", "anti_bot")
+                                crawl_result.failure_telemetry = merged_ft
                         crawl_result.crawl_stats = _crawl_stats
                     else:
                         # All proxies threw exceptions and fallback either wasn't
@@ -754,6 +791,7 @@ class AsyncWebCrawler:
                             session_id=getattr(config, "session_id", None),
                             html_original_bytes=original_bytes,
                             renderer_crash_telemetry=_renderer_crash_telemetry,
+                            failure_telemetry=_failure_telemetry,
                             **(async_response.model_dump(include={
                                 "status_code", "redirected_url", "redirected_status_code",
                             }) if async_response is not None else {}),
@@ -840,11 +878,24 @@ class AsyncWebCrawler:
                     headers["X-Robots-Status"] = "Unavailable"
                 if refusal.retry_after is not None:
                     headers["Retry-After"] = refusal.retry_after
+                refusal_reason = (
+                    "robots_unavailable"
+                    if refusal.status_code == 503
+                    else ("robots_refused" if refusal.status_code == 403 else "robots_policy_refused")
+                )
+                refusal_ft = {
+                    **(getattr(refusal, "failure_telemetry", None) or {}),
+                    "reason": refusal_reason,
+                    "hop": "robots",
+                    "phase": "robots_check",
+                    "status_code": refusal.status_code,
+                }
                 return CrawlResultContainer(
                     CrawlResult(
                         url=url, html="", success=False,
                         status_code=refusal.status_code, error_message=str(refusal),
                         response_headers=headers, robots_policy_refused=True,
+                        failure_telemetry=refusal_ft,
                     )
                 )
             except Exception as e:
@@ -864,11 +915,14 @@ class AsyncWebCrawler:
                     _final_telemetry = dict(_exc_telemetry)
                 else:
                     _final_telemetry = _renderer_crash_telemetry
+                _exc_ft = getattr(e, "failure_telemetry", None)
+                _final_ft = dict(_exc_ft) if isinstance(_exc_ft, dict) else _failure_telemetry
                 return CrawlResultContainer(
                     CrawlResult(
                         url=url, html=html, success=False, error_message=error_message,
                         html_original_bytes=original_bytes,
                         renderer_crash_telemetry=_final_telemetry,
+                        failure_telemetry=_final_ft,
                         **(observed.model_dump(include={
                             "status_code", "redirected_url", "redirected_status_code",
                         }) if observed is not None else {}),
@@ -894,6 +948,11 @@ class AsyncWebCrawler:
             url=url, html="", success=False,
             error_message=f"html_too_large: {size} exceeds {limit}",
             session_id=config.session_id,
+            failure_telemetry={
+                "reason": "html_too_large",
+                "hop": "target",
+                "phase": "html_capture",
+            },
             **(observed.model_dump(include={
                 "status_code", "redirected_url", "redirected_status_code",
             }) if observed is not None else {}),
