@@ -466,11 +466,7 @@ def write_sample() -> None:
             snapshot, comparison = sample(service_name)
             break
         except Exception as error:
-            is_census_change = isinstance(error, TaskCensusChangedError) or (
-                isinstance(error, RuntimeError)
-                and "task census changed during coverage sampling" in str(error)
-            )
-            if attempt == 0 and is_census_change:
+            if attempt == 0 and isinstance(error, TaskCensusChangedError):
                 continue
             snapshot = CoverageSnapshot(0, 0, 0, 0)
             comparison = NetworkDbFdbComparison.INCONCLUSIVE
