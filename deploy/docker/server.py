@@ -1378,7 +1378,13 @@ async def health(request: Request):
             status_code = 503
             outcome = "readiness_inactive"
             return JSONResponse(payload, status_code=status_code, headers=headers)
-        await asyncio.wait_for(redis.ping(), timeout=2.0)
+        for attempt in range(2):
+            try:
+                await asyncio.wait_for(redis.ping(), timeout=1.0)
+                break
+            except asyncio.TimeoutError:
+                if attempt == 1:
+                    raise
         payload["status"] = "ok"
         payload["components"] = {"api": "ready", "redis": "ready"}
         status_code = 200

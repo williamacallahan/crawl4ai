@@ -405,3 +405,76 @@ async def test_job_worker_loops_warn_on_transient_redis_timeouts_and_escalate_at
     finally:
         running.cancel()
         await asyncio.gather(running, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_health_recovers_from_single_hung_pooled_redis_connection(
+    lifespan_server, monkeypatch
+):
+    """A single blackholed pooled TCP socket must be evicted and retried within /health's 2s budget."""
+    server, _ = lifespan_server
+    real_target = urlsplit(os.environ["REDIS_URL"])
+    connection_num = 0
+    hung_pings = 0
+    armed = False
+    servers: list[asyncio.Server] = []
+    client_writers: list[asyncio.StreamWriter] = []
+
+    async def handle_proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal connection_num, hung_pings, armed
+        connection_num += 1
+        client_writers.append(writer)
+        upstream_reader, upstream_writer = await asyncio.open_connection(
+            real_target.hostname, real_target.port or 6379
+        )
+
+        async def up_to_down():
+            while data := await upstream_reader.read(65536):
+                writer.write(data)
+                await writer.drain()
+
+        async def down_to_up():
+            nonlocal armed, hung_pings
+            while data := await reader.read(65536):
+                if armed and b"PING" in data.upper():
+                    armed = False
+                    hung_pings += 1
+                    await asyncio.Event().wait()  # hang silently until caller disconnects
+                upstream_writer.write(data)
+                await upstream_writer.drain()
+
+        tasks = [asyncio.create_task(up_to_down()), asyncio.create_task(down_to_up())]
+        try:
+            await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            writer.close()
+            upstream_writer.close()
+
+    proxy = await asyncio.start_server(handle_proxy, "127.0.0.1", 0)
+    servers.append(proxy)
+    port = proxy.sockets[0].getsockname()[1]
+    proxy_url = urlunsplit(real_target._replace(netloc=f"127.0.0.1:{port}"))
+    redis = resilient_redis_from_url(proxy_url, max_connections=2)
+    monkeypatch.setattr(server, "redis", redis)
+    try:
+        async with server.app.router.lifespan_context(server.app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=server.app), base_url="http://test"
+            ) as client:
+                await wait_until_ready(client)
+                armed = True
+                health = await client.get("/health")
+                assert health.status_code == 200
+                assert health.json()["components"] == {"api": "ready", "redis": "ready"}
+                assert hung_pings == 1
+                assert connection_num >= 2
+    finally:
+        await redis.aclose()
+        for w in client_writers:
+            w.close()
+        for s in servers:
+            s.close()
+            await s.wait_closed()
