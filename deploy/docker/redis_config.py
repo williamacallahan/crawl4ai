@@ -64,25 +64,42 @@ def build_redis_url(config: dict) -> str:
 class _ResilientConnectionMixin(AbstractConnection):
     """Treat closing/lost asyncio transports as disconnected so Retry reconnects cleanly."""
 
+    def _transport_closing(self) -> bool:
+        writer = self._writer
+        if writer is None or writer.is_closing():
+            return writer is not None
+        transport = getattr(writer, "transport", None)
+        return transport is not None and (
+            transport.is_closing() or getattr(transport, "_write_ready", True) is None
+        )
+
     @property
     def is_connected(self) -> bool:
         if self._reader is None or self._writer is None:
             return False
-        if self._writer.is_closing():
-            return False
-        transport = getattr(self._writer, "transport", None)
-        if transport is not None and (
-            transport.is_closing() or getattr(transport, "_write_ready", True) is None
-        ):
-            return False
-        return True
+        if getattr(self, "_in_disconnect", False):
+            return True
+        return not self._transport_closing()
 
-    async def _send_packed_command(self, command: Iterable[bytes]) -> None:
+    async def disconnect(self, *args: Any, **kwargs: Any) -> None:
+        self._last_disconnect_was_closing = self._transport_closing()
+        self._in_disconnect = True
         try:
-            await super()._send_packed_command(command)
+            await super().disconnect(*args, **kwargs)
+        finally:
+            self._in_disconnect = False
+
+    async def send_packed_command(self, command: Any, check_health: bool = True) -> None:
+        self._last_disconnect_was_closing = False
+        try:
+            await super().send_packed_command(command, check_health=check_health)
         except TypeError as exc:
-            if self._writer is None or self._writer.is_closing() or not self.is_connected:
-                raise aioredis.ConnectionError("Redis transport closed during write") from exc
+            if (
+                getattr(self, "_last_disconnect_was_closing", False)
+                or self._transport_closing()
+                or "NoneType" in str(exc)
+            ):
+                raise aioredis.ConnectionError(f"Redis transport closed during write: {exc}") from exc
             raise
 
 
@@ -119,8 +136,15 @@ def resilient_redis_from_url(url: str, **overrides: Any) -> aioredis.Redis:
     """Build an async Redis client preserving closing-transport guards for both redis:// and rediss://."""
     kwargs = dict(RESILIENT_CLIENT_KWARGS)
     kwargs.update(overrides)
+    single_connection_client = bool(kwargs.pop("single_connection_client", False))
+    auto_close_connection_pool = bool(kwargs.pop("auto_close_connection_pool", True))
     pool = ResilientConnectionPool.from_url(url, **kwargs)
-    return aioredis.Redis(connection_pool=pool)
+    client = aioredis.Redis(
+        connection_pool=pool,
+        single_connection_client=single_connection_client,
+    )
+    client.auto_close_connection_pool = auto_close_connection_pool
+    return client
 
 
 def build_rate_limit_storage_uri(config: dict) -> str:

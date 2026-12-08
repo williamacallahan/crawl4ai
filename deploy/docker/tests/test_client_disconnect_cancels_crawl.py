@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 import pytest
 import uvicorn
-from redis import asyncio as aioredis
 
 URL = "https://example.com"
 ROUTES = [
@@ -127,13 +126,12 @@ def test_hangup_during_llm_markdown_releases_the_cluster_llm_permit(
 ):
     import api
     import llm_broker
-    from redis_config import RESILIENT_CLIENT_KWARGS
+    from redis_config import resilient_redis_from_url
 
     async def exercise():
         # Production's client health-checks a connection idle past the interval,
         # so the release after a long LLM call first awaits a PING round trip.
-        redis = aioredis.from_url(os.environ["REDIS_URL"],
-                                  **{**RESILIENT_CLIENT_KWARGS, "health_check_interval": 0.1})
+        redis = resilient_redis_from_url(os.environ["REDIS_URL"], health_check_interval=0.1)
         await redis.delete(api.LLM_PERMIT_KEY)
         monkeypatch.setattr(server_module, "redis", redis)
         started = asyncio.Event()

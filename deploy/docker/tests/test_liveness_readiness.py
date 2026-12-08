@@ -11,6 +11,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 import pytest
 from redis import asyncio as aioredis
+from redis_config import resilient_redis_from_url
 from starlette.testclient import TestClient
 
 
@@ -163,7 +164,7 @@ async def test_resilient_client_rides_out_a_redis_replacement(server_module):
     # A redeployed Redis refuses connections for seconds; a command issued then
     # must complete once Redis is back instead of failing on the first refusal.
     async with redis_forwarder() as (url, restore):
-        redis = aioredis.from_url(url, **server_module._REDIS_RESILIENT_KWARGS)
+        redis = resilient_redis_from_url(url)
         try:
             pending = asyncio.create_task(redis.set("replacement-probe", "kept"))
             await asyncio.sleep(1.5)
@@ -180,7 +181,7 @@ async def test_resilient_client_rides_out_a_redis_replacement(server_module):
 async def test_lifespan_survives_redis_outage_and_recovers(lifespan_server, monkeypatch):
     server, browser_starts = lifespan_server
     async with redis_forwarder() as (url, restore):
-        redis = aioredis.from_url(url, **server._REDIS_RESILIENT_KWARGS)
+        redis = resilient_redis_from_url(url)
         monkeypatch.setattr(server, "redis", redis)
         try:
             async with server.app.router.lifespan_context(server.app):
@@ -233,7 +234,7 @@ async def test_readiness_waits_for_monitor_load_and_cancels_retry(
     lifespan_server, monkeypatch
 ):
     server, _ = lifespan_server
-    redis = aioredis.from_url(os.environ["REDIS_URL"], **server._REDIS_RESILIENT_KWARGS)
+    redis = resilient_redis_from_url(os.environ["REDIS_URL"])
     monkeypatch.setattr(server, "redis", redis)
     # PING succeeds, but GET fails with WRONGTYPE until the persisted data is fixed.
     key = "monitor:endpoint_stats"
@@ -258,7 +259,7 @@ async def test_readiness_waits_for_monitor_load_and_cancels_retry(
 
         # Shutdown while the retry owner is still waiting must cancel it.
         async with redis_forwarder() as (closed_url, _):
-            unavailable = aioredis.from_url(closed_url, **server._REDIS_RESILIENT_KWARGS)
+            unavailable = resilient_redis_from_url(closed_url)
             monkeypatch.setattr(server, "redis", unavailable)
             try:
                 async with server.app.router.lifespan_context(server.app):
@@ -276,7 +277,7 @@ async def test_readiness_waits_for_monitor_load_and_cancels_retry(
 @pytest.mark.asyncio
 async def test_unreadable_monitor_blob_does_not_block_readiness(lifespan_server, monkeypatch):
     server, _ = lifespan_server
-    redis = aioredis.from_url(os.environ["REDIS_URL"], **server._REDIS_RESILIENT_KWARGS)
+    redis = resilient_redis_from_url(os.environ["REDIS_URL"])
     monkeypatch.setattr(server, "redis", redis)
     key = "monitor:endpoint_stats"
     await redis.set(key, "{not json")

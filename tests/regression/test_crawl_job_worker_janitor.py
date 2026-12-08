@@ -52,7 +52,7 @@ async def test_run_worker_sweeps_its_own_pool(monkeypatch):
     monkeypatch.setattr(crawl_job_worker, "load_config", lambda: {})
     monkeypatch.setattr(crawl_job_worker, "setup_logging", lambda _c: None)
     monkeypatch.setattr(crawl_job_worker, "build_redis_url", lambda _c: "redis://localhost:6379/0")
-    monkeypatch.setattr(crawl_job_worker.aioredis, "from_url", lambda *a, **kw: _FakeRedis())
+    monkeypatch.setattr(crawl_job_worker, "resilient_redis_from_url", lambda *a, **kw: _FakeRedis())
     monkeypatch.setattr(crawl_job_worker, "CrawlJobQueue", lambda *a, **kw: object())
     monkeypatch.setattr(crawl_job_worker, "CrawlJobWorker", _FakeWorker)
 

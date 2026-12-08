@@ -69,13 +69,9 @@ from mcp_bridge import attach_mcp, mcp_tool
 from monitor_routes import router as monitor_router
 from prometheus_fastapi_instrumentator import Instrumentator
 from rank_bm25 import BM25Okapi
-from redis import asyncio as aioredis
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import OutOfMemoryError as RedisOutOfMemoryError
 from redis.exceptions import TimeoutError as RedisTimeoutError
-from redis_config import (
-    RESILIENT_CLIENT_KWARGS as _REDIS_RESILIENT_KWARGS,  # noqa: F401
-)
 from redis_config import (
     build_rate_limit_storage_uri as _build_rate_limit_storage_uri,
 )
