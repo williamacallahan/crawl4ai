@@ -105,7 +105,7 @@ class MarkdownRequest(BaseModel):
     page_timeout_ms: int | None = Field(
         None,
         ge=1000,
-        le=300000,
+        le=60000,
         description="Per-request page navigation timeout in milliseconds",
     )
     # base_url removed: a request-supplied LLM endpoint was a credential-exfil

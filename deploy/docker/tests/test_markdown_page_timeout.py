@@ -43,7 +43,7 @@ def _stub_markdown_crawl(monkeypatch, *, result=None, captured=None):
     (None, PAGE_TIMEOUT),
     (1000, 1000),
     (12000, 12000),
-    (300000, 300000),
+    (60000, 60000),
 ])
 def test_md_page_timeout_ms_threads_into_crawler_config(
     stock_client, server_module, monkeypatch, requested_ms, expected_ms
@@ -64,7 +64,7 @@ def test_md_page_timeout_ms_threads_into_crawler_config(
     assert captured["config"].page_timeout == expected_ms
 
 
-@pytest.mark.parametrize("bad_value", [999, 0, -1, 300001, True, 12000.5])
+@pytest.mark.parametrize("bad_value", [999, 0, -1, 60001, True, 12000.5])
 def test_md_page_timeout_ms_rejects_out_of_range_values(
     stock_client, server_module, monkeypatch, bad_value
 ):
@@ -89,12 +89,12 @@ def test_md_page_timeout_ms_rejects_out_of_range_values(
 
 @pytest.mark.parametrize("wall_clock_s,page_timeout_ms,expected_budget_s", [
     (300, None, 300.0),
-    (300, 12000, 17.0),
+    (300, 12000, 300.0),
     (10, 12000, 10.0),
-    (0, 12000, 17.0),
+    (0, 12000, None),
     (0, None, None),
 ])
-def test_md_page_timeout_ms_caps_request_deadline_with_termination_headroom(
+def test_md_page_timeout_ms_preserves_request_wall_clock_deadline(
     monkeypatch, wall_clock_s, page_timeout_ms, expected_budget_s
 ):
     from utils import load_config
@@ -102,7 +102,8 @@ def test_md_page_timeout_ms_caps_request_deadline_with_termination_headroom(
     cfg = load_config()
     cfg["limits"]["wall_clock_s"] = wall_clock_s
     cfg["crawler"]["base_config"]["page_termination_timeout"] = 5.0
-    _stub_markdown_crawl(monkeypatch)
+    captured = {}
+    _stub_markdown_crawl(monkeypatch, captured=captured)
 
     observed_budgets = []
     real_await = api._await_before_deadline
@@ -124,11 +125,13 @@ def test_md_page_timeout_ms_caps_request_deadline_with_termination_headroom(
         )
     )
 
-    assert observed_budgets
+    assert len(observed_budgets) == 3
     if expected_budget_s is None:
         assert all(budget is None for budget in observed_budgets)
     else:
         assert observed_budgets[0] == pytest.approx(expected_budget_s, abs=0.5)
+    assert captured["config"].page_timeout == (page_timeout_ms or PAGE_TIMEOUT)
+    assert captured["config"].page_termination_timeout == 5.0
 
 
 def test_md_page_timeout_returns_classified_502_page_timeout(

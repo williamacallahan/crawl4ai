@@ -1136,10 +1136,10 @@ async def handle_markdown_request(
         # Fetch archive URLs through the node budget before taking a pooled
         # browser: the crawl runs on the raw body, so no browser touches
         # archive.org. A spent budget raises ArchiveBudgetSpent (429) here.
+        # Keep the request wall-clock deadline untouched for archive prefetch,
+        # pool admission, and teardown; `_crawl_web` enforces `page_timeout`
+        # + `page_termination_timeout` inside `_crawler_arun`.
         seconds = wall_clock_seconds(_cfg)
-        if page_timeout_ms is not None:
-            page_wall_s = page_timeout_ms / 1000.0 + crawler_config.page_termination_timeout
-            seconds = min(seconds, page_wall_s) if seconds > 0 else page_wall_s
         deadline = asyncio.get_running_loop().time() + seconds if seconds > 0 else None
         responses = await _await_before_deadline(
             prefetch_archive(redis, _cfg, [decoded_url]), deadline
