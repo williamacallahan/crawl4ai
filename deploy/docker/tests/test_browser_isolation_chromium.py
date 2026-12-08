@@ -1,7 +1,7 @@
 """Local hostile documents against the deployed Chromium configuration.
 
 These are real browser tests; no network outside loopback and no mocked page
-methods. The allocation attack touches a fixed 896 MiB in 32 MiB chunks,
+methods. The allocation attack touches up to 1280 MiB in 32 MiB chunks,
 never unbounded host memory. A failed outer deadline kills only this fixture's
 own Chromium tree and fails, so cleanup cannot make a missing deadline pass.
 """
@@ -100,7 +100,7 @@ def hostile_site():
                                 for (let j = 0; j < b.length; j += 4096) b[j] = 1;
                                 window.buffers.push(b);
                                 if (window.buffers.length === 4) fetch('/armed?kind=memory');
-                                if (window.buffers.length < 28) setTimeout(grow, 20);
+                                if (window.buffers.length < """ + ("36" if query.get("heap") else "40") + """) setTimeout(grow, 20);
                                 else for (;;) {}
                             }
                             grow();
@@ -370,7 +370,7 @@ async def test_bounded_allocation_attack_fails_and_releases_rss(browser_probe, h
     assert "renderer_memory_limit" in (result.error_message or ""), result.error_message
     assert elapsed < 8, f"memory watchdog failed to abort quickly: {elapsed:.2f}s"
     assert getattr(crawler_pool, "RENDERER_KILLS", {}).get("rss", 0) > kills_before, (
-        "real renderer RSS never triggered the default 768 MiB watchdog"
+        "real renderer RSS never triggered the default 1152 MiB watchdog"
     )
     await asyncio.sleep(5)
     recovered = probe.rss()

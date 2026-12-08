@@ -27,7 +27,7 @@ def test_server_launch_args_cap_the_heap_above_the_renderer_watchdog(monkeypatch
     ]
     heap_cap_mb = int(heap_option.removeprefix("--max-old-space-size="))
     watchdog_mb = BrowserWatchdogSettings.from_config(shipped).renderer_rss_mb
-    # Above the watchdog so it, not V8, ends a heavy page; at most 1 GiB so
-    # renderers growing between watchdog samples stay inside the replica limit.
-    assert watchdog_mb < heap_cap_mb <= 1024
+    # Above the 1152 MiB 1s watchdog so it, not V8, ends a heavy page; at most
+    # 1280 MiB so renderers growing between 1s samples stay inside the 4 GiB limit.
+    assert watchdog_mb < heap_cap_mb <= 1280
     assert "--aggressive-cache-discard" in launch_args

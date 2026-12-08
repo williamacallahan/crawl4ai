@@ -85,6 +85,90 @@ class TestResolveAndPin:
         with pytest.raises(EgressBlocked):
             resolve_and_pin("http://mixed.example/")
 
+    def test_dual_stack_prefers_ipv4_when_ipv6_returned_first(self, monkeypatch):
+        import egress_broker
+
+        monkeypatch.setattr(egress_broker, "ALLOW_INTERNAL", False)
+
+        def fake_dual_stack(host, port, *args, **kwargs):
+            return [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::1", port or 0, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 0)),
+            ]
+
+        monkeypatch.setattr(socket, "getaddrinfo", fake_dual_stack)
+        assert resolve_and_pin("https://dualstack.example/page").ip == "93.184.216.34"
+
+    @pytest.mark.parametrize("bad_v6", ["::1", "::ffff:127.0.0.1"])
+    def test_dual_stack_blocks_internal_ipv6_and_v4_mapped_after_public_ipv4(self, monkeypatch, bad_v6):
+        import egress_broker
+
+        monkeypatch.setattr(egress_broker, "ALLOW_INTERNAL", False)
+
+        def fake_mixed(host, port, *args, **kwargs):
+            return [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port or 0)),
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", (bad_v6, port or 0, 0, 0)),
+            ]
+
+        monkeypatch.setattr(socket, "getaddrinfo", fake_mixed)
+        with pytest.raises(EgressBlocked):
+            resolve_and_pin("https://mixed-v6.example/page")
+
+    def test_ipv6_only_public_host_falls_back_to_ipv6(self, monkeypatch):
+        import egress_broker
+
+        monkeypatch.setattr(egress_broker, "ALLOW_INTERNAL", False)
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda h, p, *a, **k: [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2606:4700::1", p or 0, 0, 0))],
+        )
+        assert resolve_and_pin("https://v6only.example/page").ip == "2606:4700::1"
+
+    def test_multi_ipv4_picks_first_and_blocks_if_second_is_internal(self, monkeypatch):
+        import egress_broker
+
+        monkeypatch.setattr(egress_broker, "ALLOW_INTERNAL", False)
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda h, p, *a, **k: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p or 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("1.1.1.1", p or 0)),
+            ],
+        )
+        assert resolve_and_pin("https://multi-v4.example/").ip == "93.184.216.34"
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda h, p, *a, **k: [
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", p or 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.1", p or 0)),
+            ],
+        )
+        with pytest.raises(EgressBlocked):
+            resolve_and_pin("https://multi-v4.example/")
+
+    def test_allow_internal_prefers_ipv4_and_rejects_empty_answers(self, monkeypatch):
+        import egress_broker
+
+        monkeypatch.setattr(egress_broker, "ALLOW_INTERNAL", True)
+        monkeypatch.setattr(
+            socket,
+            "getaddrinfo",
+            lambda h, p, *a, **k: [
+                (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("::1", p or 0, 0, 0)),
+                (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", p or 0)),
+            ],
+        )
+        assert resolve_and_pin("http://internal-dual.example/").ip == "127.0.0.1"
+        for allow_internal in (False, True):
+            monkeypatch.setattr(egress_broker, "ALLOW_INTERNAL", allow_internal)
+            monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **k: [])
+            with pytest.raises(EgressBlocked):
+                resolve_and_pin("http://empty-answers.example/")
+
 
 class TestOperatorRefusals:
     """Zones and networks the operator names are refused although they resolve

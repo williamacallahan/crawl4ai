@@ -195,6 +195,29 @@ def assert_host_allowed(host: str, port: int = 0) -> None:
             raise EgressBlocked()
 
 
+def _pick_pinned_ip(answers, *, check_forbidden: bool) -> str:
+    """Validate all resolved answers (when enforcing SSRF) and prefer IPv4 over IPv6.
+
+    Swarm overlay containers lack IPv6 default routes, so dual-stack hosts whose
+    DNS returns AAAA before A would otherwise fail CONNECT even when IPv4 works.
+    """
+    ipv4_ip: str | None = None
+    fallback_ip: str | None = None
+    for family, *_, sockaddr in answers:
+        ip = sockaddr[0]
+        if check_forbidden and is_forbidden_ip(ip):
+            # Reject the host outright if ANY of its records is internal.
+            raise EgressBlocked()
+        if ipv4_ip is None and family == socket.AF_INET:
+            ipv4_ip = ip
+        if fallback_ip is None:
+            fallback_ip = ip
+    pinned = ipv4_ip if ipv4_ip is not None else fallback_ip
+    if pinned is None:
+        raise EgressBlocked()
+    return pinned
+
+
 def resolve_and_pin(url: str) -> PinnedTarget:
     """Resolve `url` once, reject if any answer is non-global, and pin one IP.
 
@@ -217,22 +240,13 @@ def resolve_and_pin(url: str) -> PinnedTarget:
     if ALLOW_INTERNAL:
         # Still resolve so we can pin, but skip the global check.
         answers = _resolve(host, port)
-        return PinnedTarget(scheme, host, port, answers[0][4][0])
+        return PinnedTarget(scheme, host, port, _pick_pinned_ip(answers, check_forbidden=False))
 
     if _is_internal_name(host):
         raise EgressBlocked()
 
     answers = _resolve(host, port)
-    pinned = None
-    for *_, sockaddr in answers:
-        if is_forbidden_ip(sockaddr[0]):
-            # Reject the host outright if ANY of its records is internal.
-            raise EgressBlocked()
-        if pinned is None:
-            pinned = sockaddr[0]
-    if pinned is None:
-        raise EgressBlocked()
-    return PinnedTarget(scheme, host, port, pinned)
+    return PinnedTarget(scheme, host, port, _pick_pinned_ip(answers, check_forbidden=True))
 
 
 async def resolve_and_pin_async(url: str) -> PinnedTarget:
