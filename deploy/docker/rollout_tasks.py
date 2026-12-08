@@ -15,6 +15,13 @@ import rollout_http
 import rollout_policy
 
 
+_DRAINING_PREDECESSOR_STATES = frozenset({"running", "starting", "ready", "preparing"})
+
+
+class PredecessorDrainPendingError(RuntimeError):
+    """A start-first predecessor on a Ready node is still draining its stop grace period."""
+
+
 def _service_spec(app_name: str) -> dict[str, Any]:
     result = subprocess.run(
         ["docker", "service", "inspect", app_name, "--format", "{{json .Spec}}"],
@@ -329,6 +336,13 @@ def _verify_tasks(
             predecessor_desired != "shutdown"
             or predecessor_state not in allowed_predecessor_states
         ):
+            if (
+                converged
+                and predecessor_desired == "shutdown"
+                and predecessor.get("Node") in ready
+                and predecessor_state in _DRAINING_PREDECESSOR_STATES
+            ):
+                raise PredecessorDrainPendingError("Swarm task history contradicts the start-first rollout")
             raise RuntimeError("Swarm task history contradicts the start-first rollout")
     network = subprocess.run(
         ["docker", "network", "inspect", "--verbose", "dokploy-network"],

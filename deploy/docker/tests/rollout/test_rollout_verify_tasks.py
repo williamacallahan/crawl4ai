@@ -317,3 +317,29 @@ def test_baseline_accepts_terminal_failed_predecessor_but_rollout_does_not(monke
     assert len(proof["instances"]) == rollout_policy.REPLICAS
     with pytest.raises(RuntimeError, match="contradicts the start-first rollout"):
         rollout_tasks._verify_tasks("crawl4ai", BASELINE, "baseline", (ELIGIBLE_NODES, ELIGIBLE_NODES))
+
+
+def test_converged_draining_predecessor_raises_drain_pending_only_on_ready_node(monkeypatch):
+    rows, runtimes = _healed_baseline_rows()
+    _wire_verify_tasks(monkeypatch, rows, runtimes)
+    monkeypatch.setattr(rollout_tasks, "_task_state", lambda task: (
+        ("running", "running") if task.startswith("task")
+        else ("shutdown", "running") if task.startswith("ghost")
+        else ("shutdown", "shutdown")
+    ))
+    # Ready node still stopping its previous container raises PredecessorDrainPendingError.
+    with pytest.raises(rollout_tasks.PredecessorDrainPendingError, match="contradicts the start-first rollout"):
+        rollout_tasks._verify_tasks("crawl4ai", BASELINE, "baseline", (ELIGIBLE_NODES, ELIGIBLE_NODES))
+    # NotReady node (non-ready ghost) still raises plain RuntimeError, not drain pending.
+    with pytest.raises(RuntimeError, match="contradicts the start-first rollout") as exc_info:
+        rollout_tasks._verify_tasks("crawl4ai", BASELINE, "baseline", (ELIGIBLE_NODES, HEALED_READY))
+    assert type(exc_info.value) is RuntimeError
+    # Failed predecessor on a Ready node in converged mode also raises plain RuntimeError.
+    monkeypatch.setattr(rollout_tasks, "_task_state", lambda task: (
+        ("running", "running") if task.startswith("task")
+        else ("shutdown", "failed") if task.startswith("ghost")
+        else ("shutdown", "shutdown")
+    ))
+    with pytest.raises(RuntimeError, match="contradicts the start-first rollout") as failed_exc:
+        rollout_tasks._verify_tasks("crawl4ai", BASELINE, "baseline", (ELIGIBLE_NODES, ELIGIBLE_NODES))
+    assert type(failed_exc.value) is RuntimeError

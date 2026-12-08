@@ -443,3 +443,52 @@ def test_deploy_accepts_capped_live_spec_when_record_matches(monkeypatch):
     )
     with pytest.raises(SystemExit, match="baseline spec accepted"):
         rollout.deploy()
+
+
+def test_deploy_waits_for_draining_predecessor_and_fails_at_deadline(monkeypatch, tmp_path, capsys):
+    state = application()
+    _deploy_env(monkeypatch)
+    monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(tmp_path / "monitor.jsonl"))
+    monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: copy.deepcopy(state))
+    monkeypatch.setattr(rollout_dokploy, "_deployments", lambda *_args: [{"deploymentId": "old", "status": "done"}])
+
+    def post(url, _key, payload):
+        if url.endswith("application.update"):
+            state.update(dockerImage=payload["dockerImage"], labelsSwarm=payload["labelsSwarm"], placementSwarm=payload["placementSwarm"])
+
+    monkeypatch.setattr(rollout_http, "_post_json", post)
+    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", CURRENT_UPDATE_STARTED if state["dockerImage"] == CANDIDATE else PRIOR_UPDATE_STARTED))
+    monkeypatch.setattr(rollout_tasks, "_update_snapshot", lambda _name: ("completed", CURRENT_UPDATE_STARTED, "new"))
+    monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
+    monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec(state["dockerImage"], state["labelsSwarm"]["otel.service.version"]))
+    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda: None)
+    monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
+    monkeypatch.setattr(rollout_dokploy, "_wait_deployment", lambda *_args: {"deploymentId": "new", "status": "done"})
+    monkeypatch.setattr(rollout_tasks, "_verify_public", lambda _rev, instances: {url: instances for url in rollout_policy.health_urls()})
+    monkeypatch.setattr(rollout_http, "_request_json", lambda url, *_args: health(revision="baseline" if "baseline=" in url else REVISION))
+
+    attempts, sleeps = {"count": 0}, []
+
+    def fake_verify_tasks(_app, image, _rev, _elig, _conv=True, _pl=rollout_policy.PLACEMENT):
+        if image == CANDIDATE:
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise rollout_tasks.PredecessorDrainPendingError("Swarm task history contradicts the start-first rollout")
+        return task_proof()
+
+    monkeypatch.setattr(rollout_tasks, "_verify_tasks", fake_verify_tasks)
+    monkeypatch.setattr(rollout.time, "sleep", sleeps.append)
+    rollout.deploy()
+    assert attempts["count"] == 3 and sleeps == [5]
+    capsys.readouterr()
+
+    state = application()
+    clock = {"now": 0.0}
+    monkeypatch.setattr(rollout.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(rollout.time, "sleep", lambda _s: clock.__setitem__("now", clock["now"] + 500.0))
+    monkeypatch.setattr(
+        rollout_tasks, "_verify_tasks",
+        lambda _a, img, *_args: (_ for _ in ()).throw(rollout_tasks.PredecessorDrainPendingError("draining")) if img == CANDIDATE else task_proof(),
+    )
+    with pytest.raises(rollout_tasks.PredecessorDrainPendingError):
+        rollout.deploy()

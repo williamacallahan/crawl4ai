@@ -225,9 +225,24 @@ def _deploy() -> None:
     # Real rollouts require clean predecessor withdrawals. A no-op rerun
     # proves the live revision without attributing older withdrawals to this run.
     converged = not already_deployed
-    task_proof = rollout_tasks._verify_tasks(
-        app_name, candidate, revision, eligibility, converged, placement
+    drain_deadline = min(
+        deadline,
+        time.monotonic() + (rollout_policy.STOP_GRACE_NS / 1_000_000_000) + 30.0,
     )
+    while True:
+        try:
+            task_proof = rollout_tasks._verify_tasks(
+                app_name, candidate, revision, eligibility, converged, placement
+            )
+            break
+        except rollout_tasks.PredecessorDrainPendingError:
+            if not converged or time.monotonic() >= drain_deadline:
+                raise
+            time.sleep(5)
+            eligibility = rollout_tasks._eligible_nodes()
+            _, ready = eligibility
+            if rollout_policy.placement_capacity(len(ready), placement) < rollout_policy.REPLICAS:
+                raise RuntimeError("not enough Ready eligible nodes to place every replica")
     rollout_tasks.verify_route(base, api_key, application_id, app_name)
     public_instances = rollout_tasks._verify_public(revision, task_proof["instances"])
     post_public = rollout_dokploy._application(base, api_key, application_id)
