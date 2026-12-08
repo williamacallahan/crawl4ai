@@ -193,7 +193,7 @@ if not _current_api_tokens() and not _current_jwt_enabled():
         "service to loopback."
     )
 
-def get_default_browser_config() -> BrowserConfig:
+def get_default_browser_config(**overrides) -> BrowserConfig:
     """Get default BrowserConfig from config.yml.
 
     Egress hardening (TLS-verify on, pinning proxy so Chromium never resolves
@@ -201,13 +201,23 @@ def get_default_browser_config() -> BrowserConfig:
     the default config (/html, /screenshot, /pdf, /execute_js) gets the same
     DNS-rebinding / redirect-to-internal protection as /crawl, rather than
     relying on each handler to remember it."""
+    kwargs = {**config["crawler"]["browser"].get("kwargs", {}), **overrides}
     bc = BrowserConfig(
         extra_args=get_browser_extra_args(config),
-        **config["crawler"]["browser"].get("kwargs", {}),
+        **kwargs,
     )
     from egress_broker import enforce_egress
     enforce_egress(bc)
     return bc
+
+
+def get_screenshot_browser_config() -> BrowserConfig:
+    """Build a BrowserConfig for /screenshot with image/font/JS rendering enabled."""
+    screenshot_kwargs = {
+        **config.get("crawler", {}).get("browser", {}).get("screenshot_kwargs", {}),
+        "text_mode": False,
+    }
+    return get_default_browser_config(**screenshot_kwargs)
 
 # import logging
 # page_log = logging.getLogger("page_cap")
@@ -1103,7 +1113,7 @@ async def generate_screenshot(
             screenshot_format=body.screenshot_format,
             screenshot_quality=body.screenshot_quality,
         )
-        crawler = await get_crawler(get_default_browser_config())
+        crawler = await get_crawler(get_screenshot_browser_config())
         results = await _arun_before_deadline(crawler, body.url, cfg)
         _raise_for_crawl_failure(results[0])
         screenshot_data = results[0].screenshot

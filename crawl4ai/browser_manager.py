@@ -40,6 +40,7 @@ class RendererKill:
 
 _TELEMETRY_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 _MAX_RENDERER_PIDS = 16
+_SIGTRAP_ERROR_CODE = 5
 
 
 def _sanitize_telemetry_token(value: object, *, max_length: int = 64) -> Optional[str]:
@@ -194,18 +195,6 @@ def collect_renderer_crash_telemetry(
             resolved_crash = browser_manager.attribute_target_crash(
                 crashed_at, window, target_id=target_id, browser_pid=effective_pid,
             )
-        count = 1
-        if isinstance(browser_manager, BrowserManager):
-            browser_manager.renderer_crash_count += 1
-            count = browser_manager.renderer_crash_count
-        else:
-            existing_count = _coerce_optional_int(getattr(browser_manager, "renderer_crash_count", None))
-            if existing_count is not None and existing_count >= 0:
-                count = existing_count + 1
-                try:
-                    setattr(browser_manager, "renderer_crash_count", count)
-                except Exception:
-                    pass
         kill = renderer_kill if isinstance(renderer_kill, RendererKill) else None
         watchdog_kill_reason = None
         watchdog_renderer_pid = None
@@ -214,6 +203,42 @@ def collect_renderer_crash_telemetry(
             watchdog_renderer_pid = _coerce_optional_int(kill.renderer_pid)
         crash_status = resolved_crash.status if resolved_crash is not None else None
         error_code = resolved_crash.error_code if resolved_crash is not None else None
+        count = 1
+        if isinstance(browser_manager, BrowserManager):
+            browser_manager.renderer_crash_count += 1
+            count = browser_manager.renderer_crash_count
+            if kill is None:
+                browser_manager.unexpected_renderer_crash_count += 1
+                if error_code == _SIGTRAP_ERROR_CODE:
+                    browser_manager.fatal_crash_error_code = error_code
+        else:
+            existing_count = _coerce_optional_int(getattr(browser_manager, "renderer_crash_count", None))
+            if existing_count is not None and existing_count >= 0:
+                count = existing_count + 1
+                try:
+                    setattr(browser_manager, "renderer_crash_count", count)
+                except Exception:
+                    pass
+            if kill is None:
+                existing_unexpected = _coerce_optional_int(
+                    getattr(browser_manager, "unexpected_renderer_crash_count", None)
+                )
+                if existing_unexpected is not None and existing_unexpected >= 0:
+                    try:
+                        setattr(
+                            browser_manager,
+                            "unexpected_renderer_crash_count",
+                            existing_unexpected + 1,
+                        )
+                    except Exception:
+                        pass
+                if error_code == _SIGTRAP_ERROR_CODE and hasattr(
+                    browser_manager, "fatal_crash_error_code"
+                ):
+                    try:
+                        setattr(browser_manager, "fatal_crash_error_code", error_code)
+                    except Exception:
+                        pass
         resolved_target_id = (
             (resolved_crash.target_id if resolved_crash is not None else None)
             or _sanitize_telemetry_token(target_id)
@@ -1092,6 +1117,8 @@ class BrowserManager:
         # Recent CDP Target.targetCrashed events observed on this browser.
         self.target_crashes: deque[TargetCrashEvent] = deque(maxlen=16)
         self.renderer_crash_count: int = 0
+        self.unexpected_renderer_crash_count: int = 0
+        self.fatal_crash_error_code: Optional[int] = None
         self._target_crash_session = None
         self._target_crash_listener = None
         self._recycle_due = False
@@ -1188,6 +1215,8 @@ class BrowserManager:
         )
         if event is not None:
             self.target_crashes.append(event)
+            if event.error_code == _SIGTRAP_ERROR_CODE:
+                self.fatal_crash_error_code = event.error_code
         return event
 
     def matching_target_crashes(
@@ -1316,7 +1345,12 @@ class BrowserManager:
         recycle: admission closes, in-flight pages finish within the drain
         bound, then the browser restarts.
         """
-        if self._closing or self._recycling or self.pool_recycle_requested:
+        if (
+            self._closing
+            or self._recycling
+            or self.pool_recycle_requested
+            or self._pool_recycle_pending
+        ):
             return
         self.pool_recycle_reason = reason
         self._pool_recycle_pending = True
@@ -1374,6 +1408,8 @@ class BrowserManager:
         self.renderer_kills.clear()
         self.target_crashes.clear()
         self.renderer_crash_count = 0
+        self.unexpected_renderer_crash_count = 0
+        self.fatal_crash_error_code = None
         await self._attribute_browser_pid()
         await self._attach_target_crash_monitor()
         self.consecutive_failures = 0

@@ -22,6 +22,7 @@ from typing import Optional, Tuple
 from lxml import etree, html as lxml_html
 
 from .html_prefix import raw_element_end
+from .utils import unwrap_orphaned_noscript
 
 
 BLOCK_EVIDENCE_CHARS = 500_000
@@ -114,11 +115,14 @@ _TIER2_MAX_SIZE = 10000  # Only check tier 2 patterns on pages under 10KB
 # Tier 3: Structural integrity — catches silent blocks, anti-bot redirects,
 # incomplete renders that pass pattern detection but are structurally broken
 # ---------------------------------------------------------------------------
-_STRUCTURAL_MAX_SIZE = 50000  # Only check pages under 50KB
+_CONTENT_ELEMENT_TAGS = frozenset({
+    "p", "h1", "h2", "h3", "h4", "h5", "h6", "article", "section", "li", "td", "a", "pre",
+})
 _CONTENT_ELEMENTS_RE = re.compile(
     r'<(?:p|h[1-6]|article|section|li|td|a|pre)\b', re.IGNORECASE
 )
 _SCRIPT_TAG_RE = re.compile(r'<script\b', re.IGNORECASE)
+_BODY_START_CHUNK = 16384
 _INLINE_OPEN_RE = re.compile(r"<(script|style)(?=[ \t\n\r\f/>])", re.IGNORECASE | re.ASCII)
 _TAG_RE = re.compile(r'<[^>]+>')
 
@@ -175,15 +179,56 @@ class _BodyStartFinder(HTMLParser):
 def _body_start(html: str) -> Optional[int]:
     parser = _BodyStartFinder()
     try:
-        parser.feed(html)
-        parser.close()
+        for chunk_start in range(0, len(html), _BODY_START_CHUNK):
+            parser.feed(html[chunk_start:chunk_start + _BODY_START_CHUNK])
+            if parser.position is not None:
+                break
+        if parser.position is None:
+            parser.close()
     except Exception:
         return None
     if parser.position is None:
         return None
     line, column = parser.position
-    line_start = sum(len(part) + 1 for part in html.split("\n")[: line - 1])
+    line_start = 0
+    for _ in range(line - 1):
+        nl = html.find("\n", line_start)
+        if nl == -1:
+            return None
+        line_start = nl + 1
     return line_start + column
+
+
+def _clean_body_tree(html: str, body_start: Optional[int] = None):
+    """Parse <body> (or fragment) and strip scripts, styles, inert, and hidden subtrees."""
+    try:
+        if body_start is None:
+            body_start = _body_start(html)
+        source = (
+            html
+            if body_start is None
+            else '<html>' + html[body_start:] + '</html>'
+        )
+        # Browser serialization can omit nested </noscript>; unwrap orphaned openers
+        # so removing balanced <noscript> warnings never deletes real page content.
+        if "<noscript" in source.lower():
+            source = unwrap_orphaned_noscript(source)
+        body = lxml_html.document_fromstring(source).body
+        if body is None:
+            return None
+    except Exception:
+        return None
+    doomed = [
+        el for el in body.iter()
+        if el.tag in ('script', 'style', 'noscript', 'template')
+        or el.get('hidden') is not None
+        or _INLINE_HIDDEN_RE.search(el.get('style') or '')
+    ]
+    for el in doomed:
+        parent = el.getparent()
+        if parent is not None:
+            parent.remove(el)
+    return body
 
 
 def _visible_text_len(html: str, body_start: Optional[int] = None) -> Optional[int]:
@@ -202,29 +247,9 @@ def _visible_text_len(html: str, body_start: Optional[int] = None) -> Optional[i
     Fragments have no body tag and are parsed whole through the same hidden
     subtree removal path.
     """
-    try:
-        if body_start is None:
-            body_start = _body_start(html)
-        source = (
-            html
-            if body_start is None
-            else '<html>' + html[body_start:] + '</html>'
-        )
-        body = lxml_html.document_fromstring(source).body
-        if body is None:
-            return None
-    except Exception:
+    body = _clean_body_tree(html, body_start)
+    if body is None:
         return None
-    doomed = [
-        el for el in body.iter()
-        if el.tag in ('script', 'style')
-        or el.get('hidden') is not None
-        or _INLINE_HIDDEN_RE.search(el.get('style') or '')
-    ]
-    for el in doomed:
-        parent = el.getparent()
-        if parent is not None:
-            parent.remove(el)
     return len(body.text_content().strip())
 
 # ---------------------------------------------------------------------------
@@ -252,19 +277,22 @@ _BOM_LSTRIP_RE = re.compile(r'^[\s\ufeff]+')
 
 def _looks_like_data(html: str) -> bool:
     """Check if content looks like a JSON/XML API response (not an HTML block page)."""
-    stripped = _BOM_LSTRIP_RE.sub('', html)
-    if not stripped:
+    match = _BOM_LSTRIP_RE.match(html)
+    start = match.end() if match else 0
+    if start >= len(html):
         return False
+    first = html[start]
     # Raw JSON/XML (not wrapped in HTML)
-    if stripped[0] in ('{', '['):
+    if first in ('{', '['):
         return True
+    head = html[start:start + 500]
     # Browser-rendered JSON: browsers wrap raw JSON in <html><body><pre>{...}</pre>
-    if stripped[:10].lower().startswith(('<html', '<!')):
-        if re.search(r'<body[^>]*>\s*<pre[^>]*>\s*[{\[]', stripped[:500], re.IGNORECASE):
+    if head[:10].lower().startswith(('<html', '<!')):
+        if re.search(r'<body[^>]*>\s*<pre[^>]*>\s*[{\[]', head, re.IGNORECASE):
             return True
         return False
     # Feed and sitemap XML only; other < prefixed content is HTML.
-    return stripped[0] == '<' and bool(_XML_DATA_ROOT_RE.match(stripped))
+    return first == '<' and bool(_XML_DATA_ROOT_RE.match(html[start:start + 1024]))
 
 
 def _structural_integrity_check(html: str) -> Tuple[bool, str]:
@@ -272,15 +300,15 @@ def _structural_integrity_check(html: str) -> Tuple[bool, str]:
     Tier 3: Structural integrity check for pages that pass pattern detection
     but are structurally broken — incomplete renders, anti-bot redirects, empty shells.
 
-    Only applies to pages < 50KB that aren't JSON/XML.
+    Applies to HTML pages of any size (including > 50KB SPA/challenge shells)
+    that aren't JSON/XML.
 
     Returns:
         Tuple of (is_blocked, reason).
     """
     html_len = len(html)
 
-    # Skip large pages (unlikely to be block pages) and data responses
-    if html_len > _STRUCTURAL_MAX_SIZE or _looks_like_data(html):
+    if _looks_like_data(html):
         return False, ""
 
     signals = []
@@ -290,38 +318,42 @@ def _structural_integrity_check(html: str) -> Tuple[bool, str]:
     # HTML fragment (e.g. a css_selector-wrapped result starting with <div)
     # legitimately has no <body> tag, so its absence is not a structural
     # failure there — the remaining content/text signals handle fragments.
-    # Strip the BOM (U+FEFF) before slicing: ``str.lstrip()`` does NOT remove
-    # it (``'\ufeff'.isspace()`` is ``False``), so a BOM-prefixed fragment
-    # would survive the strip, miss the ``<`` prefix, fall back to the
-    # full-document branch, and be flagged for "no <body>" — breaking the
-    # carve-out this signal exists to provide. Mirrors ``_looks_like_data``.
-    _head = _BOM_LSTRIP_RE.sub('', html).lstrip()[:10].lower()
+    # Strip leading whitespace and BOM (U+FEFF) by offset slice without
+    # allocating a copy of multi-megabyte documents.
+    match = _BOM_LSTRIP_RE.match(html)
+    start = match.end() if match else 0
+    _head = html[start:start + 10].lower()
     _is_fragment = _head.startswith("<") and not _head.startswith(("<html", "<!"))
     body_start = _body_start(html)
     if not _is_fragment and body_start is None:
         return True, f"Structural: no <body> tag ({html_len} bytes)"
 
-    # Signal 2: Minimal visible text after stripping scripts/styles/tags and
-    # hidden subtrees. Otherwise a block page can pad with CSS-hidden text to
-    # bypass the minimal_text signal.
-    visible_len = _visible_text_len(html, body_start)
-    if visible_len is None:
+    # Signal 2 & 3: Minimal visible text and missing semantic content elements
+    # evaluated on the cleaned DOM so <script>/<style>/<noscript>/hidden subtrees
+    # (and literal HTML tags embedded inside JS bundles) cannot spoof content.
+    body = _clean_body_tree(html, body_start)
+    if body is not None:
+        visible_len = len(body.text_content().strip())
+        has_content_element = any(
+            el.tag in _CONTENT_ELEMENT_TAGS and bool(el.text_content().strip())
+            for el in body.iter()
+        )
+    else:
         # Unparseable markup: regex fallback without hidden-element exclusion.
         body_match = re.search(r'<body\b[^>]*>([\s\S]*)</body>', html, re.IGNORECASE)
         body_content = body_match.group(1) if body_match else html
         stripped, _ = _inline_evidence(body_content)
         visible_len = len(_TAG_RE.sub('', stripped).strip())
+        has_content_element = bool(_CONTENT_ELEMENTS_RE.search(stripped))
     if visible_len < 50:
         signals.append("minimal_text")
 
-    # Signal 3: No content elements (semantic HTML)
-    content_elements = len(_CONTENT_ELEMENTS_RE.findall(html))
-    if content_elements == 0:
+    if not has_content_element:
         signals.append("no_content_elements")
 
     # Signal 4: Script-heavy shell — scripts present but no content
-    script_count = len(_SCRIPT_TAG_RE.findall(html))
-    if script_count > 0 and content_elements == 0 and visible_len < 100:
+    has_scripts = bool(_SCRIPT_TAG_RE.search(html))
+    if has_scripts and not has_content_element and visible_len < 100:
         signals.append("script_heavy_shell")
 
     # Scoring

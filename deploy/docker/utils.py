@@ -196,6 +196,7 @@ DEFAULT_CONFIG = {
         },
         "browser": {
             "kwargs": {"headless": True, "text_mode": True, "avoid_ads": True},
+            "screenshot_kwargs": {"text_mode": False},
             "extra_args": [
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
@@ -279,6 +280,7 @@ class BrowserWatchdogSettings:
     browser_rss_mb: int = 600
     browser_probe_timeout_seconds: float = 5.0
     consecutive_failure_limit: int = 3
+    renderer_crash_limit: int = 2
 
     @classmethod
     def from_config(cls, config: dict) -> "BrowserWatchdogSettings":

@@ -275,9 +275,98 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         )
 
     def _raise_if_page_crashed(self, page: Page) -> None:
-        error = self._page_crash_errors.get(page)
+        crash_errors = getattr(self, "_page_crash_errors", None)
+        if not isinstance(crash_errors, dict):
+            return
+        try:
+            error = crash_errors.get(page)
+        except TypeError:
+            return
         if error is not None:
             raise error
+
+    _PAINT_SETTLE_JS = """
+        () => new Promise(resolve => {
+            const done = () => resolve(true);
+            const timer = setTimeout(done, 1500);
+            const waitFrames = () => {
+                if (typeof requestAnimationFrame !== 'function') {
+                    clearTimeout(timer);
+                    done();
+                    return;
+                }
+                requestAnimationFrame(() => requestAnimationFrame(() => {
+                    clearTimeout(timer);
+                    done();
+                }));
+            };
+            try {
+                const fontsReady = document.fonts && document.fonts.ready;
+                if (fontsReady && typeof fontsReady.then === 'function') {
+                    Promise.race([
+                        fontsReady.catch(() => undefined),
+                        new Promise(r => setTimeout(r, 1000)),
+                    ]).then(waitFrames);
+                    return;
+                }
+            } catch (_) {}
+            waitFrames();
+        })
+    """
+
+    async def _wait_for_paint_settle(
+        self,
+        page: Page,
+        *,
+        wait_for_load: bool = True,
+        load_timeout_ms: int = 5000,
+        paint_timeout_s: float = 2.0,
+    ) -> None:
+        """Wait for load state, web fonts, and double-rAF paint commit before capture."""
+        deadline = page_deadline.get()
+
+        def _remaining() -> Optional[float]:
+            if deadline is None:
+                return None
+            return deadline - asyncio.get_running_loop().time()
+
+        if wait_for_load:
+            remaining = _remaining()
+            if remaining is None or remaining > 0.05:
+                bounded_ms = (
+                    load_timeout_ms
+                    if remaining is None
+                    else max(50, min(load_timeout_ms, int(remaining * 1000)))
+                )
+                wait_fn = getattr(page, "wait_for_load_state", None)
+                if callable(wait_fn):
+                    try:
+                        awaitable = wait_fn("load", timeout=bounded_ms)
+                        if inspect.isawaitable(awaitable):
+                            await asyncio.wait_for(
+                                awaitable, timeout=(bounded_ms / 1000.0) + 0.5
+                            )
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        self._raise_if_page_crashed(page)
+
+        remaining = _remaining()
+        if remaining is not None and remaining <= 0.0:
+            return
+        bounded_s = (
+            paint_timeout_s if remaining is None else min(paint_timeout_s, remaining)
+        )
+        evaluate_fn = getattr(page, "evaluate", None)
+        if callable(evaluate_fn):
+            try:
+                awaitable = evaluate_fn(self._PAINT_SETTLE_JS)
+                if inspect.isawaitable(awaitable):
+                    await asyncio.wait_for(awaitable, timeout=bounded_s)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._raise_if_page_crashed(page)
 
     async def __aenter__(self):
         await self.start()
@@ -859,10 +948,15 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 pass
 
         async def _resolve_crash_telemetry(*, allow_yield: bool) -> RendererCrashTelemetry:
-            nonlocal crash_telemetry
+            nonlocal crash_telemetry, renderer_kill
             if crash_telemetry is not None:
                 return crash_telemetry
             effective_crashed_at = crashed_at if crashed_at is not None else time.monotonic()
+            if renderer_kill is None and isinstance(self.browser_manager, BrowserManager):
+                renderer_kill = self.browser_manager.attribute_renderer_kill(
+                    effective_crashed_at, RENDERER_KILL_ATTRIBUTION_WINDOW_SECONDS,
+                    browser_pid=browser_pid,
+                )
             resolved_target_id = cdp_target_crash.target_id if cdp_target_crash is not None else None
             if (
                 cdp_target_crash is None
@@ -1717,7 +1811,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             # Return complete response
             if robots_navigation is not None:
                 robots_navigation.raise_if_refused()
-            if renderer_crashed:
+            if renderer_crashed or cdp_target_crash is not None:
                 crash_info = await _resolve_crash_telemetry(allow_yield=True)
                 if renderer_kill is not None:
                     err = RendererResourceLimitError(renderer_kill, telemetry=crash_info)
@@ -1779,15 +1873,16 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                          or "timeout" in failure
                          or (cancelled and deadline is not None
                              and asyncio.get_running_loop().time() >= deadline))
-            if page is not None and not renderer_crashed and (timed_out or cancelled):
+            crashed = renderer_crashed or cdp_target_crash is not None
+            if page is not None and not crashed and (timed_out or cancelled):
                 await self._terminate_page(page, config.page_termination_timeout, execution_session)
             # Only faults of the browser itself count toward replacing it: a
             # batch of slow or dead target sites times out together, and
             # counting those recycled healthy browsers under live crawls.
-            if renderer_crashed or "target closed" in failure or "targetclosed" in failure or "has been closed" in failure:
+            if crashed or "target closed" in failure or "targetclosed" in failure or "has been closed" in failure:
                 if renderer_kill is None:
                     self.browser_manager.consecutive_failures += 1
-            if renderer_crashed:
+            if crashed:
                 crash_info = await _resolve_crash_telemetry(allow_yield=not cancelled)
                 if renderer_kill is not None:
                     if isinstance(error, RendererResourceLimitError) and error.telemetry is crash_info:
@@ -2413,6 +2508,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             Optional[str]: The base64-encoded screenshot, or None when capture failed
         """
         try:
+            await self._wait_for_paint_settle(page, wait_for_load=True)
             # Save original viewport so we can restore it after capture
             original_viewport = page.viewport_size
 
@@ -2477,6 +2573,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
 
                 await page.evaluate(f"window.scrollTo(0, {y_offset})")
                 await asyncio.sleep(scroll_delay)  # wait for render (respects scroll_delay config)
+                await self._wait_for_paint_settle(page, wait_for_load=False)
 
                 # Capture the current segment
                 seg_shot = await page.screenshot(full_page=False, type="jpeg", quality=85)
@@ -2548,7 +2645,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             Optional[str]: Base64-encoded screenshot, or None when capture failed
         """
         try:
-            # The page is already loaded, just take the screenshot
+            await self._wait_for_paint_settle(page, wait_for_load=True)
             screenshot = await page.screenshot(full_page=False)
             if screenshot_format == "webp":
                 return await asyncio.to_thread(

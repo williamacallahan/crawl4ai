@@ -179,6 +179,9 @@ crawler:
       browser_rss_mb: 600
       browser_probe_timeout_seconds: 5.0
       consecutive_failure_limit: 3
+      # Recycle after N unexpected renderer crashes on a live browser even if
+      # lighter pages succeed in between and reset consecutive_failures.
+      renderer_crash_limit: 2
   browser:
     kwargs:
       headless: true
@@ -200,6 +203,9 @@ crawler:
       # version (major.0.0.0) and the macOS platform token. The SDK default is
       # Chrome/116 (2023), which age-based WAF rules flag.
       user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/156.0.0.0 Safari/537.36"
+    # Screenshots need images, web fonts, and scripts rendered (not text_mode).
+    screenshot_kwargs:
+      text_mode: false
     extra_args:
       # - "--single-process"
       # SECURITY: --no-sandbox disables the Chromium renderer sandbox (a renderer

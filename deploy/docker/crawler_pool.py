@@ -28,7 +28,9 @@ from utils import (
 )
 
 from crawl4ai import AsyncWebCrawler, BrowserConfig
-from crawl4ai.browser_manager import BrowserManager, RendererKill
+from crawl4ai.browser_manager import (
+    _SIGTRAP_ERROR_CODE, BrowserManager, RendererKill, _coerce_optional_int,
+)
 
 logger = logging.getLogger(__name__)
 CONFIG = load_config()
@@ -433,6 +435,66 @@ def _detach_permanent() -> Optional[AsyncWebCrawler]:
     return crawler
 
 
+def _has_sigtrap_crash(manager: object) -> bool:
+    if _coerce_optional_int(getattr(manager, "fatal_crash_error_code", None)) == _SIGTRAP_ERROR_CODE:
+        return True
+    for event in getattr(manager, "target_crashes", ()) or ():
+        if _coerce_optional_int(getattr(event, "error_code", None)) == _SIGTRAP_ERROR_CODE:
+            return True
+    return False
+
+
+def _unexpected_crash_count(manager: object) -> int:
+    unexpected = _coerce_optional_int(getattr(manager, "unexpected_renderer_crash_count", None)) or 0
+    total = _coerce_optional_int(getattr(manager, "renderer_crash_count", None)) or 0
+    deliberate = len(getattr(manager, "renderer_kills", ()) or ())
+    return max(unexpected, max(0, total - deliberate))
+
+
+def _request_fault_recycle_if_needed(manager: object) -> bool:
+    """Drain and recycle a browser after SIGTRAP or fault/crash budget exhaustion."""
+    if (
+        getattr(manager, "_closing", False) is True
+        or getattr(manager, "_recycling", False) is True
+        or getattr(manager, "pool_recycle_requested", False) is True
+        or getattr(manager, "_pool_recycle_pending", False) is True
+    ):
+        return False
+    browser_pid = getattr(manager, "browser_pid", None)
+    if _has_sigtrap_crash(manager):
+        if hasattr(manager, "fatal_crash_error_code"):
+            manager.fatal_crash_error_code = None
+        manager.consecutive_failures = 0
+        logger.warning(
+            "Recycling browser pid=%s: fatal SIGTRAP renderer crash (error_code=%s)",
+            browser_pid, _SIGTRAP_ERROR_CODE,
+        )
+        BROWSER_RECYCLE_METRIC.labels(reason="renderer_sigtrap").inc()
+        manager.request_pool_recycle("renderer sigtrap crash")
+        return True
+    crash_count = _unexpected_crash_count(manager)
+    if crash_count >= WATCHDOG.renderer_crash_limit:
+        manager.consecutive_failures = 0
+        logger.warning(
+            "Recycling browser pid=%s: unexpected renderer crashes=%s >= %s",
+            browser_pid, crash_count, WATCHDOG.renderer_crash_limit,
+        )
+        BROWSER_RECYCLE_METRIC.labels(reason="renderer_crash_limit").inc()
+        manager.request_pool_recycle("renderer crash limit")
+        return True
+    failures = getattr(manager, "consecutive_failures", 0)
+    if (
+        isinstance(failures, int)
+        and not isinstance(failures, bool)
+        and failures >= WATCHDOG.consecutive_failure_limit
+    ):
+        # Drain, then restart: closing now would fail its in-flight crawls.
+        manager.consecutive_failures = 0
+        manager.request_pool_recycle("consecutive browser faults")
+        return True
+    return False
+
+
 def _is_live(crawler: AsyncWebCrawler) -> bool:
     """Return whether the crawler still owns a usable Playwright browser.
 
@@ -459,11 +521,7 @@ def _is_live(crawler: AsyncWebCrawler) -> bool:
             )
         if not live:
             return False
-        failures = getattr(manager, "consecutive_failures", 0)
-        if isinstance(failures, int) and failures >= WATCHDOG.consecutive_failure_limit:
-            # Drain, then restart: closing now would fail its in-flight crawls.
-            manager.consecutive_failures = 0
-            manager.request_pool_recycle("consecutive browser faults")
+        _request_fault_recycle_if_needed(manager)
         return True
     except Exception:
         return False
@@ -763,6 +821,10 @@ async def release_crawler(crawler: AsyncWebCrawler):
         if isinstance(leases, list) and leases:
             leases.pop().close()
         ADMISSION_SEM.release()
+    strategy = getattr(crawler, "crawler_strategy", None)
+    manager = getattr(strategy, "browser_manager", None)
+    if manager is not None:
+        _request_fault_recycle_if_needed(manager)
 
 
 async def _init_permanent_locked(
@@ -1128,17 +1190,15 @@ async def _probe_browser(crawler: AsyncWebCrawler) -> bool:
         or getattr(manager, "pool_recycle_requested", False) is True
     ):
         return True
-    failures = getattr(manager, "consecutive_failures", 0)
-    if isinstance(failures, int) and failures >= WATCHDOG.consecutive_failure_limit:
-        # Keep probing while pages drain: an unresponsive browser can exhaust
-        # its CDP failure budget even after ordinary faults request a restart.
-        manager.consecutive_failures = 0
-        manager.request_pool_recycle("consecutive browser faults")
+    _request_fault_recycle_if_needed(manager)
     if _is_recycling(crawler):
         return False
     browser = manager.browser
     if browser is None:
         return False
+    is_connected = getattr(browser, "is_connected", None)
+    if callable(is_connected) and is_connected() is False:
+        return True
     if getattr(manager, "_docker_health_browser", None) is not browser:
         manager._docker_health_browser = browser
         manager._docker_health_failures = 0
