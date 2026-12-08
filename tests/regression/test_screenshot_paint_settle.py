@@ -61,7 +61,8 @@ class _FakeScreenshotPage:
         load_error: Exception | None = None,
         require_load: bool = True,
         goto_delay: float = 0.0,
-        content_delay: float = 0.0,
+        load_delay: float = 0.0,
+        content_target_left: tuple[float, float] | None = None,
         crash_on_load: tuple[str, object] | None = None,
     ):
         self.context = context
@@ -72,12 +73,14 @@ class _FakeScreenshotPage:
         self.frames = []
         self.load_settled = False
         self.evals_since_boundary = 0
-        self.load_timeouts: list[int | None] = []
+        self.load_waits: list[tuple[str, int | None]] = []
         self.capture_states: list[tuple[bool, int]] = []
         self._load_error = load_error
         self._require_load = require_load
         self._goto_delay = goto_delay
-        self._content_delay = content_delay
+        self._load_delay = load_delay
+        self._content_target_left = content_target_left
+        self._crawl_started: float | None = None
         self._crash_on_load = crash_on_load
         self._png = _png_bytes(100, 100)
 
@@ -97,6 +100,7 @@ class _FakeScreenshotPage:
         return False
 
     async def goto(self, _url, **_kwargs):
+        self._crawl_started = asyncio.get_running_loop().time()
         if self._goto_delay:
             await asyncio.sleep(self._goto_delay)
         self.load_settled = False
@@ -109,13 +113,19 @@ class _FakeScreenshotPage:
         )
 
     async def content(self):
-        if self._content_delay:
-            await asyncio.sleep(self._content_delay)
+        if self._content_target_left is not None and self._crawl_started is not None:
+            budget_s, left_s = self._content_target_left
+            elapsed = asyncio.get_running_loop().time() - self._crawl_started
+            pause = (budget_s - left_s) - elapsed
+            if pause > 0:
+                await asyncio.sleep(pause)
         self.evals_since_boundary = 0
         return "<html><body><main><h1>Rendered</h1></main></body></html>"
 
     async def wait_for_load_state(self, state="load", timeout=None):
-        self.load_timeouts.append(timeout)
+        self.load_waits.append((state, timeout))
+        if state == "load" and self._load_delay:
+            await asyncio.sleep(self._load_delay)
         if state == "load" and self._crash_on_load is not None:
             event_name, payload = self._crash_on_load
             if event_name == "cdp":
@@ -298,9 +308,15 @@ async def test_public_screenshot_crawl_tolerates_load_timeout_and_surfaces_crash
 
 
 @pytest.mark.asyncio
-async def test_public_screenshot_crawl_respects_tight_page_timeout():
-    strategy, _manager, page = _strategy_with_page(
-        lambda ctx: _FakeScreenshotPage(ctx, goto_delay=0.06)
+async def test_public_screenshot_crawl_bounds_and_skips_tight_load_wait():
+    # (a) With >50 ms remaining, load wait runs with bounded timeout < 5000 ms
+    # and slow wait_for_load_state cancels cleanly on page_timeout without hanging.
+    strategy, _manager, tight_page = _strategy_with_page(
+        lambda ctx: _FakeScreenshotPage(
+            ctx,
+            load_delay=0.35,
+            content_target_left=(0.40, 0.20),
+        )
     )
     with pytest.raises((asyncio.TimeoutError, PlaywrightTimeoutError)):
         await strategy.crawl(
@@ -310,7 +326,32 @@ async def test_public_screenshot_crawl_respects_tight_page_timeout():
                 scan_full_page=False,
                 screenshot_wait_for=None,
                 wait_for_images=False,
-                page_timeout=40,
+                page_timeout=400,
             ),
         )
-    assert all(timeout is None or timeout > 0 for timeout in page.load_timeouts)
+    tight_load_waits = [t for state, t in tight_page.load_waits if state == "load"]
+    assert len(tight_load_waits) == 1
+    assert 0 < tight_load_waits[0] < 5000
+
+    # (b) With <=50 ms remaining on entry, load wait is skipped rather than
+    # passing a <=0 timeout, while paint settle and screenshot capture complete.
+    near_strategy, _near_mgr, near_page = _strategy_with_page(
+        lambda ctx: _FakeScreenshotPage(
+            ctx,
+            require_load=False,
+            content_target_left=(0.50, 0.03),
+        )
+    )
+    response = await near_strategy.crawl(
+        "https://target.example/page",
+        config=CrawlerRunConfig(
+            screenshot=True,
+            scan_full_page=False,
+            screenshot_wait_for=None,
+            wait_for_images=False,
+            page_timeout=500,
+        ),
+    )
+    assert [t for state, t in near_page.load_waits if state == "load"] == []
+    assert near_page.capture_states == [(False, 1)]
+    assert response.screenshot == base64.b64encode(near_page._png).decode("utf-8")

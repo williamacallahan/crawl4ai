@@ -10,6 +10,7 @@ from crawl4ai.antibot_detector import BLOCK_EVIDENCE_CHARS, is_blocked
 from crawl4ai.async_configs import BrowserConfig, CrawlerRunConfig
 from crawl4ai.async_logger import AsyncLogger
 from crawl4ai.async_webcrawler import AsyncWebCrawler
+from crawl4ai.cache_context import CacheMode
 from crawl4ai.models import AsyncCrawlResponse
 
 
@@ -174,11 +175,57 @@ async def test_truncated_large_head_does_not_false_positive_missing_body(tmp_pat
 
     result = await crawler.arun(
         url="https://example.com/giant-head",
-        config=CrawlerRunConfig(max_html_bytes=400_000),
+        config=CrawlerRunConfig(
+            max_html_bytes=400_000,
+            cache_mode=CacheMode.BYPASS,
+        ),
         truncate_html=True,
     )
     assert result.success is True
     assert "no <body> tag" not in (result.error_message or "")
+
+
+@pytest.mark.asyncio
+async def test_truncated_large_script_in_body_does_not_false_positive_shell(tmp_path):
+    doc_with_large_body_script = (
+        "<!doctype html><html><head><title>App</title></head><body>"
+        f"<script>window.__BOOT__='{_pad(BLOCK_EVIDENCE_CHARS)}';</script>"
+        "<article><h1>Report</h1>"
+        "<p>Real rendered article content positioned past 500 KB script.</p>"
+        "</article></body></html>"
+    )
+    assert is_blocked(
+        200, doc_with_large_body_script[:BLOCK_EVIDENCE_CHARS], truncated=True
+    ) == (False, "")
+
+    strategy = SimpleNamespace(
+        update_user_agent=lambda _ua: None,
+        crawl=AsyncMock(
+            return_value=AsyncCrawlResponse(
+                html=doc_with_large_body_script,
+                status_code=200,
+                response_headers={},
+            )
+        ),
+    )
+    crawler = AsyncWebCrawler(
+        crawler_strategy=strategy,
+        base_directory=str(tmp_path),
+        logger=AsyncLogger(verbose=False),
+    )
+    crawler.browser_config = BrowserConfig(headless=True)
+    crawler.ready = True
+
+    result = await crawler.arun(
+        url="https://example.com/large-body-script",
+        config=CrawlerRunConfig(
+            max_html_bytes=400_000,
+            cache_mode=CacheMode.BYPASS,
+        ),
+        truncate_html=True,
+    )
+    assert result.success is True
+    assert "script_heavy_shell" not in (result.error_message or "")
 
 
 def test_multi_mb_body_and_fragment_stay_within_event_loop_budget():

@@ -315,7 +315,7 @@ def _structural_integrity_check(
     """
     html_len = len(html)
 
-    if _looks_like_data(html):
+    if truncated or _looks_like_data(html):
         return False, ""
 
     signals = []
@@ -333,8 +333,6 @@ def _structural_integrity_check(
     _is_fragment = _head.startswith("<") and not _head.startswith(("<html", "<!"))
     body_start = _body_start(html)
     if not _is_fragment and body_start is None:
-        if truncated:
-            return False, ""
         return True, f"Structural: no <body> tag ({html_len} bytes)"
 
     # Signal 2 & 3: Minimal visible text and missing semantic content elements
