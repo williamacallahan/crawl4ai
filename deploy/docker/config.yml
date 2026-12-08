@@ -170,7 +170,7 @@ crawler:
       interval_seconds: 1.0
       renderer_cpu_cores: 0.9     # CPU use, or the busiest thread's on-CPU plus run-queue time, so host load cannot hide a spinner
       renderer_cpu_seconds: 65.0  # page_timeout (60 s) + termination (5 s): only renderers termination missed
-      renderer_rss_mb: 768
+      renderer_rss_mb: 1152
       # Summed RSS of one browser's non-renderer processes (browser, GPU,
       # utility, zygote); renderers have renderer_rss_mb. Idle production
       # browsers measure ~330-390 MiB (browser ~101-112, gpu ~44-51, audio
@@ -187,7 +187,7 @@ crawler:
       headless: true
       text_mode: true
       # Not memory_saving_mode: its 512 MiB V8 heap cap crashed JS-heavy
-      # renderers (~900 MiB of heap) before the 768 MiB renderer_rss_mb
+      # renderers (~900 MiB of heap) before the 1152 MiB renderer_rss_mb
       # watchdog could end them as a typed renderer_memory_limit outcome.
       # extra_args carries its cache-discard flag and a heap cap above the watchdog.
       avoid_ads: true
@@ -221,10 +221,10 @@ crawler:
       - "--disable-software-rasterizer"
       - "--aggressive-cache-discard"
       # Limits V8 old space, not renderer RSS or total replica memory. Above the
-      # 768 MiB watchdog so a heavy page (callosum.com/product, ~906 MiB heap)
-      # ends as renderer_memory_limit, yet low enough that pages growing between
-      # watchdog samples stay well inside the 4 GiB replica limit.
-      - "--js-flags=--max-old-space-size=1024"
+      # 1152 MiB watchdog so a heavy page completes within normal RSS spikes and
+      # runaway allocations end as renderer_memory_limit within 1 s samples,
+      # staying well inside the 4 GiB replica limit.
+      - "--js-flags=--max-old-space-size=1280"
       # --disable-web-security removed for security (enables cross-origin access)
       # --allow-insecure-localhost / --ignore-certificate-errors removed: they
       # disabled TLS verification for every crawl (MITM / SSRF-to-internal-TLS).

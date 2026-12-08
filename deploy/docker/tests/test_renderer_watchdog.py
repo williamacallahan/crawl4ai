@@ -220,7 +220,7 @@ def test_renderer_cpu_requires_sustained_window(pool, renderer_tree):
     assert renderer.killed == 1
     assert pool.RENDERER_KILLS == {"cpu": 1, "rss": 0}
     assert list(target.crawler_strategy.browser_manager.renderer_kills) == [
-        RendererKill(window, "cpu", renderer.pid, 1234, renderer.rss, 805306368,
+        RendererKill(window, "cpu", renderer.pid, 1234, renderer.rss, 1207959552,
                      cpu_cores=1.0, cpu_limit_cores=pool.WATCHDOG.renderer_cpu_cores)
     ]
 
@@ -296,11 +296,11 @@ def test_renderer_rss_limit_is_immediate_and_ignores_nonrenderers(pool, renderer
     assert renderer.killed == 1
     assert pool.get_pool_snapshot()["renderer_kills"] == {"cpu": 0, "rss": 1}
     assert list(target.crawler_strategy.browser_manager.renderer_kills) == [
-        RendererKill(1, "rss", renderer.pid, 1234, renderer.rss, 805306368)
+        RendererKill(1, "rss", renderer.pid, 1234, renderer.rss, 1207959552)
     ]
     assert (
         "pid=42 reason=rss browser_pid=1234 created_at=123.0 "
-        f"rss_bytes={renderer.rss} rss_limit_bytes=805306368"
+        f"rss_bytes={renderer.rss} rss_limit_bytes=1207959552"
     ) in caplog.text
 
 
@@ -325,7 +325,7 @@ def test_renderer_kill_attribution_requires_matching_owner_and_consumes_once(
 
     assert renderer.killed == 1
     record = RendererKill(
-        killed_at, reason, renderer.pid, 1234, renderer.rss, 805306368,
+        killed_at, reason, renderer.pid, 1234, renderer.rss, 1207959552,
         cpu_cores=1.0 if reason == "cpu" else None,
         cpu_limit_cores=pool.WATCHDOG.renderer_cpu_cores if reason == "cpu" else None,
     )
@@ -345,8 +345,8 @@ def test_renderer_kill_attribution_ignores_newer_kill_for_another_browser():
     from crawl4ai.browser_manager import BrowserManager
 
     manager = BrowserManager(BrowserConfig(headless=True, sleep_on_close=False))
-    cpu_kill = RendererKill(10, "cpu", 42, 1234, 1024, 805306368)
-    rss_kill = RendererKill(10.1, "rss", 43, 5678, 805306369, 805306368)
+    cpu_kill = RendererKill(10, "cpu", 42, 1234, 1024, 1207959552)
+    rss_kill = RendererKill(10.1, "rss", 43, 5678, 1207959553, 1207959552)
     manager.renderer_kills.extend([cpu_kill, rss_kill])
 
     assert manager.attribute_renderer_kill(10.3, 1, browser_pid=9999) is None
@@ -361,7 +361,7 @@ def test_excess_renderer_kills_do_not_attribute_an_unrelated_crash():
 
     manager = BrowserManager(BrowserConfig(headless=True, sleep_on_close=False))
     manager.renderer_kills.extend(
-        RendererKill(10, "cpu", pid, 1234, 1024, 805306368) for pid in range(42, 54)
+        RendererKill(10, "cpu", pid, 1234, 1024, 1207959552) for pid in range(42, 54)
     )
 
     assert manager.attribute_renderer_kill(10.1, 1) is None
@@ -411,7 +411,7 @@ def test_watchdog_settings_reject_invalid_values(field, value):
 
 
 def test_server_resource_settings_and_defaults():
-    assert BrowserWatchdogSettings.from_config({}).renderer_rss_mb == 768
+    assert BrowserWatchdogSettings.from_config({}).renderer_rss_mb == 1152
     assert CrawlResourceSettings.from_config({}).max_iframes == 20
     with pytest.raises(ValueError, match="max_iframes"):
         CrawlResourceSettings.from_config({"crawler": {"base_config": {"max_iframes": 0}}})

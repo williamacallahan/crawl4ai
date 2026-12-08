@@ -276,7 +276,7 @@ class BrowserWatchdogSettings:
     interval_seconds: float = 1.0
     renderer_cpu_cores: float = 0.9
     renderer_cpu_seconds: float = 65.0
-    renderer_rss_mb: int = 768
+    renderer_rss_mb: int = 1152
     browser_rss_mb: int = 600
     browser_probe_timeout_seconds: float = 5.0
     consecutive_failure_limit: int = 3
