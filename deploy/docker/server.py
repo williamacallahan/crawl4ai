@@ -193,7 +193,7 @@ if not _current_api_tokens() and not _current_jwt_enabled():
         "service to loopback."
     )
 
-def get_default_browser_config(**overrides) -> BrowserConfig:
+def get_default_browser_config(*, extra_args=None, **overrides) -> BrowserConfig:
     """Get default BrowserConfig from config.yml.
 
     Egress hardening (TLS-verify on, pinning proxy so Chromium never resolves
@@ -202,8 +202,11 @@ def get_default_browser_config(**overrides) -> BrowserConfig:
     DNS-rebinding / redirect-to-internal protection as /crawl, rather than
     relying on each handler to remember it."""
     kwargs = {**config["crawler"]["browser"].get("kwargs", {}), **overrides}
+    resolved_extra_args = (
+        get_browser_extra_args(config) if extra_args is None else list(extra_args)
+    )
     bc = BrowserConfig(
-        extra_args=get_browser_extra_args(config),
+        extra_args=resolved_extra_args,
         **kwargs,
     )
     from egress_broker import enforce_egress
@@ -211,13 +214,23 @@ def get_default_browser_config(**overrides) -> BrowserConfig:
     return bc
 
 
-def get_screenshot_browser_config() -> BrowserConfig:
-    """Build a BrowserConfig for /screenshot with image/font/JS rendering enabled."""
+def get_visual_browser_config() -> BrowserConfig:
+    """Visual capture BrowserConfig (/screenshot, /pdf) with images, JS, and fonts enabled."""
     screenshot_kwargs = {
         **config.get("crawler", {}).get("browser", {}).get("screenshot_kwargs", {}),
         "text_mode": False,
     }
-    return get_default_browser_config(**screenshot_kwargs)
+    extra_args = [
+        arg
+        for arg in get_browser_extra_args(config)
+        if arg != "--disable-software-rasterizer"
+    ]
+    return get_default_browser_config(extra_args=extra_args, **screenshot_kwargs)
+
+
+def get_screenshot_browser_config() -> BrowserConfig:
+    """Build a BrowserConfig for /screenshot with image/font/JS rendering enabled."""
+    return get_visual_browser_config()
 
 # import logging
 # page_log = logging.getLogger("page_cap")
@@ -1159,7 +1172,7 @@ async def generate_pdf(
     crawler = None
     try:
         cfg = server_crawler_config(config, pdf=True)
-        crawler = await get_crawler(get_default_browser_config())
+        crawler = await get_crawler(get_visual_browser_config())
         results = await _arun_before_deadline(crawler, body.url, cfg)
         _raise_for_crawl_failure(results[0])
         pdf_data = results[0].pdf
