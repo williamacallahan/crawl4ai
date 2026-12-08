@@ -1,4 +1,5 @@
 import subprocess
+import threading
 from pathlib import Path
 
 import pytest
@@ -367,3 +368,133 @@ def test_sampling_failure_replaces_a_stale_healthy_sample(monkeypatch, tmp_path)
         "crawl4ai_coverage_sample_timestamp_seconds 1789000000.125\n"
     )
     assert state_path.read_bytes() == b"open\n"
+
+
+def test_write_sample_retries_once_on_census_change_and_bounds_repeated_change(
+    monkeypatch, tmp_path, capsys
+):
+    state_path = tmp_path / "state"
+    metrics_path = tmp_path / "metrics"
+    monkeypatch.setenv("CRAWL4AI_SWARM_SERVICE", "crawl4ai")
+    monkeypatch.setenv("CRAWL4AI_OBSERVER_STATE_PATH", str(state_path))
+    monkeypatch.setenv("CRAWL4AI_OBSERVER_METRICS_PATH", str(metrics_path))
+    monkeypatch.setattr(observer.time, "time", lambda: 1789000000.125)
+
+    attempts = iter([
+        observer.TaskCensusChangedError("Crawl4AI task census changed during coverage sampling"),
+        (observer.CoverageSnapshot(3, 3, 3, DESIRED_TASKS), observer.NetworkDbFdbComparison.INCONCLUSIVE),
+    ])
+
+    def flaky_sample(_service):
+        outcome = next(attempts)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(observer, "sample", flaky_sample)
+    observer.write_sample()
+
+    out = capsys.readouterr().out
+    assert out == ""
+    assert "crawl4ai_coverage_complete 1\n" in metrics_path.read_text()
+
+    calls = 0
+
+    def always_changing(_service):
+        nonlocal calls
+        calls += 1
+        raise observer.TaskCensusChangedError("Crawl4AI task census changed during coverage sampling")
+
+    monkeypatch.setattr(observer, "sample", always_changing)
+    observer.write_sample()
+    assert calls == 2
+    assert "crawl4ai coverage sampling failed: TaskCensusChangedError" in capsys.readouterr().out
+    assert "crawl4ai_coverage_complete 0\n" in metrics_path.read_text()
+
+
+@pytest.mark.parametrize("update_state,expected_complete", [("updating", 1), ("completed", 0)])
+def test_sample_treats_healthy_start_first_overlap_as_complete_only_while_updating(
+    monkeypatch, update_state, expected_complete
+):
+    rows = [
+        {"ID": f"task-{i}", "Name": f"crawl4ai.{i + 1}", "Node": f"node-{i}",
+         "DesiredState": "Running", "CurrentState": "Running 1m"}
+        for i in range(4)
+    ]
+    runtimes = {
+        f"task-{i}": {
+            "container": f"container-{i}",
+            "addresses": {f"10.0.1.{i + 10}"},
+            "labels": {"otel.service.version": REVISION},
+        }
+        for i in range(4)
+    }
+    monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
+    monkeypatch.setattr(observer, "_verify_ingress_namespace", lambda _pid: None)
+    monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
+    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _service: (update_state, ""))
+    monkeypatch.setattr(observer, "_network_details", lambda: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
+    monkeypatch.setattr(rollout_tasks, "_task_runtime", lambda task_id, _net: runtimes[task_id])
+
+    def direct_health(url, *, network_namespace_pid):
+        if "10.0.1.13" in url:
+            raise rollout_http.CurlError("HTTP request failed: curl exit 7", 7)
+        rt = next(r for r in runtimes.values() if next(iter(r["addresses"])) in url)
+        return health(rt["container"], revision=REVISION)
+
+    monkeypatch.setattr(rollout_http, "_request_json", direct_health)
+    monkeypatch.setattr(observer, "_public_coverage", lambda _direct, _deadline: DESIRED_TASKS)
+    monkeypatch.setattr(observer, "_fdb_comparison", lambda *_args: observer.NetworkDbFdbComparison.MISSING)
+
+    snapshot, comparison = observer.sample("crawl4ai")
+    assert snapshot.complete == expected_complete
+    assert snapshot.authoritative_task_count == 4
+    assert snapshot.direct_healthy_count == 3
+    assert snapshot.public_covered_count == 3
+    if expected_complete:
+        assert comparison is observer.NetworkDbFdbComparison.INCONCLUSIVE
+
+
+def test_sample_parallelizes_direct_health_probes_and_logs_structured_failure(monkeypatch, caplog):
+    rows = [
+        {"ID": f"task0000000{i}", "Name": f"crawl4ai.{i + 1}", "Node": f"node-{i}",
+         "DesiredState": "Running", "CurrentState": "Running 1m"}
+        for i in range(3)
+    ]
+    runtimes = {
+        f"task0000000{i}": {
+            "container": f"container-{i}",
+            "addresses": {f"10.0.1.{i + 10}"},
+            "labels": {"otel.service.version": REVISION},
+        }
+        for i in range(3)
+    }
+    barrier = threading.Barrier(3, timeout=2.0)
+    monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
+    monkeypatch.setattr(observer, "_verify_ingress_namespace", lambda _pid: None)
+    monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
+    monkeypatch.setattr(observer, "_network_details", lambda: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
+    monkeypatch.setattr(rollout_tasks, "_task_runtime", lambda task_id, _net: runtimes[task_id])
+
+    def concurrent_health(url, *, network_namespace_pid):
+        barrier.wait()
+        if "10.0.1.10" in url:
+            raise rollout_http.CurlError("HTTP request failed: curl exit 7: Connection refused", 7)
+        rt = next(r for r in runtimes.values() if next(iter(r["addresses"])) in url)
+        return health(rt["container"], revision=REVISION)
+
+    monkeypatch.setattr(rollout_http, "_request_json", concurrent_health)
+    monkeypatch.setattr(observer, "_public_coverage", lambda _direct, _deadline: 2)
+    monkeypatch.setattr(observer, "_fdb_comparison", lambda *_args: observer.NetworkDbFdbComparison.INCONCLUSIVE)
+
+    with caplog.at_level("WARNING", logger="swarm_observer"):
+        snapshot, _ = observer.sample("crawl4ai")
+
+    assert snapshot == observer.CoverageSnapshot(3, 2, 2, DESIRED_TASKS)
+    assert any(
+        "slot=crawl4ai.1" in rec.getMessage()
+        and "reason=CurlError" in rec.getMessage()
+        and "curl_exit=7" in rec.getMessage()
+        and "10.0.1.10" not in rec.getMessage()
+        for rec in caplog.records
+    )

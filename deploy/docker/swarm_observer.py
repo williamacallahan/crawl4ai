@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import logging
 import os
+import re
 import subprocess
 import tempfile
 import time
 import uuid
+from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import rollout_policy
 import rollout_http
@@ -22,6 +26,15 @@ import rollout_tasks
 DEFAULT_STATE_PATH = "/var/lib/crawl4ai-swarm-observer/episode.state"
 DEFAULT_METRICS_PATH = "/var/lib/crawl4ai-swarm-observer/metrics.prom"
 SAMPLE_DEADLINE_SECONDS = 45.0
+_MAX_DIRECT_PROBE_WORKERS = 8
+_LOG_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
+logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+
+
+class TaskCensusChangedError(RuntimeError):
+    """Swarm task membership changed while sampling coverage."""
 
 
 def _atomic_replace(
@@ -75,6 +88,7 @@ class CoverageSnapshot:
     # The service's own replica count, read live: an installed observer release
     # outlives replica-count changes, so a pinned count would go stale.
     desired_task_count: int
+    updating: bool = False
 
     def __post_init__(self) -> None:
         _validate_counts(
@@ -86,13 +100,21 @@ class CoverageSnapshot:
             raise TypeError("desired_task_count must be an integer")
         if self.desired_task_count < 0:
             raise ValueError("desired_task_count must not be negative")
+        if not isinstance(self.updating, bool):
+            raise TypeError("updating must be a bool")
 
     @property
     def complete(self) -> int:
+        if self.desired_task_count <= 0:
+            return 0
+        if self.updating:
+            return int(
+                self.authoritative_task_count >= self.desired_task_count
+                and self.direct_healthy_count >= self.desired_task_count
+                and self.public_covered_count >= self.desired_task_count
+            )
         return int(
-            self.desired_task_count > 0
-            and self.authoritative_task_count == self.desired_task_count
-            and self.authoritative_task_count
+            self.authoritative_task_count == self.desired_task_count
             == self.direct_healthy_count
             == self.public_covered_count
         )
@@ -248,19 +270,8 @@ def _fdb_comparison(
         expected[_overlay_mac(next(iter(address)))] = data_path_by_task[task_id]
     namespace = Path("/var/run/docker/netns") / f"1-{network_id[:12]}"
     result = subprocess.run(
-        [
-            "nsenter",
-            f"--net={namespace}",
-            "bridge",
-            "fdb",
-            "show",
-            "dev",
-            "vxlan0",
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=15,
+        ["nsenter", f"--net={namespace}", "bridge", "fdb", "show", "dev", "vxlan0"],
+        check=True, capture_output=True, text=True, timeout=15,
     )
     observed = {}
     seen_mac = set()
@@ -280,29 +291,67 @@ def _fdb_comparison(
     return NetworkDbFdbComparison.CONSISTENT
 
 
+def _run_bounded_parallel(
+    fn: Callable[[_T], _R], items: Sequence[_T], *, max_workers: int, deadline: float
+) -> list[_R]:
+    if not items:
+        return []
+    if time.monotonic() >= deadline:
+        raise TimeoutError("coverage sampling deadline expired")
+    executor = ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(items))))
+    timed_out = False
+    try:
+        futures = [executor.submit(fn, item) for item in items]
+        remaining = max(0.0, deadline - time.monotonic())
+        _, not_done = wait(futures, timeout=remaining)
+        if not_done:
+            timed_out = True
+            for future in not_done:
+                future.cancel()
+            raise TimeoutError("coverage sampling deadline expired")
+        return [future.result() for future in futures]
+    finally:
+        executor.shutdown(wait=not timed_out, cancel_futures=timed_out)
+
+
+def _probe_public_route(
+    route_item: tuple[int, str], direct_instance: dict[str, str], deadline: float
+) -> set[str]:
+    route_index, url = route_item
+    seen: set[str] = set()
+    attempts = (
+        max(rollout_policy.PUBLIC_PROOF_ATTEMPTS, len(direct_instance) * 8)
+        if len(direct_instance) > rollout_policy.REPLICAS
+        else rollout_policy.PUBLIC_PROOF_ATTEMPTS
+    )
+    for _ in range(attempts):
+        if time.monotonic() >= deadline:
+            raise TimeoutError("coverage sampling deadline expired")
+        try:
+            health = rollout_http._request_json(f"{url}?observer={uuid.uuid4()}")
+        except Exception as error:
+            logger.warning("crawl4ai public health probe failed: route=%s reason=%s", route_index, type(error).__name__)
+            break
+        instance = str(health.get("instance", "")) if isinstance(health, dict) else ""
+        if instance in direct_instance and rollout_tasks._exact_health(
+            health, direct_instance[instance]
+        ):
+            seen.add(instance)
+        if len(seen) == len(direct_instance):
+            break
+    return seen
+
+
 def _public_coverage(direct_instance: dict[str, str], deadline: float) -> int:
     if not direct_instance:
         return 0
-    observed = []
-    for url in rollout_policy.health_urls():
-        seen = set()
-        for _ in range(rollout_policy.PUBLIC_PROOF_ATTEMPTS):
-            if time.monotonic() >= deadline:
-                raise TimeoutError("coverage sampling deadline expired")
-            try:
-                health = rollout_http._request_json(f"{url}?observer={uuid.uuid4()}")
-            except Exception:
-                break
-            instance = (
-                str(health.get("instance", "")) if isinstance(health, dict) else ""
-            )
-            if instance in direct_instance and rollout_tasks._exact_health(
-                health, direct_instance[instance]
-            ):
-                seen.add(instance)
-            if len(seen) == len(direct_instance):
-                break
-        observed.append(seen)
+    urls = list(enumerate(rollout_policy.health_urls()))
+    observed = _run_bounded_parallel(
+        lambda item: _probe_public_route(item, direct_instance, deadline),
+        urls,
+        max_workers=len(urls),
+        deadline=deadline,
+    )
     return len(set.intersection(*observed))
 
 
@@ -321,6 +370,41 @@ def _verify_ingress_namespace(ingress_pid: int) -> None:
         )
 
 
+def _task_slot(row: dict[str, Any], index: int) -> str:
+    raw = str(row.get("Name") or "").strip()
+    cleaned = _LOG_TOKEN_RE.sub("", raw) if raw else ""
+    return cleaned[:64] if cleaned else f"slot_{index}"
+
+
+def _probe_task(
+    indexed_row: tuple[int, dict[str, Any]], network_id: str, ingress_pid: int, deadline: float
+) -> tuple[str, dict[str, Any] | None, tuple[str, str] | None]:
+    index, row = indexed_row
+    if time.monotonic() >= deadline:
+        raise TimeoutError("coverage sampling deadline expired")
+    task_id = str(row["ID"])
+    slot = _task_slot(row, index)
+    runtime: dict[str, Any] | None = None
+    try:
+        runtime = rollout_tasks._task_runtime(task_id[:12], network_id)
+        address = runtime["addresses"]
+        revision = str(runtime["labels"].get("otel.service.version", ""))
+        if len(address) != 1:
+            logger.warning("crawl4ai direct health probe skipped: slot=%s reason=unexpected_address_count address_count=%s", slot, len(address))
+            return task_id, runtime, None
+        health = rollout_http._request_json(f"http://{next(iter(address))}:11235/health", network_namespace_pid=ingress_pid)
+        if rollout_tasks._exact_health(health, revision) and health["instance"] == runtime["container"]:
+            return task_id, runtime, (runtime["container"], revision)
+        logger.warning("crawl4ai direct health probe failed: slot=%s reason=unhealthy_or_revision_mismatch", slot)
+        return task_id, runtime, None
+    except TimeoutError:
+        raise
+    except Exception as error:
+        extra = f" curl_exit={error.curl_exit}" if isinstance(error, rollout_http.CurlError) else ""
+        logger.warning("crawl4ai direct health probe failed: slot=%s reason=%s%s", slot, type(error).__name__, extra)
+        return task_id, runtime, None
+
+
 def sample(service_name: str) -> tuple[CoverageSnapshot, NetworkDbFdbComparison]:
     """Reuse the rollout verifier's task and health owners for one stable sample."""
     deadline = time.monotonic() + SAMPLE_DEADLINE_SECONDS
@@ -328,68 +412,45 @@ def sample(service_name: str) -> tuple[CoverageSnapshot, NetworkDbFdbComparison]
     ingress_pid = rollout_tasks._verify_ingress_host()
     _verify_ingress_namespace(ingress_pid)
     before = rollout_tasks._service_tasks(service_name)
-    current = [
-        row for row in before if str(row.get("DesiredState", "")).lower() == "running"
-    ]
+    current = [row for row in before if str(row.get("DesiredState", "")).lower() == "running"]
     authoritative_task_count = len(current)
     network = _network_details()
     data_path_by_task = {
-        str(task.get("Name", "")).rsplit(".", 1)[-1]: str(
-            (task.get("Info") or {}).get("Host IP", "")
-        )
-        for task in (network.get("Services") or {})
-        .get(service_name, {})
-        .get("Tasks", [])
+        str(task.get("Name", "")).rsplit(".", 1)[-1]: str((task.get("Info") or {}).get("Host IP", ""))
+        for task in (network.get("Services") or {}).get(service_name, {}).get("Tasks", [])
         if (task.get("Info") or {}).get("Host IP")
     }
-    runtime_by_task = {}
-    direct_instance = {}
-    for row in current:
-        if time.monotonic() >= deadline:
-            raise TimeoutError("coverage sampling deadline expired")
-        if not str(row.get("CurrentState", "")).startswith("Running "):
-            continue
-        task_id = str(row["ID"])
-        try:
-            runtime = rollout_tasks._task_runtime(task_id[:12], str(network["Id"]))
-            runtime_by_task[task_id] = runtime
-            address = runtime["addresses"]
-            revision = str(runtime["labels"].get("otel.service.version", ""))
-            if len(address) != 1:
-                continue
-            health = rollout_http._request_json(
-                f"http://{next(iter(address))}:11235/health",
-                network_namespace_pid=ingress_pid,
-            )
-            if (
-                rollout_tasks._exact_health(health, revision)
-                and health["instance"] == runtime["container"]
-            ):
-                direct_instance[runtime["container"]] = revision
-        except Exception:
-            continue
+    running_rows = [(i, row) for i, row in enumerate(current) if str(row.get("CurrentState", "")).startswith("Running ")]
+    network_id = str(network["Id"])
+    probed = _run_bounded_parallel(
+        lambda item: _probe_task(item, network_id, ingress_pid, deadline),
+        running_rows,
+        max_workers=_MAX_DIRECT_PROBE_WORKERS,
+        deadline=deadline,
+    )
+    runtime_by_task = {tid: rt for tid, rt, _ in probed if rt is not None}
+    direct_instance = {healthy[0]: healthy[1] for _, _, healthy in probed if healthy is not None}
+    updating = False
+    if authoritative_task_count > desired_task_count:
+        update_state, _ = rollout_tasks._update_state(service_name)
+        updating = update_state == "updating"
     snapshot = CoverageSnapshot(
-        authoritative_task_count,
-        len(direct_instance),
-        _public_coverage(direct_instance, deadline),
-        desired_task_count,
+        authoritative_task_count, len(direct_instance),
+        _public_coverage(direct_instance, deadline), desired_task_count, updating=updating,
     )
     if snapshot.complete or len(runtime_by_task) != authoritative_task_count:
         comparison = NetworkDbFdbComparison.INCONCLUSIVE
     else:
         try:
-            comparison = _fdb_comparison(
-                str(network["Id"]), current, runtime_by_task, data_path_by_task
-            )
+            comparison = _fdb_comparison(network_id, current, runtime_by_task, data_path_by_task)
         except Exception:
             comparison = NetworkDbFdbComparison.INCONCLUSIVE
     after_ids = {
-        str(row["ID"])
-        for row in rollout_tasks._service_tasks(service_name)
+        str(row["ID"]) for row in rollout_tasks._service_tasks(service_name)
         if str(row.get("DesiredState", "")).lower() == "running"
     }
     if after_ids != {str(row["ID"]) for row in current}:
-        raise RuntimeError("Crawl4AI task census changed during coverage sampling")
+        raise TaskCensusChangedError("Crawl4AI task census changed during coverage sampling")
     return snapshot, comparison
 
 
@@ -398,15 +459,23 @@ def _write_metrics(path: str | Path, metrics: str) -> None:
 
 
 def write_sample() -> None:
-    latch = CoverageEpisodeLatch(
-        os.environ.get("CRAWL4AI_OBSERVER_STATE_PATH", DEFAULT_STATE_PATH)
-    )
-    try:
-        snapshot, comparison = sample(os.environ["CRAWL4AI_SWARM_SERVICE"])
-    except Exception as error:
-        snapshot = CoverageSnapshot(0, 0, 0, 0)
-        comparison = NetworkDbFdbComparison.INCONCLUSIVE
-        print(f"crawl4ai coverage sampling failed: {type(error).__name__}", flush=True)
+    latch = CoverageEpisodeLatch(os.environ.get("CRAWL4AI_OBSERVER_STATE_PATH", DEFAULT_STATE_PATH))
+    service_name = os.environ["CRAWL4AI_SWARM_SERVICE"]
+    for attempt in range(2):
+        try:
+            snapshot, comparison = sample(service_name)
+            break
+        except Exception as error:
+            is_census_change = isinstance(error, TaskCensusChangedError) or (
+                isinstance(error, RuntimeError)
+                and "task census changed during coverage sampling" in str(error)
+            )
+            if attempt == 0 and is_census_change:
+                continue
+            snapshot = CoverageSnapshot(0, 0, 0, 0)
+            comparison = NetworkDbFdbComparison.INCONCLUSIVE
+            print(f"crawl4ai coverage sampling failed: {type(error).__name__}", flush=True)
+            break
     diagnostic = latch.observe(snapshot, comparison)
     if diagnostic is not None:
         print(diagnostic.text(), flush=True)

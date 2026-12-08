@@ -102,6 +102,7 @@ class RendererCrashTelemetry:
     crash_reason: Optional[str] = None
     watchdog_kill_reason: Optional[str] = None
     watchdog_renderer_pid: Optional[int] = None
+    last_renderer_rss_bytes: Optional[int] = None
 
     def to_dict(self) -> Dict[str, object]:
         data: Dict[str, object] = {
@@ -126,6 +127,8 @@ class RendererCrashTelemetry:
             data["watchdog_kill_reason"] = self.watchdog_kill_reason
         if self.watchdog_renderer_pid is not None:
             data["watchdog_renderer_pid"] = self.watchdog_renderer_pid
+        if self.last_renderer_rss_bytes is not None:
+            data["last_renderer_rss_bytes"] = self.last_renderer_rss_bytes
         return data
 
 
@@ -250,6 +253,11 @@ def collect_renderer_crash_telemetry(
             crash_reason = crash_status
         else:
             crash_reason = "target_page_crashed"
+        last_renderer_rss_bytes = _coerce_optional_int(
+            getattr(browser_manager, "last_renderer_rss_bytes", None)
+        )
+        if last_renderer_rss_bytes is not None and last_renderer_rss_bytes < 0:
+            last_renderer_rss_bytes = None
         return RendererCrashTelemetry(
             renderer_crashed=True,
             browser_pid=effective_pid,
@@ -262,6 +270,7 @@ def collect_renderer_crash_telemetry(
             crash_reason=crash_reason,
             watchdog_kill_reason=watchdog_kill_reason,
             watchdog_renderer_pid=watchdog_renderer_pid,
+            last_renderer_rss_bytes=last_renderer_rss_bytes,
         )
     except Exception:
         return RendererCrashTelemetry(
@@ -1120,6 +1129,7 @@ class BrowserManager:
         self.renderer_crash_count: int = 0
         self.unexpected_renderer_crash_count: int = 0
         self.fatal_crash_error_code: Optional[int] = None
+        self.last_renderer_rss_bytes: Optional[int] = None
         self._target_crash_session = None
         self._target_crash_listener = None
         self._recycle_due = False
@@ -1411,6 +1421,7 @@ class BrowserManager:
         self.renderer_crash_count = 0
         self.unexpected_renderer_crash_count = 0
         self.fatal_crash_error_code = None
+        self.last_renderer_rss_bytes = None
         await self._attribute_browser_pid()
         await self._attach_target_crash_monitor()
         self.consecutive_failures = 0

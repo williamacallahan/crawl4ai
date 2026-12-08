@@ -45,6 +45,9 @@ def sanitize_renderer_crash_telemetry(
         number = _safe_int(crash_telemetry.get(key))
         if number is not None:
             clean[key] = number
+    last_rss = _safe_int(crash_telemetry.get("last_renderer_rss_bytes"))
+    if last_rss is not None and last_rss >= 0:
+        clean["last_renderer_rss_bytes"] = last_rss
     raw_pids = crash_telemetry.get("renderer_pids")
     if isinstance(raw_pids, (list, tuple)):
         pids = [

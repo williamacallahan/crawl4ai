@@ -1088,6 +1088,30 @@ def _busiest_thread_cores(
     return max(increases, default=0) / 1e9 / elapsed_seconds
 
 
+_PAGE_SIZE = os.sysconf("SC_PAGE_SIZE")
+_PSUTIL_PROCESS_TYPE = psutil.Process
+
+
+def _read_statm_rss_bytes(pid: int, *, proc_root: str | Path = "/proc") -> int:
+    """Read resident set size in bytes from /proc/<pid>/statm."""
+    try:
+        with open(f"{proc_root}/{pid}/statm") as statm:
+            fields = statm.read().split()
+    except (FileNotFoundError, ProcessLookupError) as error:
+        raise psutil.NoSuchProcess(pid) from error
+    except PermissionError as error:
+        raise psutil.AccessDenied(pid) from error
+    if len(fields) < 2:
+        raise psutil.NoSuchProcess(pid)
+    return int(fields[1]) * _PAGE_SIZE
+
+
+def _process_rss_bytes(process) -> int:
+    if isinstance(process, _PSUTIL_PROCESS_TYPE):
+        return _read_statm_rss_bytes(process.pid)
+    return process.memory_info().rss
+
+
 def _watch_renderers(crawler: AsyncWebCrawler, now: float) -> set[tuple[int, float]]:
     """Sample renderers, and non-renderer RSS, under this manager's owned browser PID."""
     manager = crawler.crawler_strategy.browser_manager
@@ -1097,17 +1121,23 @@ def _watch_renderers(crawler: AsyncWebCrawler, now: float) -> set[tuple[int, flo
     try:
         browser_process = psutil.Process(browser_pid)
         descendants = browser_process.children(recursive=True)
-        tree_rss_bytes = browser_process.memory_info().rss
+        tree_rss_bytes = _process_rss_bytes(browser_process)
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         return set()
 
     seen = set()
+    max_renderer_rss_bytes: Optional[int] = None
     for process in descendants:
         try:
-            rss_bytes = process.memory_info().rss
+            rss_bytes = _process_rss_bytes(process)
             if "--type=renderer" not in process.cmdline():
                 tree_rss_bytes += rss_bytes
                 continue
+            max_renderer_rss_bytes = (
+                rss_bytes
+                if max_renderer_rss_bytes is None
+                else max(max_renderer_rss_bytes, rss_bytes)
+            )
             identity = (process.pid, process.create_time())
             seen.add(identity)
             cpu_times = process.cpu_times()
@@ -1165,6 +1195,8 @@ def _watch_renderers(crawler: AsyncWebCrawler, now: float) -> set[tuple[int, flo
             # Renderers exit while pages navigate; losing one during a sample
             # must not stop sampling the other browsers.
             continue
+    if max_renderer_rss_bytes is not None:
+        manager.last_renderer_rss_bytes = max_renderer_rss_bytes
     # Only a restart returns browser/GPU/utility/zygote growth (the permanent browser has
     # no idle TTL). Renderers are left out, or one heavy page would drain a fresh browser.
     tree_limit_bytes = WATCHDOG.browser_rss_mb * 1024 * 1024

@@ -273,7 +273,7 @@ class PoolAdmissionSettings:
 
 @dataclass(frozen=True)
 class BrowserWatchdogSettings:
-    interval_seconds: float = 5.0
+    interval_seconds: float = 1.0
     renderer_cpu_cores: float = 0.9
     renderer_cpu_seconds: float = 65.0
     renderer_rss_mb: int = 768
@@ -590,6 +590,8 @@ def format_renderer_crash_fields(
         fields.append(f"watchdog_kill_reason={clean['watchdog_kill_reason']}")
     if "watchdog_renderer_pid" in clean:
         fields.append(f"watchdog_renderer_pid={clean['watchdog_renderer_pid']}")
+    if "last_renderer_rss_bytes" in clean:
+        fields.append(f"last_renderer_rss_bytes={clean['last_renderer_rss_bytes']}")
     return fields
 
 

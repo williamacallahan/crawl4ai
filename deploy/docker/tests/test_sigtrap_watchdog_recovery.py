@@ -31,10 +31,12 @@ def _crawler(manager):
 
 
 def test_watchdog_settings_validate_renderer_crash_limit():
-    from utils import BrowserWatchdogSettings
+    from utils import BrowserWatchdogSettings, load_config
 
     defaults = BrowserWatchdogSettings.from_config({})
     assert defaults.renderer_crash_limit == 2
+    assert defaults.interval_seconds == 1.0
+    assert load_config()["crawler"]["pool"]["watchdog"]["interval_seconds"] == 1.0
 
     custom = BrowserWatchdogSettings.from_config(
         {"crawler": {"pool": {"watchdog": {"renderer_crash_limit": 4}}}}
@@ -209,3 +211,55 @@ async def test_probe_browser_flags_disconnected_browser_and_unattributed_sigtrap
     )
     await isolated_pool._probe_browser(_crawler(unattributed))
     assert reasons == ["renderer sigtrap crash"]
+
+
+def test_read_statm_rss_bytes_and_watch_renderers_records_last_rss(
+    isolated_pool, monkeypatch, tmp_path
+):
+    import os
+
+    proc_dir = tmp_path / "12345"
+    proc_dir.mkdir()
+    (proc_dir / "statm").write_text("1000 256 100 10 0 200 0\n")
+    assert isolated_pool._read_statm_rss_bytes(12345, proc_root=tmp_path) == 256 * isolated_pool._PAGE_SIZE
+    assert isolated_pool._read_statm_rss_bytes(os.getpid()) > 0
+
+    with pytest.raises(isolated_pool.psutil.NoSuchProcess):
+        isolated_pool._read_statm_rss_bytes(999999, proc_root=tmp_path)
+
+    manager = BrowserManager(browser_config=BrowserConfig(headless=True))
+    manager.browser_pid = 1234
+    renderers = [
+        SimpleNamespace(
+            pid=401,
+            cmdline=lambda: ["chrome", "--type=renderer"],
+            create_time=lambda: 10.0,
+            cpu_times=lambda: SimpleNamespace(user=0.0, system=0.0),
+            memory_info=lambda: SimpleNamespace(rss=128 * 1024 * 1024),
+            kill=lambda: None,
+        ),
+        SimpleNamespace(
+            pid=402,
+            cmdline=lambda: ["chrome", "--type=renderer"],
+            create_time=lambda: 11.0,
+            cpu_times=lambda: SimpleNamespace(user=0.0, system=0.0),
+            memory_info=lambda: SimpleNamespace(rss=640 * 1024 * 1024),
+            kill=lambda: None,
+        ),
+    ]
+    monkeypatch.setattr(
+        isolated_pool.psutil,
+        "Process",
+        lambda pid: SimpleNamespace(
+            children=lambda recursive=True: renderers,
+            memory_info=lambda: SimpleNamespace(rss=64 * 1024 * 1024),
+        ),
+    )
+    monkeypatch.setattr(isolated_pool, "_runnable_ns_by_tid", lambda _pid: {})
+
+    isolated_pool._watch_renderers(_crawler(manager), 1.0)
+    assert manager.last_renderer_rss_bytes == 640 * 1024 * 1024
+
+    telemetry = collect_renderer_crash_telemetry(manager, crashed_at=2.0)
+    assert telemetry.last_renderer_rss_bytes == 640 * 1024 * 1024
+    assert telemetry.to_dict()["last_renderer_rss_bytes"] == 640 * 1024 * 1024

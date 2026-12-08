@@ -102,6 +102,11 @@ def test_coverage_metrics_are_fixed_unlabeled_and_zero_is_incomplete():
     # Completeness follows the live service, not the pinned policy count.
     assert observer.CoverageSnapshot(4, 4, 4, 4).complete == 1
     assert observer.CoverageSnapshot(3, 3, 3, 6).complete == 0
+    # Start-first overlap during a Swarm update is complete once desired replicas are healthy and covered.
+    assert observer.CoverageSnapshot(8, 6, 6, 6, updating=True).complete == 1
+    assert observer.CoverageSnapshot(8, 8, 8, 6, updating=True).complete == 1
+    assert observer.CoverageSnapshot(8, 5, 5, 6, updating=True).complete == 0
+    assert observer.CoverageSnapshot(8, 6, 6, 6, updating=False).complete == 0
     with pytest.raises(ValueError, match="exceeds direct_healthy_count"):
         observer.CoverageSnapshot(3, 1, 2, 3)
 
@@ -117,6 +122,7 @@ def test_public_coverage_values_are_redacted_aggregate_counts(tmp_path):
         "direct_healthy_count",
         "public_covered_count",
         "desired_task_count",
+        "updating",
     ]
     assert [field.name for field in fields(observer.CoverageDiagnostic)] == [
         "authoritative_task_count",
@@ -131,6 +137,8 @@ def test_public_coverage_values_are_redacted_aggregate_counts(tmp_path):
     )
     with pytest.raises(TypeError, match="integer"):
         observer.CoverageSnapshot("task-id", 0, 0, 3)
+    with pytest.raises(TypeError, match="bool"):
+        observer.CoverageSnapshot(3, 3, 3, 3, updating="yes")  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="CoverageSnapshot"):
         observer.CoverageEpisodeLatch(tmp_path / "other-state").observe(
             object(), OBSERVER_MISMATCH

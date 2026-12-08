@@ -124,11 +124,16 @@ def test_sanitize_and_format_crash_telemetry_degrades_safely():
         "crash_status": "oom\r\nforged=1",
         "browser_pid": True,
         "renderer_pids": [101, "bad", -1, True, 202],
+        "last_renderer_rss_bytes": 700_000_000,
     })
     assert "renderer_crashed=true" in fields
     assert "crash_status=oomforged1" in fields
     assert "renderer_pids=101,202" in fields
+    assert "last_renderer_rss_bytes=700000000" in fields
     assert not any(field.startswith("browser_pid=") for field in fields)
+    assert "last_renderer_rss_bytes" not in (
+        sanitize_renderer_crash_telemetry({"renderer_crashed": True, "last_renderer_rss_bytes": -1}) or {}
+    )
 
 
 def test_md_terminal_middleware_forwards_crash_telemetry_without_breaking_success():
