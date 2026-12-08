@@ -1,0 +1,159 @@
+import asyncio
+from unittest.mock import AsyncMock
+
+import api
+import egress_broker
+import pytest
+from auth import create_access_token
+from crawl4ai.config import PAGE_TIMEOUT
+from crawl4ai.models import CrawlResult, MarkdownGenerationResult
+
+
+def _auth_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {create_access_token({'sub': 'test@example.com'})}"}
+
+
+def _stub_markdown_crawl(monkeypatch, *, result=None, captured=None):
+    crawl_result = result or CrawlResult(
+        url="https://example.test/",
+        html="<p>ok</p>",
+        success=True,
+        markdown=MarkdownGenerationResult(
+            raw_markdown="# ok",
+            markdown_with_citations="",
+            references_markdown="",
+            fit_markdown="# ok",
+        ),
+    )
+
+    async def fake_arun(_crawler, *args, **kwargs):
+        if captured is not None:
+            captured["config"] = kwargs["config"]
+        return crawl_result
+
+    monkeypatch.setattr(api, "validate_url_destination", lambda _url: None)
+    monkeypatch.setattr(api, "prefetch_archive", AsyncMock(return_value={}))
+    monkeypatch.setattr(api, "acquire_crawler", AsyncMock(return_value=object()))
+    monkeypatch.setattr(api, "_dispose_crawler", AsyncMock())
+    monkeypatch.setattr(api, "_crawler_arun", fake_arun)
+    monkeypatch.setattr(egress_broker, "enforce_egress", lambda _cfg: None)
+
+
+@pytest.mark.parametrize("requested_ms,expected_ms", [
+    (None, PAGE_TIMEOUT),
+    (1000, 1000),
+    (12000, 12000),
+    (300000, 300000),
+])
+def test_md_page_timeout_ms_threads_into_crawler_config(
+    stock_client, server_module, monkeypatch, requested_ms, expected_ms
+):
+    captured = {}
+    _stub_markdown_crawl(monkeypatch, captured=captured)
+    # Even if base_config carries a default page_timeout, an explicit request value wins.
+    if requested_ms is not None:
+        monkeypatch.setitem(server_module.config["crawler"]["base_config"], "page_timeout", 45000)
+
+    payload = {"url": "https://example.test/", "f": "raw"}
+    if requested_ms is not None:
+        payload["page_timeout_ms"] = requested_ms
+
+    response = stock_client.post("/md", json=payload, headers=_auth_headers())
+
+    assert response.status_code == 200, response.text
+    assert captured["config"].page_timeout == expected_ms
+
+
+@pytest.mark.parametrize("bad_value", [999, 0, -1, 300001, True, 12000.5])
+def test_md_page_timeout_ms_rejects_out_of_range_values(
+    stock_client, server_module, monkeypatch, bad_value
+):
+    called = False
+
+    async def spy(*_args, **_kwargs):
+        nonlocal called
+        called = True
+        raise AssertionError("handle_markdown_request must not run on invalid page_timeout_ms")
+
+    monkeypatch.setattr(server_module, "handle_markdown_request", spy)
+
+    response = stock_client.post(
+        "/md",
+        json={"url": "https://example.test/", "f": "raw", "page_timeout_ms": bad_value},
+        headers=_auth_headers(),
+    )
+
+    assert response.status_code == 422, response.text
+    assert not called
+
+
+@pytest.mark.parametrize("wall_clock_s,page_timeout_ms,expected_budget_s", [
+    (300, None, 300.0),
+    (300, 12000, 17.0),
+    (10, 12000, 10.0),
+    (0, 12000, 17.0),
+    (0, None, None),
+])
+def test_md_page_timeout_ms_caps_request_deadline_with_termination_headroom(
+    monkeypatch, wall_clock_s, page_timeout_ms, expected_budget_s
+):
+    from utils import load_config
+
+    cfg = load_config()
+    cfg["limits"]["wall_clock_s"] = wall_clock_s
+    cfg["crawler"]["base_config"]["page_termination_timeout"] = 5.0
+    _stub_markdown_crawl(monkeypatch)
+
+    observed_budgets = []
+    real_await = api._await_before_deadline
+
+    async def spy_await(awaitable, deadline_at):
+        now = asyncio.get_running_loop().time()
+        observed_budgets.append(None if deadline_at is None else deadline_at - now)
+        return await real_await(awaitable, deadline_at)
+
+    monkeypatch.setattr(api, "_await_before_deadline", spy_await)
+
+    asyncio.run(
+        api.handle_markdown_request(
+            object(),
+            "https://example.test/",
+            api.FilterType.RAW,
+            config=cfg,
+            page_timeout_ms=page_timeout_ms,
+        )
+    )
+
+    assert observed_budgets
+    if expected_budget_s is None:
+        assert all(budget is None for budget in observed_budgets)
+    else:
+        assert observed_budgets[0] == pytest.approx(expected_budget_s, abs=0.5)
+
+
+def test_md_page_timeout_returns_classified_502_page_timeout(
+    stock_client, server_module, monkeypatch, caplog
+):
+    from test_api_crawl_failures import _markdown_terminal_events
+
+    _stub_markdown_crawl(
+        monkeypatch,
+        result=CrawlResult(
+            url="https://example.test/",
+            html="",
+            success=False,
+            error_message="Error: Page timeout after 12000ms at async_crawler_strategy.py:807",
+        ),
+    )
+    caplog.set_level("INFO", logger=server_module.__name__)
+
+    response = stock_client.post(
+        "/md",
+        json={"url": "https://example.test/", "f": "raw", "page_timeout_ms": 12000},
+        headers=_auth_headers(),
+    )
+
+    assert response.status_code == 502
+    assert "Page timeout after 12000ms" in response.json()["detail"]
+    event, = _markdown_terminal_events(caplog)
+    assert " reason=page_timeout " in event

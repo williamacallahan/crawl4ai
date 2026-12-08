@@ -947,7 +947,9 @@ async def get_markdown(
     # the LLM endpoint is server-derived from the provider name only.
     markdown, result = await handle_markdown_request(
         redis, body.url, body.f, body.q, body.c, config, body.provider,
-        body.temperature, oversize_policy=body.oversize_policy if "oversize_policy" in body.model_fields_set else None,
+        body.temperature,
+        oversize_policy=body.oversize_policy if "oversize_policy" in body.model_fields_set else None,
+        page_timeout_ms=body.page_timeout_ms,
     )
     capture = markdown_capture(result)
     original_bytes = capture["html_original_bytes"]

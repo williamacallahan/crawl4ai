@@ -319,7 +319,7 @@ def apply_server_crawler_defaults(loaded_config, request_config, config):
 
 def server_crawler_config(config, **kwargs):
     """Construct a server-owned crawler config with canonical defaults."""
-    return apply_server_crawler_defaults(CrawlerRunConfig(**kwargs), {}, config)
+    return apply_server_crawler_defaults(CrawlerRunConfig(**kwargs), kwargs, config)
 
 
 class ReplicaPageDispatcher(MemoryAdaptiveDispatcher):
@@ -1082,6 +1082,7 @@ async def handle_markdown_request(
     temperature: Optional[float] = None,
     base_url: Optional[str] = None,
     oversize_policy: Optional[str] = None,
+    page_timeout_ms: Optional[int] = None,
 ) -> Tuple[Optional[str], CrawlResult]:
     """Return selected markdown alongside the render that produced it."""
     config = config or {}
@@ -1124,16 +1125,21 @@ async def handle_markdown_request(
         )
         from egress_broker import enforce_egress
         enforce_egress(browser_cfg)
-        crawler_config = server_crawler_config(
-            _cfg,
-            markdown_generator=md_generator,
-            scraping_strategy=LXMLWebScrapingStrategy(),
-            cache_mode=cache_mode,
-        )
+        crawler_kwargs = {
+            "markdown_generator": md_generator,
+            "scraping_strategy": LXMLWebScrapingStrategy(),
+            "cache_mode": cache_mode,
+        }
+        if page_timeout_ms is not None:
+            crawler_kwargs["page_timeout"] = page_timeout_ms
+        crawler_config = server_crawler_config(_cfg, **crawler_kwargs)
         # Fetch archive URLs through the node budget before taking a pooled
         # browser: the crawl runs on the raw body, so no browser touches
         # archive.org. A spent budget raises ArchiveBudgetSpent (429) here.
         seconds = wall_clock_seconds(_cfg)
+        if page_timeout_ms is not None:
+            page_wall_s = page_timeout_ms / 1000.0 + crawler_config.page_termination_timeout
+            seconds = min(seconds, page_wall_s) if seconds > 0 else page_wall_s
         deadline = asyncio.get_running_loop().time() + seconds if seconds > 0 else None
         responses = await _await_before_deadline(
             prefetch_archive(redis, _cfg, [decoded_url]), deadline
