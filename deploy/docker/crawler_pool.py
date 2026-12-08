@@ -29,7 +29,7 @@ from utils import (
 
 from crawl4ai import AsyncWebCrawler, BrowserConfig
 from crawl4ai.browser_manager import (
-    _SIGTRAP_ERROR_CODE, BrowserManager, RendererKill, _coerce_optional_int,
+    _SIGTRAP_ERROR_CODES, BrowserManager, RendererKill, _coerce_optional_int,
 )
 
 logger = logging.getLogger(__name__)
@@ -435,20 +435,24 @@ def _detach_permanent() -> Optional[AsyncWebCrawler]:
     return crawler
 
 
-def _has_sigtrap_crash(manager: object) -> bool:
-    if _coerce_optional_int(getattr(manager, "fatal_crash_error_code", None)) == _SIGTRAP_ERROR_CODE:
-        return True
+def _sigtrap_crash_code(manager: object) -> Optional[int]:
+    fatal_code = _coerce_optional_int(getattr(manager, "fatal_crash_error_code", None))
+    if fatal_code in _SIGTRAP_ERROR_CODES:
+        return fatal_code
     for event in getattr(manager, "target_crashes", ()) or ():
-        if _coerce_optional_int(getattr(event, "error_code", None)) == _SIGTRAP_ERROR_CODE:
-            return True
-    return False
+        event_code = _coerce_optional_int(getattr(event, "error_code", None))
+        if event_code in _SIGTRAP_ERROR_CODES:
+            return event_code
+    return None
 
 
 def _unexpected_crash_count(manager: object) -> int:
-    unexpected = _coerce_optional_int(getattr(manager, "unexpected_renderer_crash_count", None)) or 0
+    unexpected = _coerce_optional_int(getattr(manager, "unexpected_renderer_crash_count", None))
+    if unexpected is not None:
+        return max(0, unexpected)
     total = _coerce_optional_int(getattr(manager, "renderer_crash_count", None)) or 0
     deliberate = len(getattr(manager, "renderer_kills", ()) or ())
-    return max(unexpected, max(0, total - deliberate))
+    return max(0, total - deliberate)
 
 
 def _request_fault_recycle_if_needed(manager: object) -> bool:
@@ -461,13 +465,14 @@ def _request_fault_recycle_if_needed(manager: object) -> bool:
     ):
         return False
     browser_pid = getattr(manager, "browser_pid", None)
-    if _has_sigtrap_crash(manager):
+    sigtrap_code = _sigtrap_crash_code(manager)
+    if sigtrap_code is not None:
         if hasattr(manager, "fatal_crash_error_code"):
             manager.fatal_crash_error_code = None
         manager.consecutive_failures = 0
         logger.warning(
             "Recycling browser pid=%s: fatal SIGTRAP renderer crash (error_code=%s)",
-            browser_pid, _SIGTRAP_ERROR_CODE,
+            browser_pid, sigtrap_code,
         )
         BROWSER_RECYCLE_METRIC.labels(reason="renderer_sigtrap").inc()
         manager.request_pool_recycle("renderer sigtrap crash")

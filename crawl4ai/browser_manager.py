@@ -40,7 +40,8 @@ class RendererKill:
 
 _TELEMETRY_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 _MAX_RENDERER_PIDS = 16
-_SIGTRAP_ERROR_CODE = 5
+# Linux Chromium reports SIGTRAP as raw signal 5 or shell-style wait status 128 + 5 (133).
+_SIGTRAP_ERROR_CODES = frozenset({5, 133})
 
 
 def _sanitize_telemetry_token(value: object, *, max_length: int = 64) -> Optional[str]:
@@ -209,7 +210,7 @@ def collect_renderer_crash_telemetry(
             count = browser_manager.renderer_crash_count
             if kill is None:
                 browser_manager.unexpected_renderer_crash_count += 1
-                if error_code == _SIGTRAP_ERROR_CODE:
+                if error_code in _SIGTRAP_ERROR_CODES:
                     browser_manager.fatal_crash_error_code = error_code
         else:
             existing_count = _coerce_optional_int(getattr(browser_manager, "renderer_crash_count", None))
@@ -232,7 +233,7 @@ def collect_renderer_crash_telemetry(
                         )
                     except Exception:
                         pass
-                if error_code == _SIGTRAP_ERROR_CODE and hasattr(
+                if error_code in _SIGTRAP_ERROR_CODES and hasattr(
                     browser_manager, "fatal_crash_error_code"
                 ):
                     try:
@@ -1215,7 +1216,7 @@ class BrowserManager:
         )
         if event is not None:
             self.target_crashes.append(event)
-            if event.error_code == _SIGTRAP_ERROR_CODE:
+            if event.error_code in _SIGTRAP_ERROR_CODES:
                 self.fatal_crash_error_code = event.error_code
         return event
 

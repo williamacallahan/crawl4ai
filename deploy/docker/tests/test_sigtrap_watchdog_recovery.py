@@ -1,4 +1,4 @@
-"""Boundary tests for SIGTRAP (error_code=5), renderer_crash_count, and pool recycle."""
+"""Boundary tests for SIGTRAP (5/133), crash counts, and pool recycle."""
 
 import asyncio
 import time
@@ -48,9 +48,10 @@ def test_watchdog_settings_validate_renderer_crash_limit():
             )
 
 
+@pytest.mark.parametrize("sigtrap_code", [5, 133])
 @pytest.mark.asyncio
-async def test_sigtrap_error_code_5_recycles_on_release_and_clears_after_restart(
-    isolated_pool, monkeypatch
+async def test_sigtrap_error_codes_recycle_on_release_and_clear_after_restart(
+    isolated_pool, monkeypatch, sigtrap_code
 ):
     monkeypatch.setattr(isolated_pool, "ADMISSION_SEM", asyncio.Semaphore(1))
     await isolated_pool.ADMISSION_SEM.acquire()
@@ -72,13 +73,18 @@ async def test_sigtrap_error_code_5_recycles_on_release_and_clears_after_restart
 
     now = time.monotonic()
     manager.record_target_crash(
-        {"targetId": "target-5", "status": "crashed", "errorCode": 5},
+        {
+            "targetId": f"target-{sigtrap_code}",
+            "status": "crashed",
+            "errorCode": sigtrap_code,
+        },
         observed_at=now,
     )
     telemetry = collect_renderer_crash_telemetry(
-        manager, crashed_at=now, target_id="target-5"
+        manager, crashed_at=now, target_id=f"target-{sigtrap_code}"
     )
-    assert telemetry.error_code == 5
+    assert telemetry.error_code == sigtrap_code
+    assert manager.fatal_crash_error_code == sigtrap_code
     # Single SIGTRAP keeps consecutive_failures under limit (3).
     manager.consecutive_failures = 1
 
@@ -104,24 +110,38 @@ async def test_sigtrap_error_code_5_recycles_on_release_and_clears_after_restart
 
 
 @pytest.mark.asyncio
-async def test_intermittent_crashes_recycle_when_consecutive_failures_reset(
+async def test_claimed_deliberate_kills_do_not_trip_renderer_crash_limit(
     isolated_pool,
 ):
     manager = BrowserManager(browser_config=BrowserConfig(headless=True))
     manager.browser = SimpleNamespace(is_connected=lambda: True)
+    manager.browser_pid = 10
     manager._owns_browser_process = lambda: True
 
-    # Deliberate watchdog kill increments renderer_crash_count, not unexpected crashes.
-    kill = RendererKill(
-        killed_at=50.0,
-        reason="rss",
-        renderer_pid=99,
-        browser_pid=10,
-        rss_bytes=900,
-        rss_limit_bytes=700,
-    )
-    manager.renderer_kills.append(kill)
-    collect_renderer_crash_telemetry(manager, crashed_at=50.0, renderer_kill=kill)
+    # Two deliberate watchdog kills popped via attribute_renderer_kill leave
+    # renderer_kills empty while incrementing renderer_crash_count to limit (2).
+    for idx, reason in enumerate(("rss", "cpu")):
+        kill_ts = 50.0 + idx
+        manager.renderer_kills.append(
+            RendererKill(
+                killed_at=kill_ts,
+                reason=reason,
+                renderer_pid=90 + idx,
+                browser_pid=10,
+                rss_bytes=900,
+                rss_limit_bytes=700,
+            )
+        )
+        claimed = manager.attribute_renderer_kill(kill_ts, 2.0, browser_pid=10)
+        assert claimed is not None
+        collect_renderer_crash_telemetry(
+            manager, crashed_at=kill_ts, renderer_kill=claimed
+        )
+
+    assert len(manager.renderer_kills) == 0
+    assert manager.renderer_crash_count == 2
+    assert manager.unexpected_renderer_crash_count == 0
+
     crawler = _crawler(manager)
     assert isolated_pool._is_live(crawler) is True
     assert manager._pool_recycle_pending is False
@@ -146,15 +166,15 @@ async def test_intermittent_crashes_recycle_when_consecutive_failures_reset(
     assert manager._pool_recycle_pending is True
     assert manager.pool_recycle_reason == "renderer crash limit"
 
-    # Drain task finishes cleanly with mocked recycle hook.
     manager._restart_browser = AsyncMock(return_value=True)
     await asyncio.wait_for(manager._pool_recycle_task, timeout=2.0)
     await asyncio.wait_for(manager._recycle_task, timeout=2.0)
 
 
+@pytest.mark.parametrize("sigtrap_code", [5, 133])
 @pytest.mark.asyncio
 async def test_probe_browser_flags_disconnected_browser_and_unattributed_sigtrap(
-    isolated_pool,
+    isolated_pool, sigtrap_code
 ):
     disconnected_manager = SimpleNamespace(
         _closing=False,
@@ -174,7 +194,7 @@ async def test_probe_browser_flags_disconnected_browser_and_unattributed_sigtrap
         pool_recycle_requested=False,
         _pool_recycle_pending=False,
         consecutive_failures=0,
-        target_crashes=[TargetCrashEvent(observed_at=1.0, error_code=5)],
+        target_crashes=[TargetCrashEvent(observed_at=1.0, error_code=sigtrap_code)],
         request_pool_recycle=reasons.append,
         browser=SimpleNamespace(
             is_connected=lambda: True,
@@ -182,8 +202,7 @@ async def test_probe_browser_flags_disconnected_browser_and_unattributed_sigtrap
         ),
         default_context=None,
     )
-    # _probe_browser detects unattributed SIGTRAP in target_crashes immediately.
-    unattributed.browser.new_cdp_session = AsyncMock(
+    unattributed.browser.new_browser_cdp_session = AsyncMock(
         return_value=SimpleNamespace(
             send=AsyncMock(return_value={}), detach=AsyncMock()
         )

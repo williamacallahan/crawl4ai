@@ -515,6 +515,7 @@ class AsyncWebCrawler:
                                     if original_bytes is not None:
                                         # The markdown cut can remove a challenge script or make an
                                         # article look empty. Inspect the detector's own bounded window.
+                                        evidence_truncated = len(async_response.html) > BLOCK_EVIDENCE_CHARS
                                         evidence = async_response.html[:BLOCK_EVIDENCE_CHARS]
                                         async_response.html = html
                                         async_response.get_delayed_content = None
@@ -528,7 +529,10 @@ class AsyncWebCrawler:
                                         _block_reason = ""
                                     else:
                                         _blocked, _block_reason = is_blocked(
-                                            async_response.status_code, evidence if original_bytes is not None else html)
+                                            async_response.status_code,
+                                            evidence if original_bytes is not None else html,
+                                            truncated=evidence_truncated if original_bytes is not None else False,
+                                        )
                                     if original_bytes is not None:
                                         del evidence
                                     _target_outcome = _blocked

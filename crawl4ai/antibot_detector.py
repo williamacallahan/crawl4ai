@@ -26,6 +26,7 @@ from .utils import unwrap_orphaned_noscript
 
 
 BLOCK_EVIDENCE_CHARS = 500_000
+_UNSET = object()
 
 _CF_CHALLENGE_OPTIONS_RE = re.compile(r"window\._cf_chl_opt\s*=", re.IGNORECASE)
 _CF_INTERSTITIAL_TITLE_RE = re.compile(r"<title>\s*Just\s+a\s+moment", re.IGNORECASE)
@@ -199,16 +200,20 @@ def _body_start(html: str) -> Optional[int]:
     return line_start + column
 
 
-def _clean_body_tree(html: str, body_start: Optional[int] = None):
-    """Parse <body> (or fragment) and strip scripts, styles, inert, and hidden subtrees."""
+def _clean_body_tree(html: str, body_start: object = _UNSET):
+    """Parse bounded <body> (or fragment) and drop scripts, styles, inert, and hidden subtrees."""
     try:
-        if body_start is None:
+        if body_start is _UNSET:
             body_start = _body_start(html)
-        source = (
-            html
-            if body_start is None
-            else '<html>' + html[body_start:] + '</html>'
-        )
+        source = html if body_start is None else html[body_start:]
+        if len(source) > BLOCK_EVIDENCE_CHARS:
+            # Strip inline scripts/styles before slicing so massive inline blobs
+            # cannot hide visible body markup or stall synchronous lxml parsing.
+            source, _ = _inline_evidence(source)
+            if len(source) > BLOCK_EVIDENCE_CHARS:
+                source = source[:BLOCK_EVIDENCE_CHARS]
+        if body_start is not None:
+            source = "<html>" + source + "</html>"
         # Browser serialization can omit nested </noscript>; unwrap orphaned openers
         # so removing balanced <noscript> warnings never deletes real page content.
         if "<noscript" in source.lower():
@@ -220,18 +225,18 @@ def _clean_body_tree(html: str, body_start: Optional[int] = None):
         return None
     doomed = [
         el for el in body.iter()
-        if el.tag in ('script', 'style', 'noscript', 'template')
-        or el.get('hidden') is not None
-        or _INLINE_HIDDEN_RE.search(el.get('style') or '')
+        if el.tag in ("script", "style", "noscript", "template")
+        or el.get("hidden") is not None
+        or _INLINE_HIDDEN_RE.search(el.get("style") or "")
     ]
     for el in doomed:
-        parent = el.getparent()
-        if parent is not None:
-            parent.remove(el)
+        if el.getparent() is not None:
+            # drop_tree() preserves .tail text immediately following the removed element.
+            el.drop_tree()
     return body
 
 
-def _visible_text_len(html: str, body_start: Optional[int] = None) -> Optional[int]:
+def _visible_text_len(html: str, body_start: object = _UNSET) -> Optional[int]:
     """Length of body text, excluding scripts, styles, elements with the
     HTML5 ``hidden`` attribute, and inline-CSS-hidden subtrees.
 
@@ -295,7 +300,9 @@ def _looks_like_data(html: str) -> bool:
     return first == '<' and bool(_XML_DATA_ROOT_RE.match(html[start:start + 1024]))
 
 
-def _structural_integrity_check(html: str) -> Tuple[bool, str]:
+def _structural_integrity_check(
+    html: str, *, truncated: bool = False
+) -> Tuple[bool, str]:
     """
     Tier 3: Structural integrity check for pages that pass pattern detection
     but are structurally broken — incomplete renders, anti-bot redirects, empty shells.
@@ -326,6 +333,8 @@ def _structural_integrity_check(html: str) -> Tuple[bool, str]:
     _is_fragment = _head.startswith("<") and not _head.startswith(("<html", "<!"))
     body_start = _body_start(html)
     if not _is_fragment and body_start is None:
+        if truncated:
+            return False, ""
         return True, f"Structural: no <body> tag ({html_len} bytes)"
 
     # Signal 2 & 3: Minimal visible text and missing semantic content elements
@@ -340,8 +349,15 @@ def _structural_integrity_check(html: str) -> Tuple[bool, str]:
         )
     else:
         # Unparseable markup: regex fallback without hidden-element exclusion.
-        body_match = re.search(r'<body\b[^>]*>([\s\S]*)</body>', html, re.IGNORECASE)
-        body_content = body_match.group(1) if body_match else html
+        fallback_window = (
+            html[body_start:body_start + BLOCK_EVIDENCE_CHARS]
+            if body_start is not None
+            else html[:BLOCK_EVIDENCE_CHARS]
+        )
+        body_match = re.search(
+            r'<body\b[^>]*>([\s\S]*)</body>', fallback_window, re.IGNORECASE
+        )
+        body_content = body_match.group(1) if body_match else fallback_window
         stripped, _ = _inline_evidence(body_content)
         visible_len = len(_TAG_RE.sub('', stripped).strip())
         has_content_element = bool(_CONTENT_ELEMENTS_RE.search(stripped))
@@ -371,6 +387,8 @@ def is_blocked(
     status_code: Optional[int],
     html: str,
     error_message: Optional[str] = None,
+    *,
+    truncated: bool = False,
 ) -> Tuple[bool, str]:
     """
     Detect if a crawl result indicates anti-bot blocking.
@@ -476,7 +494,7 @@ def is_blocked(
             return True, f"Near-empty content ({len(stripped)} bytes) with HTTP 200"
 
     # --- Tier 3: Structural integrity (catches silent blocks, redirects, incomplete renders) ---
-    _blocked, _reason = _structural_integrity_check(html)
+    _blocked, _reason = _structural_integrity_check(html, truncated=truncated)
     if _blocked:
         return True, _reason
 
