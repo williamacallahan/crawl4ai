@@ -442,8 +442,8 @@ def test_worker_proxy_lifecycle_wraps_execution_and_cleanup(monkeypatch, worker_
     monkeypatch.setattr(crawl_job_worker, "setup_logging", lambda _config: None)
     monkeypatch.setattr(crawl_job_worker, "build_redis_url", lambda _config: "redis://test")
     monkeypatch.setattr(
-        crawl_job_worker.aioredis,
-        "from_url",
+        crawl_job_worker,
+        "resilient_redis_from_url",
         lambda *_args, **_kwargs: FakeRedis(),
     )
     monkeypatch.setattr(crawl_job_worker, "CrawlJobQueue", lambda *_args: object())

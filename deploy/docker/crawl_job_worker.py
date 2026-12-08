@@ -23,12 +23,11 @@ from crawler_pool import close_all, janitor, use_worker_admission_wait
 from egress_broker import TargetResolutionUnavailable
 from egress_proxy import start_pinning_proxy, stop_pinning_proxy
 from fastapi import HTTPException
-from redis import asyncio as aioredis
 from redis.exceptions import AuthenticationError as RedisAuthenticationError
 from redis.exceptions import AuthorizationError as RedisAuthorizationError
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
-from redis_config import RESILIENT_CLIENT_KWARGS, build_redis_url
+from redis_config import build_redis_url, resilient_redis_from_url
 from utils import RETRY_BUDGET_EXHAUSTED, load_config, setup_logging, worker_exception_outcome
 from webhook import WebhookDeliveryService
 
@@ -432,9 +431,7 @@ class CrawlJobWorker:
 async def run_worker() -> None:
     config = load_config()
     setup_logging(config)
-    redis = aioredis.from_url(
-        build_redis_url(config), decode_responses=False, **RESILIENT_CLIENT_KWARGS
-    )
+    redis = resilient_redis_from_url(build_redis_url(config), decode_responses=False)
     queue = CrawlJobQueue(redis, config)
     consumer = f"{socket.gethostname()}-{os.getpid()}"
     use_worker_admission_wait()

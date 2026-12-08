@@ -74,13 +74,16 @@ from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import OutOfMemoryError as RedisOutOfMemoryError
 from redis.exceptions import TimeoutError as RedisTimeoutError
 from redis_config import (
+    RESILIENT_CLIENT_KWARGS as _REDIS_RESILIENT_KWARGS,  # noqa: F401
+)
+from redis_config import (
     build_rate_limit_storage_uri as _build_rate_limit_storage_uri,
 )
 from redis_config import (
-    RESILIENT_CLIENT_KWARGS as _REDIS_RESILIENT_KWARGS,
+    build_redis_url as _build_redis_url,
 )
 from redis_config import (
-    build_redis_url as _build_redis_url,
+    resilient_redis_from_url as _resilient_redis_from_url,
 )
 from schemas import (
     ArchiveFetchRequest,
@@ -430,7 +433,7 @@ async def monitor_ui_redirect():
     return RedirectResponse("/dashboard")
 
 # ─────────────────── infra / middleware  ─────────────────────
-redis = aioredis.from_url(_build_redis_url(config), **_REDIS_RESILIENT_KWARGS)
+redis = _resilient_redis_from_url(_build_redis_url(config))
 
 limiter = Limiter(
     key_func=get_remote_address,

@@ -6,8 +6,12 @@ the same authenticated URL shape.
 """
 
 import os
+from collections.abc import Iterable
+from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
+from redis import asyncio as aioredis
+from redis.asyncio.connection import AbstractConnection, Connection, ConnectionPool, SSLConnection
 from redis.asyncio.retry import Retry
 from redis.backoff import EqualJitterBackoff
 
@@ -57,12 +61,66 @@ def build_redis_url(config: dict) -> str:
 # the health PING's own retry inside each attempt, so a command can take ~39s
 # to fail: a caller with a tighter deadline (/health, startup, leases) bounds
 # its call with wait_for.
+class _ResilientConnectionMixin(AbstractConnection):
+    """Treat closing/lost asyncio transports as disconnected so Retry reconnects cleanly."""
+
+    @property
+    def is_connected(self) -> bool:
+        if self._reader is None or self._writer is None:
+            return False
+        if self._writer.is_closing():
+            return False
+        transport = getattr(self._writer, "transport", None)
+        if transport is not None and (
+            transport.is_closing() or getattr(transport, "_write_ready", True) is None
+        ):
+            return False
+        return True
+
+    async def _send_packed_command(self, command: Iterable[bytes]) -> None:
+        try:
+            await super()._send_packed_command(command)
+        except TypeError as exc:
+            if self._writer is None or self._writer.is_closing() or not self.is_connected:
+                raise aioredis.ConnectionError("Redis transport closed during write") from exc
+            raise
+
+
+class ResilientAsyncConnection(_ResilientConnectionMixin, Connection):
+    pass
+
+
+class ResilientAsyncSSLConnection(_ResilientConnectionMixin, SSLConnection):
+    pass
+
+
+class ResilientConnectionPool(ConnectionPool):
+    def __init__(
+        self,
+        connection_class: type[AbstractConnection] = ResilientAsyncConnection,
+        **kwargs: Any,
+    ) -> None:
+        if connection_class is Connection:
+            connection_class = ResilientAsyncConnection
+        elif connection_class is SSLConnection:
+            connection_class = ResilientAsyncSSLConnection
+        super().__init__(connection_class=connection_class, **kwargs)
+
+
 RESILIENT_CLIENT_KWARGS = {
     "health_check_interval": 30,
     "socket_keepalive": True,
     "socket_connect_timeout": 2.0,
     "retry": Retry(EqualJitterBackoff(cap=1.0, base=0.05), retries=22),
 }
+
+
+def resilient_redis_from_url(url: str, **overrides: Any) -> aioredis.Redis:
+    """Build an async Redis client preserving closing-transport guards for both redis:// and rediss://."""
+    kwargs = dict(RESILIENT_CLIENT_KWARGS)
+    kwargs.update(overrides)
+    pool = ResilientConnectionPool.from_url(url, **kwargs)
+    return aioredis.Redis(connection_pool=pool)
 
 
 def build_rate_limit_storage_uri(config: dict) -> str:
