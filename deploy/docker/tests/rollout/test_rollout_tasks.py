@@ -310,3 +310,13 @@ def test_service_overlay_network_refuses_anything_but_exactly_one_network(monkey
     monkeypatch.setattr(rollout_tasks.subprocess, "run", run)
     with pytest.raises(RuntimeError, match="exactly one overlay network"):
         rollout_tasks._service_overlay_network("crawl4ai")
+
+
+def test_service_overlay_network_refusal_names_the_attached_targets(monkeypatch):
+    def run(command, **_kwargs):
+        networks = [{"Target": "net-a"}, {"Target": "net-b"}]
+        return subprocess.CompletedProcess(command, 0, json.dumps(networks) + "\n", "")
+
+    monkeypatch.setattr(rollout_tasks.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match=r"found 2: \['net-a', 'net-b'\]"):
+        rollout_tasks._service_overlay_network("crawl4ai")

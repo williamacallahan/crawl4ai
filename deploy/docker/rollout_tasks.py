@@ -45,7 +45,7 @@ def _service_overlay_network(app_name: str) -> dict[str, Any]:
     if len(targets) != 1 or not targets[0]:
         raise RuntimeError(
             f"service {app_name} must attach to exactly one overlay network, "
-            f"found {len(targets)}"
+            f"found {len(targets)}: {targets}"
         )
     inspected = subprocess.run(
         ["docker", "network", "inspect", "--verbose", targets[0]],
