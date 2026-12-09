@@ -26,11 +26,16 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import logging
 import os
+import re
 import socket
 import unicodedata
 from dataclasses import dataclass
+from typing import NoReturn
 from urllib.parse import urlparse
+
+logger = logging.getLogger(__name__)
 
 # Operator escape hatch for trusted internal deployments (off by default).
 ALLOW_INTERNAL = os.environ.get("CRAWL4AI_ALLOW_INTERNAL_URLS", "false").lower() == "true"
@@ -102,6 +107,19 @@ def in_operator_zone(host: str) -> bool:
 def _is_internal_name(host: str) -> bool:
     low = host.lower()
     return low in _BLOCKED_HOSTNAMES or low.startswith("host.docker.internal")
+
+
+def refuse_operator_zone(host: str) -> NoReturn:
+    """Log the refused name, then raise the opaque refusal.
+
+    The refusal reaches the caller without the name, so this line is the only
+    record of which operator zone a fetch aimed at; an alert reads it. The name
+    is folded to its ASCII form and stripped of anything a log line could not
+    carry as one token, so a hostile URL cannot forge a second field.
+    """
+    token = re.sub(r"[^a-z0-9._-]", "?", _ascii_host(host))
+    logger.warning("event=operator_zone_refused host=%s", token[:253])
+    raise EgressBlocked()
 
 
 class EgressBlocked(Exception):
@@ -185,7 +203,7 @@ def assert_host_allowed(host: str, port: int = 0) -> None:
     """Resolve `host` and reject if ANY answer is non-global. Opaque on failure."""
     # The internal-address escape hatch never opens an operator-refused zone.
     if host and in_operator_zone(host):
-        raise EgressBlocked()
+        refuse_operator_zone(host)
     if ALLOW_INTERNAL:
         return
     if not host or _is_internal_name(host):
@@ -235,7 +253,7 @@ def resolve_and_pin(url: str) -> PinnedTarget:
 
     # The internal-address escape hatch never opens an operator-refused zone.
     if in_operator_zone(host):
-        raise EgressBlocked()
+        refuse_operator_zone(host)
 
     if ALLOW_INTERNAL:
         # Still resolve so we can pin, but skip the global check.

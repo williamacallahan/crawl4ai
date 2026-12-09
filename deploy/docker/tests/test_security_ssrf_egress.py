@@ -204,6 +204,35 @@ class TestOperatorRefusals:
         with pytest.raises(EgressBlocked):
             assert_host_allowed("app.internal.example", 443)
 
+    def test_zone_refusal_logs_the_folded_name_once_per_check(self, refused_zone, caplog):
+        import logging
+        with caplog.at_level(logging.WARNING, logger="egress_broker"):
+            with pytest.raises(EgressBlocked):
+                resolve_and_pin("https://App.INTERNAL.example./login")
+            with pytest.raises(EgressBlocked):
+                resolve_and_pin("https://app.ｉｎｔｅｒｎａｌ.example/")
+        assert [record.getMessage() for record in caplog.records] == [
+            "event=operator_zone_refused host=app.internal.example",
+            "event=operator_zone_refused host=app.internal.example",
+        ]
+
+    def test_zone_refusal_log_carries_one_token_for_a_hostile_name(self, refused_zone, caplog):
+        import logging
+        from egress_broker import assert_host_allowed
+        with caplog.at_level(logging.WARNING, logger="egress_broker"):
+            with pytest.raises(EgressBlocked):
+                assert_host_allowed("a b\nevent=forged.internal.example", 443)
+        assert [record.getMessage() for record in caplog.records] == [
+            "event=operator_zone_refused host=a?b?event?forged.internal.example",
+        ]
+
+    def test_other_refusals_do_not_log_a_zone(self, refused_zone, caplog):
+        import logging
+        with caplog.at_level(logging.WARNING, logger="egress_broker"):
+            with pytest.raises(EgressBlocked):
+                resolve_and_pin("ftp://app.example/")
+        assert caplog.records == []
+
     def test_escape_hatch_keeps_zone_refused(self, refused_zone, monkeypatch):
         import egress_broker
         monkeypatch.setattr(egress_broker, "ALLOW_INTERNAL", True)
