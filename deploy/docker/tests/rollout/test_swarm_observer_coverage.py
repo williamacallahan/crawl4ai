@@ -3,8 +3,11 @@ from dataclasses import fields
 
 import pytest
 
+import rollout_http
 import rollout_policy
+import rollout_tasks
 import swarm_observer as observer
+from conftest import OVERLAY_TARGET, REVISION, health, overlay_answer
 
 
 OBSERVER_MISMATCH = observer.NetworkDbFdbComparison.DESTINATION_MISMATCH
@@ -196,3 +199,41 @@ def test_fdb_comparison_distinguishes_missing_and_wrong_destinations(monkeypatch
         observer._fdb_comparison("network-id", task, runtime, data_path)
         is observer.NetworkDbFdbComparison.INCONCLUSIVE
     )
+
+
+def test_sample_attributes_tasks_to_the_services_own_overlay_network(monkeypatch):
+    rows = [
+        {"ID": "task-0", "Node": "node-0", "DesiredState": "Running", "CurrentState": "Running 1m"}
+    ]
+    network = [{
+        "Id": OVERLAY_TARGET,
+        "Services": {"crawl4ai": {"Tasks": [{"Name": "crawl4ai.1.task-0", "Info": {"Host IP": "100.0.0.10"}}]}},
+    }]
+    monkeypatch.setattr(
+        rollout_tasks.subprocess, "run", lambda command, **_kwargs: overlay_answer(command, network)
+    )
+    monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _service: {"Mode": {"Replicated": {"Replicas": 1}}})
+    monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
+    monkeypatch.setattr(observer, "_verify_ingress_namespace", lambda _pid: None)
+    monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
+    attached_to = []
+
+    def task_runtime(_task_id, network_id):
+        attached_to.append(network_id)
+        return {"container": "c0", "labels": {"otel.service.version": REVISION}, "addresses": {"10.0.1.1"}}
+
+    monkeypatch.setattr(rollout_tasks, "_task_runtime", task_runtime)
+    monkeypatch.setattr(
+        rollout_http, "_request_json",
+        lambda _url, *, network_namespace_pid: health("c0", revision=REVISION),
+    )
+    monkeypatch.setattr(observer, "_public_coverage", lambda _direct, _deadline: 1)
+    monkeypatch.setattr(
+        observer, "_fdb_comparison",
+        lambda network_id, *_args: attached_to.append(network_id) or observer.NetworkDbFdbComparison.CONSISTENT,
+    )
+
+    snapshot, _comparison = observer.sample("crawl4ai")
+
+    assert snapshot == observer.CoverageSnapshot(1, 1, 1, 1)
+    assert set(attached_to) == {OVERLAY_TARGET}

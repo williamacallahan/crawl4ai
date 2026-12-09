@@ -8,7 +8,7 @@ import rollout_http
 import rollout_tasks
 import verify_rollout as rollout
 from conftest import (
-    BASELINE, CANDIDATE, ELIGIBLE_NODES, HEALED_READY, REVISION, SLOTS, _healed_baseline_rows, _healed_colocation_rows,
+    BASELINE, CANDIDATE, overlay_answer, ELIGIBLE_NODES, HEALED_READY, REVISION, SLOTS, _healed_baseline_rows, _healed_colocation_rows,
     _running_nodes, _wire_verify_tasks, health,
 )
 
@@ -69,7 +69,7 @@ def test_verify_tasks_proves_each_overlay_backend(monkeypatch, retain_predecesso
             return subprocess.CompletedProcess(
                 command, 0, "\n".join(json.dumps(row) for row in rows), ""
             )
-        return subprocess.CompletedProcess(command, 0, json.dumps(network), "")
+        return overlay_answer(command, network)
 
     monkeypatch.setattr(rollout.subprocess, "run", run)
     ingress_calls = []

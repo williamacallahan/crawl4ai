@@ -50,9 +50,9 @@ def test_sample_reuses_rollout_task_and_health_owners(monkeypatch):
     )
     monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
     monkeypatch.setattr(
-        observer,
-        "_network_details",
-        lambda: {
+        rollout_tasks,
+        "_service_overlay_network",
+        lambda _service: {
             "Id": "network",
             "Services": {
                 "crawl4ai": {
@@ -118,7 +118,7 @@ def test_sample_rejects_a_task_census_change(monkeypatch):
     monkeypatch.setattr(
         rollout_tasks, "_service_tasks", lambda _service: next(calls)
     )
-    monkeypatch.setattr(observer, "_network_details", lambda: {"Id": "network"})
+    monkeypatch.setattr(rollout_tasks, "_service_overlay_network", lambda _service: {"Id": "network"})
 
     with pytest.raises(RuntimeError, match="task census changed"):
         observer.sample("crawl4ai")
@@ -205,9 +205,9 @@ def test_sampling_failure_does_not_report_bogus_zero_coverage_for_a_healthy_flee
     monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
     monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
     monkeypatch.setattr(
-        observer,
-        "_network_details",
-        lambda: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}},
+        rollout_tasks,
+        "_service_overlay_network",
+        lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}},
     )
     monkeypatch.setattr(
         rollout_tasks,
@@ -268,9 +268,9 @@ def test_sample_still_swallows_a_per_task_health_failure(monkeypatch):
     monkeypatch.setattr(observer, "_verify_ingress_namespace", lambda _pid: None)
     monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
     monkeypatch.setattr(
-        observer,
-        "_network_details",
-        lambda: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}},
+        rollout_tasks,
+        "_service_overlay_network",
+        lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}},
     )
     monkeypatch.setattr(
         rollout_tasks,
@@ -433,7 +433,7 @@ def test_sample_treats_healthy_start_first_overlap_as_complete_only_while_updati
     monkeypatch.setattr(observer, "_verify_ingress_namespace", lambda _pid: None)
     monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
     monkeypatch.setattr(rollout_tasks, "_update_state", lambda _service: (update_state, ""))
-    monkeypatch.setattr(observer, "_network_details", lambda: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
+    monkeypatch.setattr(rollout_tasks, "_service_overlay_network", lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
     monkeypatch.setattr(rollout_tasks, "_task_runtime", lambda task_id, _net: runtimes[task_id])
 
     def direct_health(url, *, network_namespace_pid):
@@ -473,7 +473,7 @@ def test_sample_parallelizes_direct_health_probes_and_logs_structured_failure(mo
     monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
     monkeypatch.setattr(observer, "_verify_ingress_namespace", lambda _pid: None)
     monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
-    monkeypatch.setattr(observer, "_network_details", lambda: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
+    monkeypatch.setattr(rollout_tasks, "_service_overlay_network", lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
     monkeypatch.setattr(rollout_tasks, "_task_runtime", lambda task_id, _net: runtimes[task_id])
 
     def concurrent_health(url, *, network_namespace_pid):

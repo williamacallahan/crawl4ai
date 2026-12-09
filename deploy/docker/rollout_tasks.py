@@ -30,6 +30,33 @@ def _service_spec(app_name: str) -> dict[str, Any]:
     return json.loads(result.stdout)
 
 
+def _service_overlay_network(app_name: str) -> dict[str, Any]:
+    """Inspect, verbosely, the one overlay network the service itself is attached to."""
+    spec = subprocess.run(
+        [
+            "docker", "service", "inspect", app_name,
+            "--format", "{{json .Spec.TaskTemplate.Networks}}",
+        ],
+        check=True, capture_output=True, text=True, timeout=20,
+    )
+    targets = [
+        attachment.get("Target") for attachment in json.loads(spec.stdout) or []
+    ]
+    if len(targets) != 1 or not targets[0]:
+        raise RuntimeError(
+            f"service {app_name} must attach to exactly one overlay network, "
+            f"found {len(targets)}"
+        )
+    inspected = subprocess.run(
+        ["docker", "network", "inspect", "--verbose", targets[0]],
+        check=True, capture_output=True, text=True, timeout=15,
+    )
+    details = json.loads(inspected.stdout)
+    if len(details) != 1 or not isinstance(details[0], dict):
+        raise ValueError("invalid overlay network response")
+    return details[0]
+
+
 def _update_state(app_name: str) -> tuple[str, str]:
     state, started_at, _ = _update_snapshot(app_name)
     return state, started_at
@@ -344,13 +371,7 @@ def _verify_tasks(
             ):
                 raise PredecessorDrainPendingError("Swarm task history contradicts the start-first rollout")
             raise RuntimeError("Swarm task history contradicts the start-first rollout")
-    network = subprocess.run(
-        ["docker", "network", "inspect", "--verbose", "dokploy-network"],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    network_details = json.loads(network.stdout)[0]
+    network_details = _service_overlay_network(app_name)
     vip_tasks = (network_details.get("Services") or {}).get(app_name, {}).get("Tasks") or []
     vip_by_task = {
         str(task.get("Name", "")).rsplit(".", 1)[-1]: task for task in vip_tasks

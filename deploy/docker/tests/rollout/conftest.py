@@ -224,6 +224,24 @@ def _running_nodes(rows):
     return sorted({row["Node"] for row in rows if row["DesiredState"] == "Running"})
 
 
+OVERLAY_TARGET = "crawl4ai-ingress-id"
+
+
+def overlay_answer(command, network):
+    """Answer the docker calls that resolve a service's own overlay network, else None.
+
+    The service is attached only to OVERLAY_TARGET (not the shared default
+    overlay); inspecting any other network name fails like docker would.
+    """
+    if command[1:3] == ["service", "inspect"] and command[-1] == "{{json .Spec.TaskTemplate.Networks}}":
+        return subprocess.CompletedProcess(command, 0, json.dumps([{"Target": OVERLAY_TARGET}]) + "\n", "")
+    if command[1:4] == ["network", "inspect", "--verbose"]:
+        if command[4] != OVERLAY_TARGET:
+            raise subprocess.CalledProcessError(1, command)
+        return subprocess.CompletedProcess(command, 0, json.dumps(network), "")
+    return None
+
+
 def _wire_verify_tasks(monkeypatch, rows, runtimes, revision="baseline"):
     current = [
         row for row in rows if str(row.get("DesiredState", "")).lower() == "running"
@@ -248,7 +266,7 @@ def _wire_verify_tasks(monkeypatch, rows, runtimes, revision="baseline"):
             return subprocess.CompletedProcess(
                 command, 0, "\n".join(json.dumps(row) for row in rows), ""
             )
-        return subprocess.CompletedProcess(command, 0, json.dumps(network), "")
+        return overlay_answer(command, network)
 
     monkeypatch.setattr(rollout.subprocess, "run", run)
     monkeypatch.setattr(rollout_tasks, "_verify_ingress_container", lambda: "a" * 64)

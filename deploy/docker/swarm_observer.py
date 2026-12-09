@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ipaddress
-import json
 import logging
 import os
 import re
@@ -236,20 +235,6 @@ class CoverageEpisodeLatch:
         _atomic_replace(self._state_path, state, 0o600, durable=True)
 
 
-def _network_details() -> dict[str, Any]:
-    inspected = subprocess.run(
-        ["docker", "network", "inspect", "--verbose", "dokploy-network"],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    details = json.loads(inspected.stdout)
-    if len(details) != 1 or not isinstance(details[0], dict):
-        raise ValueError("invalid overlay network response")
-    return details[0]
-
-
 def _overlay_mac(address: str) -> str:
     octet = ipaddress.IPv4Address(address).packed
     return "02:42:" + ":".join(f"{part:02x}" for part in octet)
@@ -414,7 +399,7 @@ def sample(service_name: str) -> tuple[CoverageSnapshot, NetworkDbFdbComparison]
     before = rollout_tasks._service_tasks(service_name)
     current = [row for row in before if str(row.get("DesiredState", "")).lower() == "running"]
     authoritative_task_count = len(current)
-    network = _network_details()
+    network = rollout_tasks._service_overlay_network(service_name)
     data_path_by_task = {
         str(task.get("Name", "")).rsplit(".", 1)[-1]: str((task.get("Info") or {}).get("Host IP", ""))
         for task in (network.get("Services") or {}).get(service_name, {}).get("Tasks", [])

@@ -7,7 +7,7 @@ import rollout_policy
 import rollout_http
 import rollout_tasks
 import verify_rollout as rollout
-from conftest import BASELINE, CANDIDATE, ELIGIBLE_NODES, REDIS_NODE, REVISION, _healed_baseline_rows, _wire_verify_tasks, health
+from conftest import OVERLAY_TARGET, overlay_answer, BASELINE, CANDIDATE, ELIGIBLE_NODES, REDIS_NODE, REVISION, _healed_baseline_rows, _wire_verify_tasks, health
 
 
 @pytest.mark.parametrize("state,stamp", [(None, "old"), ("updating", "submitted"), ("rollback_completed", "old")])
@@ -287,3 +287,26 @@ def test_task_proof_rejects_a_node_without_the_live_eligibility_label(monkeypatc
     labeled = ELIGIBLE_NODES - {"node-4"}
     with pytest.raises(RuntimeError, match="not on eligible nodes"):
         rollout_tasks._verify_tasks("crawl4ai", BASELINE, "baseline", (labeled, labeled), False)
+
+
+def test_service_overlay_network_inspects_the_network_the_service_is_attached_to(monkeypatch):
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        return overlay_answer(command, [{"Id": OVERLAY_TARGET, "Services": {}}])
+
+    monkeypatch.setattr(rollout_tasks.subprocess, "run", run)
+    assert rollout_tasks._service_overlay_network("crawl4ai") == {"Id": OVERLAY_TARGET, "Services": {}}
+    assert commands[-1] == ["docker", "network", "inspect", "--verbose", OVERLAY_TARGET]
+
+
+@pytest.mark.parametrize("networks", [[], None, [{"Target": "a"}, {"Target": "b"}]])
+def test_service_overlay_network_refuses_anything_but_exactly_one_network(monkeypatch, networks):
+    def run(command, **_kwargs):
+        assert command[1:3] == ["service", "inspect"], "must refuse before inspecting a network"
+        return subprocess.CompletedProcess(command, 0, json.dumps(networks) + "\n", "")
+
+    monkeypatch.setattr(rollout_tasks.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="exactly one overlay network"):
+        rollout_tasks._service_overlay_network("crawl4ai")
