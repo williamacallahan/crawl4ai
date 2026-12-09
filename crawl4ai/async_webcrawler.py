@@ -59,6 +59,7 @@ from .utils import (
 )
 from .cache_validator import CacheValidator, CacheValidationResult
 from .antibot_detector import BLOCK_EVIDENCE_CHARS, is_blocked
+from .resource_kill_memo import ResourceKillMemo
 
 
 def _default_dispatcher(config: CrawlerRunConfig) -> MemoryAdaptiveDispatcher:
@@ -73,6 +74,9 @@ def _default_dispatcher(config: CrawlerRunConfig) -> MemoryAdaptiveDispatcher:
             max_retries=3,
         ),
     )
+
+
+RESOURCE_KILL_MEMO: ResourceKillMemo[RendererResourceLimitError] = ResourceKillMemo()
 
 
 class AsyncWebCrawler:
@@ -501,6 +505,14 @@ class AsyncWebCrawler:
                                         self.crawler_strategy.update_user_agent(
                                             config.user_agent)
 
+                                    _killed_before = RESOURCE_KILL_MEMO.lookup(url)
+                                    if _killed_before is not None:
+                                        # The same page just exhausted a renderer; rendering it
+                                        # again only kills another one.
+                                        raise RendererResourceLimitError(
+                                            _killed_before.kill, telemetry=_killed_before.telemetry
+                                        )
+
                                     if browser_with_policy is not None:
                                         async_response = await browser_with_policy.crawl(
                                             url, config=config, robots_parser=self.robots_parser
@@ -635,6 +647,7 @@ class AsyncWebCrawler:
                                         # Stop browser retries after a resource kill,
                                         # but allow the configured fallback below.
                                         _resource_limit_error = _crawl_err
+                                        RESOURCE_KILL_MEMO.record(url, _crawl_err)
                                         _block_reason = str(_crawl_err)
                                         crawl_result = async_response = selected_verdict = None
                                         html, original_bytes = "", None

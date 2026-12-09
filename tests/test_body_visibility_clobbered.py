@@ -1,0 +1,42 @@
+"""A page element named "body" must not break the body-visibility wait.
+
+`<iframe name="body">` (doc.froglogic.com) replaces `document.body` with that
+element, so the wait threw "parameter 1 is not of type 'Element'" and every
+crawl of such a page failed as an unexplained server fault.
+"""
+
+import pytest
+from playwright.async_api import async_playwright
+
+from crawl4ai.async_crawler_strategy import BODY_VISIBLE_JS
+
+
+async def _visible(html: str):
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch()
+        try:
+            page = await browser.new_page()
+            await page.set_content(html)
+            return await page.evaluate(f"({BODY_VISIBLE_JS})()")
+        finally:
+            await browser.close()
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<html><body>hi</body></html>",
+        '<html><body><iframe name="body" src="about:blank"></iframe></body></html>',
+        '<html><body><img name="body"></body></html>',
+    ],
+)
+async def test_visible_body_is_detected_despite_named_element(html):
+    assert await _visible(html) is True
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_hidden_body_is_still_reported_hidden():
+    assert await _visible('<html><body style="display:none"><img name="body"></body></html>') is False

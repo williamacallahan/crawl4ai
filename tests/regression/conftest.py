@@ -26,6 +26,16 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "network: tests requiring real network access")
 
 
+@pytest.fixture(autouse=True)
+def _forget_resource_kills():
+    """A watchdog kill remembered by one test must not skip another test's render."""
+    from crawl4ai.async_webcrawler import RESOURCE_KILL_MEMO
+
+    RESOURCE_KILL_MEMO.clear()
+    yield
+    RESOURCE_KILL_MEMO.clear()
+
+
 # ---------------------------------------------------------------------------
 # Test HTML Pages
 # ---------------------------------------------------------------------------

@@ -80,6 +80,20 @@ _TARGET_NAVIGATION_REFUSALS: Final = (
 )
 
 
+# `document.body` is a named-property lookup, so a target page that carries
+# `<iframe name="body">` (or an img/form/embed/object of that name) replaces it
+# with that element and `getComputedStyle` throws. The prototype getter is
+# immune to that, which makes the wait depend on the page's rendering only.
+BODY_VISIBLE_JS = """() => {
+    const element = Object.getOwnPropertyDescriptor(Document.prototype, 'body').get.call(document);
+    if (!element) return false;
+    const style = window.getComputedStyle(element);
+    return style.display !== 'none' &&
+        style.visibility !== 'hidden' &&
+        style.opacity !== '0';
+}"""
+
+
 class TargetNavigationError(RuntimeError):
     """A direct target origin refused browser navigation."""
 
@@ -1401,15 +1415,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 _visibility_wait_start = time.perf_counter()
                 is_visible = await self.csp_compliant_wait(
                     page,
-                    """() => {
-                        const element = document.body;
-                        if (!element) return false;
-                        const style = window.getComputedStyle(element);
-                        const isVisible = style.display !== 'none' && 
-                                        style.visibility !== 'hidden' && 
-                                        style.opacity !== '0';
-                        return isVisible;
-                    }""",
+                    BODY_VISIBLE_JS,
                     timeout=config.body_visibility_timeout,
                 )
 
@@ -2829,19 +2835,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         Returns:
             Boolean indicating visibility
         """
-        return await self.adapter.evaluate(page,
-            """
-            () => {
-                const element = document.body;
-                if (!element) return false;
-                const style = window.getComputedStyle(element);
-                const isVisible = style.display !== 'none' && 
-                                style.visibility !== 'hidden' && 
-                                style.opacity !== '0';
-                return isVisible;
-            }
-        """
-        )
+        return await self.adapter.evaluate(page, BODY_VISIBLE_JS)
 
     async def safe_scroll(self, page: Page, x: int, y: int, delay: float = 0.1):
         """
