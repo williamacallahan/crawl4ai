@@ -59,7 +59,7 @@ from .utils import (
 )
 from .cache_validator import CacheValidator, CacheValidationResult
 from .antibot_detector import BLOCK_EVIDENCE_CHARS, is_blocked
-from .resource_kill_memo import ResourceKillMemo
+from .resource_kill_memo import KilledRender, ResourceKillMemo
 
 
 def _default_dispatcher(config: CrawlerRunConfig) -> MemoryAdaptiveDispatcher:
@@ -76,7 +76,7 @@ def _default_dispatcher(config: CrawlerRunConfig) -> MemoryAdaptiveDispatcher:
     )
 
 
-RESOURCE_KILL_MEMO: ResourceKillMemo[RendererResourceLimitError] = ResourceKillMemo()
+RESOURCE_KILL_MEMO: ResourceKillMemo[KilledRender] = ResourceKillMemo()
 
 
 class AsyncWebCrawler:
@@ -509,9 +509,11 @@ class AsyncWebCrawler:
                                     if _killed_before is not None:
                                         # The same page just exhausted a renderer; rendering it
                                         # again only kills another one.
-                                        raise RendererResourceLimitError(
+                                        _replayed = RendererResourceLimitError(
                                             _killed_before.kill, telemetry=_killed_before.telemetry
                                         )
+                                        _replayed.failure_telemetry = _killed_before.failure_telemetry
+                                        raise _replayed
 
                                     if browser_with_policy is not None:
                                         async_response = await browser_with_policy.crawl(
@@ -647,7 +649,14 @@ class AsyncWebCrawler:
                                         # Stop browser retries after a resource kill,
                                         # but allow the configured fallback below.
                                         _resource_limit_error = _crawl_err
-                                        RESOURCE_KILL_MEMO.record(url, _crawl_err)
+                                        RESOURCE_KILL_MEMO.record(
+                                            url,
+                                            KilledRender(
+                                                _crawl_err.kill,
+                                                _crawl_err.telemetry,
+                                                dict(_err_ft) if isinstance(_err_ft, dict) else None,
+                                            ),
+                                        )
                                         _block_reason = str(_crawl_err)
                                         crawl_result = async_response = selected_verdict = None
                                         html, original_bytes = "", None
