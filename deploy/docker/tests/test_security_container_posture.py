@@ -66,6 +66,14 @@ class TestDockerfile:
     def test_runs_as_non_root(self, dockerfile):
         assert re.search(r"^USER\s+appuser", dockerfile, re.MULTILINE)
 
+    def test_runtime_image_excludes_repo_metadata_and_test_manifests(self, dockerfile):
+        assert "COPY . /tmp/project" not in dockerfile
+        assert "--mount=type=bind,source=.,target=/tmp/project" in dockerfile
+        assert "COPY deploy/docker/* ${APP_HOME}/" not in dockerfile
+        assert "rm -rf ${APP_HOME}/tests" in dockerfile
+        dockerignore = _read(os.path.join(REPO_ROOT, ".dockerignore")).splitlines()
+        assert "sbom" in dockerignore
+
 
 class TestSupervisord:
     def test_redis_requires_password(self, supervisord):

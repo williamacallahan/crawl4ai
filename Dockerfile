@@ -141,10 +141,9 @@ RUN groupadd -r appuser && useradd --no-log-init -r -g appuser appuser
 # Create and set permissions for appuser home directory
 RUN mkdir -p /home/appuser && chown -R appuser:appuser /home/appuser
 
-WORKDIR /tmp/project
-COPY . /tmp/project/
-
-RUN --mount=type=cache,target=/root/.cache/uv \
+RUN --mount=type=bind,source=.,target=/tmp/project,rw \
+    --mount=type=cache,target=/root/.cache/uv \
+    cd /tmp/project && \
     case "$INSTALL_TYPE" in \
       default) uv sync --locked --no-dev --no-editable --group server ;; \
       torch) uv sync --locked --no-dev --no-editable --group server --extra torch ;; \
@@ -166,18 +165,15 @@ RUN mkdir -p /home/appuser/.cache/ms-playwright \
 
 WORKDIR ${APP_HOME}
 
-# Copy supervisor config first (might need root later, but okay for now)
-COPY deploy/docker/supervisord.conf .
-
-# Copy application code
-COPY deploy/docker/* ${APP_HOME}/
-
-# copy the playground + any future static assets
-COPY deploy/docker/static ${APP_HOME}/static
+# Copy application code and static assets without shipping test suites or
+# test requirements manifests in /app.
+COPY deploy/docker/ ${APP_HOME}/
 
 # /app is root-owned and read-only to the runtime user: a write bug can no
 # longer plant a persistent self-RCE in the application directory.
-RUN chown -R root:root ${APP_HOME} && chmod -R a-w ${APP_HOME}
+RUN rm -rf ${APP_HOME}/tests \
+    && chown -R root:root ${APP_HOME} \
+    && chmod -R a-w ${APP_HOME}
 
 # give permissions to redis persistence dirs if used
 RUN mkdir -p /var/lib/redis /var/log/redis && chown -R appuser:appuser /var/lib/redis /var/log/redis
@@ -211,8 +207,9 @@ CMD ["bash", "entrypoint.sh"]
 # Exercise the runtime as appuser without exporting and unpacking a second copy
 # of its browser layers on a small native CI runner.
 FROM build AS browser-tests
-WORKDIR /tmp/project
-RUN uv venv --system-site-packages /tmp/browser-test-env \
+RUN --mount=type=bind,source=.,target=/tmp/project \
+    cd /tmp/project \
+    && uv venv --system-site-packages /tmp/browser-test-env \
     && uv export --locked --only-group test --no-hashes > /tmp/browser-test-requirements.txt \
     && uv pip install --python /tmp/browser-test-env/bin/python -r /tmp/browser-test-requirements.txt \
     && PYTHONPATH=/app /tmp/browser-test-env/bin/python -m pytest -q -p no:cacheprovider -m "browser and not network" \
