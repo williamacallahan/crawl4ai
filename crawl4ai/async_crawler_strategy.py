@@ -85,18 +85,23 @@ _TARGET_NAVIGATION_REFUSALS: Final = (
 # with that element and `getComputedStyle` throws. Read the native getter off
 # the document's prototype chain instead: it bypasses the named properties and
 # does not depend on the page-writable `Document` global, so the wait depends
-# on the page's rendering only.
+# on the page's rendering only. A page that also replaces these intrinsics is
+# reported as not visible rather than failing the crawl.
 BODY_VISIBLE_JS = """() => {
-    let descriptor = null;
-    for (let proto = Object.getPrototypeOf(document); proto && !descriptor; proto = Object.getPrototypeOf(proto)) {
-        descriptor = Object.getOwnPropertyDescriptor(proto, 'body');
+    try {
+        let descriptor = null;
+        for (let proto = Object.getPrototypeOf(document); proto && !descriptor; proto = Object.getPrototypeOf(proto)) {
+            descriptor = Object.getOwnPropertyDescriptor(proto, 'body');
+        }
+        const element = descriptor && descriptor.get ? descriptor.get.call(document) : null;
+        if (!element) return false;
+        const style = window.getComputedStyle(element);
+        return style.display !== 'none' &&
+            style.visibility !== 'hidden' &&
+            style.opacity !== '0';
+    } catch (_) {
+        return false;
     }
-    const element = descriptor && descriptor.get ? descriptor.get.call(document) : null;
-    if (!element) return false;
-    const style = window.getComputedStyle(element);
-    return style.display !== 'none' &&
-        style.visibility !== 'hidden' &&
-        style.opacity !== '0';
 }"""
 
 

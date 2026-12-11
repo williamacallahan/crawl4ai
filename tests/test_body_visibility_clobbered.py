@@ -64,3 +64,18 @@ async def test_missing_body_accessor_reports_not_visible():
     assert await _visible(
         "<html><body><script>delete Document.prototype.body;</script>hi</body></html>"
     ) is False
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "html",
+    [
+        "<html><body><script>Object.defineProperty(Document.prototype, 'body', "
+        "{get() { throw new Error('page'); }});</script>hi</body></html>",
+        "<html><body><script>Object.getPrototypeOf = () => { throw new Error('page'); };"
+        "</script>hi</body></html>",
+    ],
+)
+async def test_page_replaced_intrinsics_report_not_visible(html):
+    assert await _visible(html) is False
