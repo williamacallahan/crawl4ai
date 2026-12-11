@@ -224,6 +224,7 @@ RUN --mount=type=bind,source=.,target=/tmp/project \
         tests/regression/test_c4a_wait_text_integration.py \
         tests/regression/test_reg_browser.py \
         tests/regression/test_reg_deep_crawl.py \
+        tests/test_body_visibility_clobbered.py \
         tests/test_issue_2161_overlay_html_body.py
 
 # Keep the default published image free of the test-only stage.
