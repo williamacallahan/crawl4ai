@@ -6,7 +6,9 @@ crawl of such a page failed as an unexplained server fault. A later version read
 the element through `Object.getOwnPropertyDescriptor(Document.prototype,
 'body').get`, which throws when a page script shadows the `Document` global or
 removes that descriptor; those crawls failed with "Cannot read properties of
-undefined (reading 'get')".
+undefined (reading 'get')". The wait now reads the native accessor through the
+document's prototype chain, so neither a named element nor a shadowed global can
+change what it measures.
 """
 
 import pytest
@@ -34,6 +36,8 @@ async def _visible(html: str):
         "<html><body>hi</body></html>",
         '<html><body><iframe name="body" src="about:blank"></iframe></body></html>',
         '<html><body><img name="body"></body></html>',
+        '<html><body><iframe name="querySelector"></iframe></body></html>',
+        "<html><frameset><frame src=\"about:blank\"></frameset></html>",
     ],
 )
 async def test_visible_body_is_detected_despite_named_element(html):
@@ -48,12 +52,15 @@ async def test_hidden_body_is_still_reported_hidden():
 
 @pytest.mark.browser
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "html",
-    [
-        "<html><body><script>window.Document = {prototype: {}};</script>hi</body></html>",
-        "<html><body><script>delete Document.prototype.body;</script>hi</body></html>",
-    ],
-)
-async def test_visible_body_survives_a_shadowed_document_global(html):
-    assert await _visible(html) is True
+async def test_visible_body_survives_a_shadowed_document_global():
+    assert await _visible(
+        "<html><body><script>window.Document = {prototype: {}};</script>hi</body></html>"
+    ) is True
+
+
+@pytest.mark.browser
+@pytest.mark.asyncio
+async def test_missing_body_accessor_reports_not_visible():
+    assert await _visible(
+        "<html><body><script>delete Document.prototype.body;</script>hi</body></html>"
+    ) is False

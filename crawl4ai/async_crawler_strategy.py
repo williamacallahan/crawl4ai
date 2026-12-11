@@ -82,12 +82,16 @@ _TARGET_NAVIGATION_REFUSALS: Final = (
 
 # `document.body` is a named-property lookup, so a target page that carries
 # `<iframe name="body">` (or an img/form/embed/object of that name) replaces it
-# with that element and `getComputedStyle` throws. A tag selector finds the
-# document's own body (or frameset) element instead, and unlike the `Document`
-# global it cannot be shadowed by a page script, so the wait depends on the
-# page's rendering only.
+# with that element and `getComputedStyle` throws. Read the native getter off
+# the document's prototype chain instead: it bypasses the named properties and
+# does not depend on the page-writable `Document` global, so the wait depends
+# on the page's rendering only.
 BODY_VISIBLE_JS = """() => {
-    const element = document.querySelector('body, frameset');
+    let descriptor = null;
+    for (let proto = Object.getPrototypeOf(document); proto && !descriptor; proto = Object.getPrototypeOf(proto)) {
+        descriptor = Object.getOwnPropertyDescriptor(proto, 'body');
+    }
+    const element = descriptor && descriptor.get ? descriptor.get.call(document) : null;
     if (!element) return false;
     const style = window.getComputedStyle(element);
     return style.display !== 'none' &&
@@ -1408,10 +1412,12 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 status_code = 200
                 response_headers = {}
 
-            # Wait for body element and visibility
+            # Wait for body element and visibility. A frameset document has no
+            # body; the visibility wait reads its frameset through the same body
+            # accessor, so the attachment step must admit it too.
             telemetry["phase"] = "body_wait"
             try:
-                await page.wait_for_selector("body", state="attached", timeout=30000)
+                await page.wait_for_selector("body, frameset", state="attached", timeout=30000)
 
                 # Use the new check_visibility function with csp_compliant_wait
                 _visibility_wait_start = time.perf_counter()
