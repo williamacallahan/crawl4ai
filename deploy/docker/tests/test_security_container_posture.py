@@ -74,6 +74,10 @@ class TestDockerfile:
         dockerignore = _read(os.path.join(REPO_ROOT, ".dockerignore")).splitlines()
         assert "sbom" in dockerignore
 
+    def test_redis_apt_keyring_uses_current_deb_key_endpoint(self, dockerfile):
+        assert "https://packages.redis.io/gpg" not in dockerfile
+        assert "https://packages.redis.io/keys/deb" in dockerfile
+
 
 class TestSupervisord:
     def test_redis_requires_password(self, supervisord):
