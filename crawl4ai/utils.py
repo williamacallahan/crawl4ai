@@ -26,6 +26,7 @@ import xxhash
 import textwrap
 import cProfile
 import pstats
+from contextlib import contextmanager
 from functools import wraps
 from email.utils import parsedate_to_datetime
 import asyncio
@@ -227,7 +228,10 @@ class VersionManager:
 
     def update_version(self):
         """Update the version file to current library version"""
-        self.version_file.write_text(__version__.__version__)
+        self.home_dir.mkdir(parents=True, exist_ok=True)
+        temp_path = self.home_dir / f".{self.version_file.name}.tmp-{os.getpid()}"
+        temp_path.write_text(__version__.__version__)
+        os.replace(temp_path, self.version_file)
 
     def needs_update(self):
         """Check if database needs update based on version"""
@@ -251,7 +255,9 @@ class VersionManager:
     def mark_migrated(self):
         """Mark the one-time blob->hash migration as complete."""
         self.home_dir.mkdir(parents=True, exist_ok=True)
-        self.migration_marker.write_text("done")
+        temp_path = self.home_dir / f".{self.migration_marker.name}.tmp-{os.getpid()}"
+        temp_path.write_text("done")
+        os.replace(temp_path, self.migration_marker)
 
 
 class _FirstBaseHref(html_parser.HTMLParser):
@@ -318,6 +324,9 @@ class RobotsParser:
     CACHE_TTL = 24 * 60 * 60
     MAX_POLICY_BYTES = 500 * 1024
     POLICY_TIMEOUT_SECONDS = 2
+    SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
+    SQLITE_BUSY_TIMEOUT_MS = 30_000
+    _INIT_MAX_ATTEMPTS = 5
 
     def __init__(self, cache_dir=None, cache_ttl=None):
         self.cache_dir = cache_dir or os.path.join(get_home_folder(), ".crawl4ai", "robots")
@@ -326,23 +335,52 @@ class RobotsParser:
         self.db_path = os.path.join(self.cache_dir, "robots_cache.db")
         self._init_db()
 
+    @contextmanager
+    def _connect(self):
+        conn = sqlite3.connect(self.db_path, timeout=self.SQLITE_BUSY_TIMEOUT_SECONDS)
+        try:
+            conn.execute(f"PRAGMA busy_timeout={self.SQLITE_BUSY_TIMEOUT_MS}")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
+
     def _init_db(self):
-        # Use WAL mode for better concurrency and performance
-        with sqlite3.connect(self.db_path) as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("""
-                CREATE TABLE IF NOT EXISTS robots_cache (
-                    domain TEXT PRIMARY KEY,
-                    rules TEXT NOT NULL,
-                    fetch_time INTEGER NOT NULL,
-                    hash TEXT NOT NULL
-                )
-            """)
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_domain ON robots_cache(domain)")
+        for attempt in range(self._INIT_MAX_ATTEMPTS):
+            try:
+                with self._connect() as conn:
+                    mode_row = conn.execute("PRAGMA journal_mode").fetchone()
+                    if not mode_row or str(mode_row[0]).lower() != "wal":
+                        conn.execute("PRAGMA journal_mode=WAL")
+                    existing = {
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') "
+                            "AND name IN ('robots_cache', 'idx_domain')"
+                        ).fetchall()
+                    }
+                    if "robots_cache" not in existing:
+                        conn.execute("""
+                            CREATE TABLE IF NOT EXISTS robots_cache (
+                                domain TEXT PRIMARY KEY,
+                                rules TEXT NOT NULL,
+                                fetch_time INTEGER NOT NULL,
+                                hash TEXT NOT NULL
+                            )
+                        """)
+                    if "idx_domain" not in existing:
+                        conn.execute("CREATE INDEX IF NOT EXISTS idx_domain ON robots_cache(domain)")
+                return
+            except sqlite3.OperationalError as error:
+                message = str(error).lower()
+                if attempt < self._INIT_MAX_ATTEMPTS - 1 and ("locked" in message or "busy" in message):
+                    time.sleep(0.02 * (attempt + 1))
+                    continue
+                raise
 
     def _get_cached_rules(self, domain: str) -> tuple[str | None, bool]:
         """Get cached rules. Returns (rules, is_fresh)"""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             cursor = conn.execute(
                 "SELECT rules, fetch_time, hash FROM robots_cache WHERE domain = ?", 
                 (domain,)
@@ -359,7 +397,7 @@ class RobotsParser:
     def _cache_rules(self, domain: str, content: str):
         """Renew freshness after every successful robots.txt fetch."""
         hash_val = hashlib.md5(content.encode()).hexdigest()
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute(
                 """INSERT INTO robots_cache (domain, rules, fetch_time, hash)
                    VALUES (?, ?, ?, ?)
@@ -430,12 +468,12 @@ class RobotsParser:
 
     def clear_cache(self):
         """Clear all cached robots.txt entries"""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             conn.execute("DELETE FROM robots_cache")
 
     def clear_expired(self):
         """Remove only expired entries from cache"""
-        with sqlite3.connect(self.db_path) as conn:
+        with self._connect() as conn:
             expire_time = int(time.time()) - self.cache_ttl
             conn.execute("DELETE FROM robots_cache WHERE fetch_time < ?", (expire_time,))
       

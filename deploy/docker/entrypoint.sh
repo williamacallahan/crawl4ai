@@ -79,6 +79,24 @@ else
 fi
 export GUNICORN_BIND
 
+# Pre-initialize container-local SQLite databases (schema and WAL mode) once
+# before supervisord forks gunicorn and crawl-job-worker processes.
+if [[ -n "${HOME:-}" || -n "${CRAWL4_AI_BASE_DIRECTORY:-}" ]]; then
+    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    INIT_PYTHONPATH="${PWD}${PYTHONPATH:+:$PYTHONPATH}"
+    if [[ -f "${SCRIPT_DIR}/../../crawl4ai/__init__.py" ]]; then
+        INIT_PYTHONPATH="${SCRIPT_DIR}/../..:${INIT_PYTHONPATH}"
+    fi
+    PYTHONPATH="${INIT_PYTHONPATH}" python3 -c '
+import asyncio
+from crawl4ai.async_database import async_db_manager
+from crawl4ai.utils import RobotsParser
+
+RobotsParser()
+asyncio.run(async_db_manager.initialize())
+'
+fi
+
 supervisord -c supervisord.conf --pidfile /tmp/supervisord.pid &
 SUPERVISORD_PID=$!
 

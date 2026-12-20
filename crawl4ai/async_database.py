@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -37,6 +38,10 @@ class CacheSettings(BaseModel):
 
 
 class AsyncDatabaseManager:
+    SQLITE_BUSY_TIMEOUT_SECONDS = 30.0
+    SQLITE_BUSY_TIMEOUT_MS = 30_000
+    _INIT_MAX_ATTEMPTS = 5
+
     def __init__(self, pool_size: int = 10, max_retries: int = 3,
                  cache_settings: Optional[CacheSettings] = None):
         self.db_path = DB_PATH
@@ -48,6 +53,7 @@ class AsyncDatabaseManager:
         self.init_lock = asyncio.Lock()
         self.connection_semaphore = asyncio.Semaphore(pool_size)
         self._initialized = False
+        self._wal_confirmed_path: Optional[str] = None
         self.version_manager = VersionManager()
         # The Docker image sets PYTHON_ENV and installs its configuration here.
         # SDK users get the same bounded defaults without reading server config.
@@ -65,6 +71,31 @@ class AsyncDatabaseManager:
             tag_width=10,
         )
 
+    async def _open_connection(self) -> aiosqlite.Connection:
+        conn = await aiosqlite.connect(
+            self.db_path, timeout=self.SQLITE_BUSY_TIMEOUT_SECONDS
+        )
+        try:
+            await conn.execute(f"PRAGMA busy_timeout = {self.SQLITE_BUSY_TIMEOUT_MS}")
+            if self._wal_confirmed_path != self.db_path:
+                async with conn.execute("PRAGMA journal_mode") as cursor:
+                    row = await cursor.fetchone()
+                if not row or str(row[0]).lower() != "wal":
+                    await conn.execute("PRAGMA journal_mode = WAL")
+                self._wal_confirmed_path = self.db_path
+            return conn
+        except BaseException:
+            await conn.close()
+            raise
+
+    @asynccontextmanager
+    async def _managed_connection(self):
+        conn = await self._open_connection()
+        try:
+            yield conn
+        finally:
+            await conn.close()
+
     async def initialize(self):
         """Initialize the database and connection pool"""
         try:
@@ -75,29 +106,40 @@ class AsyncDatabaseManager:
             # Check if version update is needed
             needs_update = self.version_manager.needs_update()
 
-            # Always ensure base table exists
-            await self.ainit_db()
+            for attempt in range(self._INIT_MAX_ATTEMPTS):
+                try:
+                    # Always ensure base table exists
+                    await self.ainit_db()
 
-            # Verify the table exists
-            async with aiosqlite.connect(self.db_path, timeout=30.0) as db:
-                async with db.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='crawled_data'"
-                ) as cursor:
-                    result = await cursor.fetchone()
-                    if not result:
-                        raise Exception("crawled_data table was not created")
+                    # Verify the table exists
+                    async with self._managed_connection() as db:
+                        async with db.execute(
+                            "SELECT name FROM sqlite_master WHERE type='table' AND name='crawled_data'"
+                        ) as cursor:
+                            result = await cursor.fetchone()
+                            if not result:
+                                raise Exception("crawled_data table was not created")
 
-            # Idempotent schema updates: only ADD columns that are missing, never
-            # mutate data. Safe to re-run on every version bump. The version
-            # file is updated afterwards so a routine upgrade (which flips
-            # needs_update True) runs schema updates once per release.
-            if needs_update:
-                self.logger.info("New version detected, running updates", tag="INIT")
-                await self.update_db_schema()
-                self.version_manager.update_version()
-                self.logger.success(
-                    "Version update completed successfully", tag="COMPLETE"
-                )
+                    # Idempotent schema updates: only ADD columns that are missing, never
+                    # mutate data. Safe to re-run on every version bump. The version
+                    # file is updated afterwards so a routine upgrade (which flips
+                    # needs_update True) runs schema updates once per release.
+                    if needs_update:
+                        self.logger.info("New version detected, running updates", tag="INIT")
+                        await self.update_db_schema()
+                        self.version_manager.update_version()
+                        self.logger.success(
+                            "Version update completed successfully", tag="COMPLETE"
+                        )
+                    break
+                except sqlite3.OperationalError as error:
+                    message = str(error).lower()
+                    if attempt < self._INIT_MAX_ATTEMPTS - 1 and (
+                        "locked" in message or "busy" in message
+                    ):
+                        await asyncio.sleep(0.05 * (attempt + 1))
+                        continue
+                    raise
 
             # The blob->hash content migration is a ONE-TIME, DESTRUCTIVE data
             # transformation. It is gated on a dedicated marker (independent of
@@ -171,9 +213,7 @@ class AsyncDatabaseManager:
             async with self.pool_lock:
                 if task_id not in self.connection_pool:
                     try:
-                        conn = await aiosqlite.connect(self.db_path, timeout=30.0)
-                        await conn.execute("PRAGMA journal_mode = WAL")
-                        await conn.execute("PRAGMA busy_timeout = 5000")
+                        conn = await self._open_connection()
 
                         # Verify database structure
                         async with conn.execute(
@@ -247,7 +287,7 @@ class AsyncDatabaseManager:
 
     async def ainit_db(self):
         """Initialize database schema"""
-        async with aiosqlite.connect(self.db_path, timeout=30.0) as db:
+        async with self._managed_connection() as db:
             await db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS crawled_data (
@@ -270,7 +310,7 @@ class AsyncDatabaseManager:
 
     async def update_db_schema(self):
         """Update database schema if needed"""
-        async with aiosqlite.connect(self.db_path, timeout=30.0) as db:
+        async with self._managed_connection() as db:
             cursor = await db.execute("PRAGMA table_info(crawled_data)")
             columns = await cursor.fetchall()
             column_names = [column[1] for column in columns]
