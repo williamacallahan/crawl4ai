@@ -27,7 +27,12 @@ from redis.exceptions import AuthenticationError as RedisAuthenticationError
 from redis.exceptions import AuthorizationError as RedisAuthorizationError
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import TimeoutError as RedisTimeoutError
-from redis_config import resilient_redis_from_config
+from redis_config import (
+    build_redis_url,
+    redis_sentinel_from_config,
+    resilient_redis_from_config,
+    resilient_redis_from_url,
+)
 from utils import RETRY_BUDGET_EXHAUSTED, load_config, setup_logging, worker_exception_outcome
 from webhook import WebhookDeliveryService
 
@@ -431,7 +436,11 @@ class CrawlJobWorker:
 async def run_worker() -> None:
     config = load_config()
     setup_logging(config)
-    redis = resilient_redis_from_config(config, decode_responses=False)
+    redis = (
+        resilient_redis_from_config(config, decode_responses=False)
+        if redis_sentinel_from_config(config) is not None
+        else resilient_redis_from_url(build_redis_url(config), decode_responses=False)
+    )
     queue = CrawlJobQueue(redis, config)
     consumer = f"{socket.gethostname()}-{os.getpid()}"
     use_worker_admission_wait()
