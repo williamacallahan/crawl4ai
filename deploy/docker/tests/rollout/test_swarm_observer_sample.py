@@ -204,44 +204,30 @@ def test_sampling_failure_does_not_report_bogus_zero_coverage_for_a_healthy_flee
     monkeypatch.setenv("CRAWL4AI_OBSERVER_METRICS_PATH", str(tmp_path / "metrics"))
     monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
     monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
+    monkeypatch.setattr(rollout_tasks, "_service_overlay_network", lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
+    monkeypatch.setattr(rollout_tasks, "_task_runtime", lambda task_id, _network: runtimes[task_id])
     monkeypatch.setattr(
-        rollout_tasks,
-        "_service_overlay_network",
-        lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}},
-    )
-    monkeypatch.setattr(
-        rollout_tasks,
-        "_task_runtime",
-        lambda task_id, _network: runtimes[task_id],
-    )
-    monkeypatch.setattr(
-        observer.subprocess,
-        "run",
-        lambda command, **_kwargs: subprocess.CompletedProcess(
-            command, 1, "",
-            "nsenter: cannot open '/proc/4321/ns/net': Permission denied",
-        ),
+        observer.subprocess, "run",
+        lambda command, **_kwargs: subprocess.CompletedProcess(command, 1, "", "nsenter: cannot open '/proc/4321/ns/net': Permission denied"),
     )
     monkeypatch.setattr(observer, "_public_coverage", lambda _direct, _deadline: 0)
-    monkeypatch.setattr(
-        observer,
-        "_fdb_comparison",
-        lambda *_args: observer.NetworkDbFdbComparison.INCONCLUSIVE,
-    )
-
+    monkeypatch.setattr(observer, "_fdb_comparison", lambda *_args: observer.NetworkDbFdbComparison.INCONCLUSIVE)
     monkeypatch.setattr(observer.time, "time", lambda: 1789000000.125)
     observer.write_sample()
 
     out = capsys.readouterr().out
     assert "crawl4ai coverage sampling failed: RuntimeError" in out
     assert f"authoritative_tasks={rollout_policy.REPLICAS}" not in out
-    assert (tmp_path / "metrics").read_text() == (
+    assert (
         "crawl4ai_authoritative_task_count 0\n"
         "crawl4ai_direct_healthy_task_count 0\n"
         "crawl4ai_public_covered_task_count 0\n"
         "crawl4ai_coverage_complete 0\n"
         "crawl4ai_coverage_sample_timestamp_seconds 1789000000.125\n"
-    )
+        "crawl4ai_overlay_ip_collision_count 0\n"
+        "crawl4ai_unreachable_task_count 0\n"
+        "crawl4ai_census_ok 0\n"
+    ) == (tmp_path / "metrics").read_text()
 
 
 def test_sample_still_swallows_a_per_task_health_failure(monkeypatch):
@@ -366,6 +352,9 @@ def test_sampling_failure_replaces_a_stale_healthy_sample(monkeypatch, tmp_path)
         "crawl4ai_public_covered_task_count 0\n"
         "crawl4ai_coverage_complete 0\n"
         "crawl4ai_coverage_sample_timestamp_seconds 1789000000.125\n"
+        "crawl4ai_overlay_ip_collision_count 0\n"
+        "crawl4ai_unreachable_task_count 0\n"
+        "crawl4ai_census_ok 0\n"
     )
     assert state_path.read_bytes() == b"open\n"
 

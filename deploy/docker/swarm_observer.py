@@ -20,6 +20,14 @@ from typing import Any, TypeVar
 import rollout_policy
 import rollout_http
 import rollout_tasks
+from swarm_overlay_collision import (
+    CoverageDiagnostic,
+    CoverageEpisodeLatch,
+    NetworkDbFdbComparison,
+    _fdb_comparison,
+    _overlay_mac,
+    count_overlay_ip_collisions,
+)
 
 
 DEFAULT_STATE_PATH = "/var/lib/crawl4ai-swarm-observer/episode.state"
@@ -88,6 +96,8 @@ class CoverageSnapshot:
     # outlives replica-count changes, so a pinned count would go stale.
     desired_task_count: int
     updating: bool = False
+    overlay_collision_count: int = 0
+    census_ok: int = 1
 
     def __post_init__(self) -> None:
         _validate_counts(
@@ -95,16 +105,27 @@ class CoverageSnapshot:
             self.direct_healthy_count,
             self.public_covered_count,
         )
-        if isinstance(self.desired_task_count, bool) or not isinstance(self.desired_task_count, int):
-            raise TypeError("desired_task_count must be an integer")
-        if self.desired_task_count < 0:
-            raise ValueError("desired_task_count must not be negative")
+        for name, value in (
+            ("desired_task_count", self.desired_task_count),
+            ("overlay_collision_count", self.overlay_collision_count),
+            ("census_ok", self.census_ok),
+        ):
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise TypeError(f"{name} must be an integer")
+            if value < 0:
+                raise ValueError(f"{name} must not be negative")
+        if self.census_ok not in (0, 1):
+            raise ValueError("census_ok must be 0 or 1")
         if not isinstance(self.updating, bool):
             raise TypeError("updating must be a bool")
 
     @property
+    def unreachable_task_count(self) -> int:
+        return self.authoritative_task_count - self.direct_healthy_count
+
+    @property
     def complete(self) -> int:
-        if self.desired_task_count <= 0:
+        if self.desired_task_count <= 0 or self.census_ok != 1 or self.overlay_collision_count > 0:
             return 0
         if self.updating:
             return int(
@@ -126,154 +147,10 @@ class CoverageSnapshot:
             f"crawl4ai_public_covered_task_count {self.public_covered_count}\n"
             f"crawl4ai_coverage_complete {self.complete}\n"
             f"crawl4ai_coverage_sample_timestamp_seconds {sampled_at}\n"
+            f"crawl4ai_overlay_ip_collision_count {self.overlay_collision_count}\n"
+            f"crawl4ai_unreachable_task_count {self.unreachable_task_count}\n"
+            f"crawl4ai_census_ok {self.census_ok}\n"
         )
-
-
-class NetworkDbFdbComparison(str, Enum):
-    """Bounded NetworkDB and ingress-FDB comparison outcomes."""
-
-    CONSISTENT = "consistent"
-    DESTINATION_MISMATCH = "destination_mismatch"
-    MISSING = "missing"
-    INCONCLUSIVE = "inconclusive"
-
-
-@dataclass(frozen=True, slots=True)
-class CoverageDiagnostic:
-    """The one redacted diagnostic emitted for an incomplete episode."""
-
-    authoritative_task_count: int
-    direct_healthy_count: int
-    public_covered_count: int
-    networkdb_fdb_comparison: NetworkDbFdbComparison
-
-    def __post_init__(self) -> None:
-        _validate_counts(
-            self.authoritative_task_count,
-            self.direct_healthy_count,
-            self.public_covered_count,
-        )
-        if not isinstance(self.networkdb_fdb_comparison, NetworkDbFdbComparison):
-            raise TypeError("networkdb_fdb_comparison must be a NetworkDbFdbComparison")
-
-    @classmethod
-    def from_snapshot(
-        cls,
-        snapshot: CoverageSnapshot,
-        networkdb_fdb_comparison: NetworkDbFdbComparison,
-    ) -> CoverageDiagnostic:
-        if not isinstance(snapshot, CoverageSnapshot):
-            raise TypeError("snapshot must be a CoverageSnapshot")
-        return cls(
-            snapshot.authoritative_task_count,
-            snapshot.direct_healthy_count,
-            snapshot.public_covered_count,
-            networkdb_fdb_comparison,
-        )
-
-    def text(self) -> str:
-        return (
-            "crawl4ai coverage incomplete: "
-            f"authoritative_tasks={self.authoritative_task_count} "
-            f"direct_healthy={self.direct_healthy_count} "
-            f"public_covered={self.public_covered_count} "
-            f"networkdb_fdb={self.networkdb_fdb_comparison.value}"
-        )
-
-
-class CoverageEpisodeLatch:
-    """Persist whether the current incomplete-coverage episode was reported."""
-
-    _OPEN = b"open\n"
-    _PENDING = b"pending\n"
-    _CLOSED = b"closed\n"
-
-    def __init__(self, state_path: str | Path) -> None:
-        self._state_path = Path(state_path)
-        if not self._state_path.name:
-            raise ValueError("state_path must name a file")
-        self._state = self._load()
-
-    def observe(
-        self,
-        snapshot: CoverageSnapshot,
-        networkdb_fdb_comparison: NetworkDbFdbComparison,
-    ) -> CoverageDiagnostic | None:
-        """Return one diagnostic per incomplete episode and persist the latch."""
-        if not isinstance(snapshot, CoverageSnapshot):
-            raise TypeError("snapshot must be a CoverageSnapshot")
-        if not isinstance(networkdb_fdb_comparison, NetworkDbFdbComparison):
-            raise TypeError("networkdb_fdb_comparison must be a NetworkDbFdbComparison")
-        if snapshot.complete:
-            if self._state != self._CLOSED:
-                self._persist(self._CLOSED)
-                self._state = self._CLOSED
-            return None
-        if self._state == self._OPEN:
-            return None
-        if self._state == self._CLOSED:
-            self._persist(self._PENDING)
-            self._state = self._PENDING
-        return CoverageDiagnostic.from_snapshot(snapshot, networkdb_fdb_comparison)
-
-    def acknowledge(self) -> None:
-        if self._state != self._PENDING:
-            raise RuntimeError("coverage diagnostic is not pending")
-        self._persist(self._OPEN)
-        self._state = self._OPEN
-
-    def _load(self) -> bytes:
-        try:
-            state = self._state_path.read_bytes()
-        except FileNotFoundError:
-            return self._CLOSED
-        if state in {self._OPEN, self._PENDING, self._CLOSED}:
-            return state
-        raise ValueError("coverage episode state is invalid")
-
-    def _persist(self, state: bytes) -> None:
-        _atomic_replace(self._state_path, state, 0o600, durable=True)
-
-
-def _overlay_mac(address: str) -> str:
-    octet = ipaddress.IPv4Address(address).packed
-    return "02:42:" + ":".join(f"{part:02x}" for part in octet)
-
-
-def _fdb_comparison(
-    network_id: str,
-    task: list[dict[str, Any]],
-    runtime_by_task: dict[str, dict[str, Any]],
-    data_path_by_task: dict[str, str],
-) -> NetworkDbFdbComparison:
-    expected = {}
-    for row in task:
-        task_id = str(row["ID"])
-        address = runtime_by_task[task_id]["addresses"]
-        if len(address) != 1 or task_id not in data_path_by_task:
-            return NetworkDbFdbComparison.INCONCLUSIVE
-        expected[_overlay_mac(next(iter(address)))] = data_path_by_task[task_id]
-    namespace = Path("/var/run/docker/netns") / f"1-{network_id[:12]}"
-    result = subprocess.run(
-        ["nsenter", f"--net={namespace}", "bridge", "fdb", "show", "dev", "vxlan0"],
-        check=True, capture_output=True, text=True, timeout=15,
-    )
-    observed = {}
-    seen_mac = set()
-    for line in result.stdout.splitlines():
-        part = line.split()
-        if not part or part[0].lower() not in expected:
-            continue
-        seen_mac.add(part[0].lower())
-        if len(part) >= 4 and "dst" in part:
-            observed.setdefault(part[0].lower(), set()).add(part[part.index("dst") + 1])
-    if any(mac in seen_mac and mac not in observed for mac in expected):
-        return NetworkDbFdbComparison.INCONCLUSIVE
-    if any(mac not in observed for mac in expected):
-        return NetworkDbFdbComparison.MISSING
-    if any(observed[mac] != {expected[mac]} for mac in expected):
-        return NetworkDbFdbComparison.DESTINATION_MISMATCH
-    return NetworkDbFdbComparison.CONSISTENT
 
 
 def _run_bounded_parallel(
@@ -419,9 +296,14 @@ def sample(service_name: str) -> tuple[CoverageSnapshot, NetworkDbFdbComparison]
     if authoritative_task_count > desired_task_count:
         update_state, _ = rollout_tasks._update_state(service_name)
         updating = update_state == "updating"
+    task_addresses = {
+        addr for rt in runtime_by_task.values() for addr in rt.get("addresses", ())
+    }
+    collision_count = count_overlay_ip_collisions(network, service_name, task_addresses)
     snapshot = CoverageSnapshot(
         authoritative_task_count, len(direct_instance),
-        _public_coverage(direct_instance, deadline), desired_task_count, updating=updating,
+        _public_coverage(direct_instance, deadline), desired_task_count,
+        updating=updating, overlay_collision_count=collision_count, census_ok=1,
     )
     if snapshot.complete or len(runtime_by_task) != authoritative_task_count:
         comparison = NetworkDbFdbComparison.INCONCLUSIVE
@@ -453,7 +335,7 @@ def write_sample() -> None:
         except Exception as error:
             if attempt == 0 and isinstance(error, TaskCensusChangedError):
                 continue
-            snapshot = CoverageSnapshot(0, 0, 0, 0)
+            snapshot = CoverageSnapshot(0, 0, 0, 0, overlay_collision_count=0, census_ok=0)
             comparison = NetworkDbFdbComparison.INCONCLUSIVE
             print(f"crawl4ai coverage sampling failed: {type(error).__name__}", flush=True)
             break

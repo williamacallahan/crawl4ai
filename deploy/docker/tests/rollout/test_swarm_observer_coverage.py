@@ -93,6 +93,9 @@ def test_coverage_metrics_are_fixed_unlabeled_and_zero_is_incomplete():
         "crawl4ai_public_covered_task_count 1\n"
         "crawl4ai_coverage_complete 0\n"
         "crawl4ai_coverage_sample_timestamp_seconds 1789000000.125\n"
+        "crawl4ai_overlay_ip_collision_count 0\n"
+        "crawl4ai_unreachable_task_count 1\n"
+        "crawl4ai_census_ok 1\n"
     )
     empty = observer.CoverageSnapshot(0, 0, 0, 0)
     assert empty.complete == 0
@@ -126,17 +129,22 @@ def test_public_coverage_values_are_redacted_aggregate_counts(tmp_path):
         "public_covered_count",
         "desired_task_count",
         "updating",
+        "overlay_collision_count",
+        "census_ok",
     ]
     assert [field.name for field in fields(observer.CoverageDiagnostic)] == [
         "authoritative_task_count",
         "direct_healthy_count",
         "public_covered_count",
         "networkdb_fdb_comparison",
+        "overlay_collision_count",
+        "census_ok",
     ]
     assert diagnostic.text() == (
         "crawl4ai coverage incomplete: "
         "authoritative_tasks=3 direct_healthy=2 public_covered=1 "
-        "networkdb_fdb=destination_mismatch"
+        "networkdb_fdb=destination_mismatch "
+        "overlay_ip_collisions=0 unreachable_tasks=1 census_ok=1"
     )
     with pytest.raises(TypeError, match="integer"):
         observer.CoverageSnapshot("task-id", 0, 0, 3)

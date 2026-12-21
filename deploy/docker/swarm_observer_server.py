@@ -20,6 +20,9 @@ METRIC_NAME = (
     "crawl4ai_public_covered_task_count",
     "crawl4ai_coverage_complete",
     "crawl4ai_coverage_sample_timestamp_seconds",
+    "crawl4ai_overlay_ip_collision_count",
+    "crawl4ai_unreachable_task_count",
+    "crawl4ai_census_ok",
 )
 
 

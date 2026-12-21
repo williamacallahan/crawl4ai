@@ -93,6 +93,7 @@ case "$action" in
         install -d -m 0755 "$release" /etc/crawl4ai
         install -m 0555 "$source_dir/swarm_observer.py" "$release/swarm_observer.py"
         install -m 0555 "$source_dir/swarm_observer_server.py" "$release/swarm_observer_server.py"
+        install -m 0444 "$source_dir/swarm_overlay_collision.py" "$release/swarm_overlay_collision.py"
         install -m 0444 "$source_dir/rollout_policy.py" "$release/rollout_policy.py"
         install -m 0444 "$source_dir/rollout_http.py" "$release/rollout_http.py"
         install -m 0444 "$source_dir/rollout_tasks.py" "$release/rollout_tasks.py"
