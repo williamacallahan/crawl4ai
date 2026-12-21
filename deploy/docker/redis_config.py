@@ -13,7 +13,84 @@ from urllib.parse import quote, urlsplit, urlunsplit
 from redis import asyncio as aioredis
 from redis.asyncio.connection import AbstractConnection, Connection, ConnectionPool, SSLConnection
 from redis.asyncio.retry import Retry
+from redis.asyncio.sentinel import (
+    Sentinel,
+    SentinelConnectionPool,
+    SentinelManagedConnection,
+    SentinelManagedSSLConnection,
+)
 from redis.backoff import EqualJitterBackoff
+
+
+def redis_db_from_config(config: dict) -> int:
+    """Return Redis database index from REDIS_DB environment variable or config."""
+    raw = os.environ.get("REDIS_DB")
+    if raw is not None and raw != "":
+        if raw != raw.strip():
+            raise ValueError(f"REDIS_DB must be a nonnegative integer; got {raw!r}")
+        try:
+            db = int(raw)
+        except ValueError as exc:
+            raise ValueError(f"REDIS_DB must be a nonnegative integer; got {raw!r}") from exc
+    else:
+        db = int(config.get("redis", {}).get("db", 0))
+    if db < 0:
+        raise ValueError(f"REDIS_DB must be a nonnegative integer; got {db}")
+    return db
+
+
+def parse_sentinel_endpoints(raw: str) -> list[tuple[str, int]]:
+    """Parse comma-separated host:port (or [ipv6]:port) Sentinel endpoints."""
+    endpoints: list[tuple[str, int]] = []
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        if item.startswith("["):
+            host, sep, rest = item[1:].partition("]")
+            if not sep or not rest.startswith(":"):
+                raise ValueError(f"Invalid Sentinel endpoint {item!r}: expected [host]:port")
+            port_text = rest[1:]
+        else:
+            host, sep, port_text = item.rpartition(":")
+            if not sep:
+                raise ValueError(f"Invalid Sentinel endpoint {item!r}: expected host:port")
+        host = host.strip()
+        if not host or any(ch.isspace() for ch in host):
+            raise ValueError(f"Invalid Sentinel host in {item!r}")
+        try:
+            port = int(port_text)
+        except ValueError as exc:
+            raise ValueError(f"Invalid Sentinel port in {item!r}") from exc
+        if not (1 <= port <= 65535):
+            raise ValueError(f"Sentinel port out of range in {item!r}")
+        endpoints.append((host, port))
+    if not endpoints:
+        raise ValueError("REDIS_SENTINELS must contain at least one host:port endpoint")
+    return endpoints
+
+
+def redis_sentinel_from_config(config: dict) -> tuple[list[tuple[str, int]], str, str, str] | None:
+    """Return (endpoints, master_name, sentinel_username, sentinel_password) when Sentinel is configured."""
+    rc = config.get("redis", {})
+    raw_sentinels = os.environ.get("REDIS_SENTINELS", rc.get("sentinels", "")) or ""
+    master_name = (os.environ.get("REDIS_SENTINEL_MASTER", rc.get("sentinel_master", "")) or "").strip()
+    if isinstance(raw_sentinels, (list, tuple)):
+        raw_sentinels = ",".join(str(item) for item in raw_sentinels)
+    raw_sentinels = str(raw_sentinels).strip()
+    if not raw_sentinels and not master_name:
+        return None
+    if not raw_sentinels or not master_name:
+        raise ValueError("REDIS_SENTINELS and REDIS_SENTINEL_MASTER must be set together")
+    endpoints = parse_sentinel_endpoints(raw_sentinels)
+    sentinel_username = os.environ.get("REDIS_SENTINEL_USERNAME", rc.get("sentinel_username", "")) or ""
+    if "REDIS_SENTINEL_PASSWORD" in os.environ:
+        sentinel_password = os.environ.get("REDIS_SENTINEL_PASSWORD") or ""
+    elif rc.get("sentinel_password") is not None:
+        sentinel_password = str(rc.get("sentinel_password"))
+    else:
+        _, sentinel_password = redis_auth_from_config(config)
+    return endpoints, master_name, str(sentinel_username), str(sentinel_password)
 
 
 def redis_auth_from_config(config: dict) -> tuple[str, str]:
@@ -42,7 +119,7 @@ def build_redis_url(config: dict) -> str:
     host = os.environ.get("REDIS_HOST", rc.get("host", "localhost"))
     port = os.environ.get("REDIS_PORT", rc.get("port", 6379))
     username, password = redis_auth_from_config(config)
-    db = rc.get("db", 0)
+    db = redis_db_from_config(config)
     scheme = "rediss" if rc.get("ssl", False) else "redis"
     auth = redis_auth_netloc(username, password)
     return f"{scheme}://{auth}{host}:{port}/{db}"
@@ -111,6 +188,14 @@ class ResilientAsyncSSLConnection(_ResilientConnectionMixin, SSLConnection):
     pass
 
 
+class ResilientSentinelConnection(_ResilientConnectionMixin, SentinelManagedConnection):
+    pass
+
+
+class ResilientSentinelSSLConnection(_ResilientConnectionMixin, SentinelManagedSSLConnection):
+    pass
+
+
 class ResilientConnectionPool(ConnectionPool):
     def __init__(
         self,
@@ -139,6 +224,56 @@ def resilient_redis_from_url(url: str, **overrides: Any) -> aioredis.Redis:
     single_connection_client = bool(kwargs.pop("single_connection_client", False))
     auto_close_connection_pool = bool(kwargs.pop("auto_close_connection_pool", True))
     pool = ResilientConnectionPool.from_url(url, **kwargs)
+    client = aioredis.Redis(
+        connection_pool=pool,
+        single_connection_client=single_connection_client,
+    )
+    client.auto_close_connection_pool = auto_close_connection_pool
+    return client
+
+
+def resilient_redis_from_config(config: dict, **overrides: Any) -> aioredis.Redis:
+    """Build an async Redis client from config/env, supporting both Sentinel and standalone URLs."""
+    sentinel_cfg = redis_sentinel_from_config(config)
+    if sentinel_cfg is None:
+        return resilient_redis_from_url(build_redis_url(config), **overrides)
+
+    endpoints, master_name, sentinel_username, sentinel_password = sentinel_cfg
+    rc = config.get("redis", {})
+    username, password = redis_auth_from_config(config)
+    db = redis_db_from_config(config)
+    ssl_enabled = bool(rc.get("ssl", False))
+
+    kwargs = dict(RESILIENT_CLIENT_KWARGS)
+    kwargs.update(overrides)
+    single_connection_client = bool(kwargs.pop("single_connection_client", False))
+    auto_close_connection_pool = bool(kwargs.pop("auto_close_connection_pool", True))
+    kwargs.pop("ssl", None)
+
+    sentinel_kwargs: dict[str, Any] = {
+        "socket_connect_timeout": kwargs.get("socket_connect_timeout", 2.0),
+        "socket_timeout": 2.0,
+    }
+    if ssl_enabled:
+        sentinel_kwargs["ssl"] = True
+    if sentinel_password:
+        sentinel_kwargs["password"] = sentinel_password
+    if sentinel_username:
+        sentinel_kwargs["username"] = sentinel_username
+
+    sentinel = Sentinel(endpoints, sentinel_kwargs=sentinel_kwargs)
+    conn_cls = ResilientSentinelSSLConnection if ssl_enabled else ResilientSentinelConnection
+    master_kwargs: dict[str, Any] = {**kwargs, "db": db}
+    if password:
+        master_kwargs["password"] = password
+        master_kwargs["username"] = username
+    pool = SentinelConnectionPool(
+        master_name,
+        sentinel,
+        is_master=True,
+        connection_class=conn_cls,
+        **master_kwargs,
+    )
     client = aioredis.Redis(
         connection_pool=pool,
         single_connection_client=single_connection_client,

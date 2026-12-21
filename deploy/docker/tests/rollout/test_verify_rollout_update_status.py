@@ -23,7 +23,7 @@ def test_deploy_treats_an_absent_update_status_as_terminal(monkeypatch):
     monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec())
     monkeypatch.setattr(rollout_http, "_post_json", lambda *_args: pytest.fail("no write may happen"))
     monkeypatch.setattr(
-        rollout_tasks, "_verify_redis", lambda: (_ for _ in ()).throw(SystemExit("gate passed"))
+        rollout_tasks, "_verify_redis", lambda *_args: (_ for _ in ()).throw(SystemExit("gate passed"))
     )
 
     monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("", ""))
@@ -42,7 +42,7 @@ def test_deploy_waits_for_a_prior_native_update_before_reading_baseline(monkeypa
     monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: next(states))
     monkeypatch.setattr(rollout.time, "sleep", lambda _seconds: None)
     monkeypatch.setattr(
-        rollout_tasks, "_verify_redis", lambda: (_ for _ in ()).throw(SystemExit("baseline accepted"))
+        rollout_tasks, "_verify_redis", lambda *_args: (_ for _ in ()).throw(SystemExit("baseline accepted"))
     )
     with pytest.raises(SystemExit, match="baseline accepted"):
         rollout.deploy()
@@ -102,7 +102,7 @@ def _wire_update_outcome(monkeypatch, tmp_path, prior_state="completed"):
         rollout_tasks, "_service_spec",
         lambda _name: service_spec(state["dockerImage"], state["labelsSwarm"]["otel.service.version"]),
     )
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda: None)
+    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
     monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
 
     def verify_tasks(_app, image, *_args):

@@ -23,7 +23,6 @@ import rollout_tasks
 def _deploy() -> None:
     health_urls = rollout_policy.health_urls()
     rollout_policy.llm_base_url()
-    rollout_policy.redis_service()
     base = os.environ["DOKPLOY_URL"]
     api_key = os.environ["DOKPLOY_API_KEY"]
     application_id = os.environ["APPLICATION_ID"]
@@ -73,7 +72,7 @@ def _deploy() -> None:
     rollout_dokploy._ensure_rollback_source(
         str(running_spec["TaskTemplate"]["ContainerSpec"]["Image"])
     )
-    rollout_tasks._verify_redis()
+    rollout_tasks._verify_redis(application.get("env"))
     rollout_tasks.verify_route(base, api_key, application_id, app_name)
     # Captured adjacent to its use: this snapshot decides which unconfirmable
     # predecessors the baseline may excuse.

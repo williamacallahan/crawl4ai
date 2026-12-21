@@ -76,10 +76,7 @@ from redis_config import (
     build_rate_limit_storage_uri as _build_rate_limit_storage_uri,
 )
 from redis_config import (
-    build_redis_url as _build_redis_url,
-)
-from redis_config import (
-    resilient_redis_from_url as _resilient_redis_from_url,
+    resilient_redis_from_config as _resilient_redis_from_config,
 )
 from schemas import (
     ArchiveFetchRequest,
@@ -429,7 +426,7 @@ async def monitor_ui_redirect():
     return RedirectResponse("/dashboard")
 
 # ─────────────────── infra / middleware  ─────────────────────
-redis = _resilient_redis_from_url(_build_redis_url(config))
+redis = _resilient_redis_from_config(config)
 
 limiter = Limiter(
     key_func=get_remote_address,

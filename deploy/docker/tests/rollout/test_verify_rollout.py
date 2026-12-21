@@ -44,7 +44,7 @@ def test_deploy_uses_only_stock_update_and_deploy(monkeypatch, tmp_path, capsys,
     monkeypatch.setattr(rollout_tasks, "_update_snapshot", lambda _name: ("completed", CURRENT_UPDATE_STARTED, "new"))
     monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
     monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec(state["dockerImage"], state["labelsSwarm"]["otel.service.version"], placement))
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda: events.append("verify_redis"))
+    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: events.append("verify_redis"))
     monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
     monkeypatch.setattr(
         rollout_dokploy,
@@ -134,7 +134,7 @@ def test_deploy_proves_an_already_deployed_candidate_without_resubmitting(
     monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", PRIOR_UPDATE_STARTED))
     monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
     monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec(candidate, REVISION))
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda: None)
+    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
     monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
     monkeypatch.setattr(
         rollout_tasks,
@@ -188,7 +188,7 @@ def test_deploy_proves_an_already_deployed_candidate_with_a_non_redis_spare_down
     monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", PRIOR_UPDATE_STARTED))
     monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ready))
     monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec(candidate, REVISION, placement))
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda: None)
+    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
     monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
     monkeypatch.setattr(
         rollout_tasks,
@@ -252,7 +252,7 @@ def test_deploy_real_rollout_passes_strict_converged_to_the_candidate_proof(
         rollout_tasks, "_service_spec",
         lambda _name: service_spec(state["dockerImage"], state["labelsSwarm"]["otel.service.version"]),
     )
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda: None)
+    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
     monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
     monkeypatch.setattr(rollout_dokploy, "_wait_deployment", lambda *_args: {"deploymentId": "new", "status": "done"})
     monkeypatch.setattr(rollout_tasks, "_verify_tasks", spy)
@@ -290,7 +290,7 @@ def test_deploy_does_not_compensate_for_ambiguous_write(monkeypatch, tmp_path, f
     monkeypatch.setattr(rollout_dokploy, "_deployments", lambda *_args: [])
     monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", PRIOR_UPDATE_STARTED))
     monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda: None)
+    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
     monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec())
     monkeypatch.setattr(rollout_dokploy, "_ensure_rollback_source", lambda _image: None)
     monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
@@ -325,7 +325,7 @@ def _deploy_until_capacity_gate(monkeypatch, capsys, placement, ready_count):
     monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", PRIOR_UPDATE_STARTED))
     monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec(placement=placement))
     monkeypatch.setattr(rollout_http, "_post_json", lambda *_args: pytest.fail("no write may happen"))
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda: None)
+    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
     monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
     monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ready))
     monkeypatch.setattr(
@@ -439,7 +439,7 @@ def test_deploy_accepts_capped_live_spec_when_record_matches(monkeypatch):
     monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: spec)
     monkeypatch.setattr(rollout_http, "_post_json", lambda *_args: pytest.fail("no write may happen"))
     monkeypatch.setattr(
-        rollout_tasks, "_verify_redis", lambda: (_ for _ in ()).throw(SystemExit("baseline spec accepted"))
+        rollout_tasks, "_verify_redis", lambda *_args: (_ for _ in ()).throw(SystemExit("baseline spec accepted"))
     )
     with pytest.raises(SystemExit, match="baseline spec accepted"):
         rollout.deploy()
@@ -461,7 +461,7 @@ def test_deploy_waits_for_draining_predecessor_and_fails_at_deadline(monkeypatch
     monkeypatch.setattr(rollout_tasks, "_update_snapshot", lambda _name: ("completed", CURRENT_UPDATE_STARTED, "new"))
     monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
     monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec(state["dockerImage"], state["labelsSwarm"]["otel.service.version"]))
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda: None)
+    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
     monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
     monkeypatch.setattr(rollout_dokploy, "_wait_deployment", lambda *_args: {"deploymentId": "new", "status": "done"})
     monkeypatch.setattr(rollout_tasks, "_verify_public", lambda _rev, instances: {url: instances for url in rollout_policy.health_urls()})

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import subprocess
 import urllib.parse
 import uuid
@@ -143,9 +144,31 @@ def _eligible_nodes() -> tuple[frozenset[str], frozenset[str]]:
     return frozenset(labeled), frozenset(ready)
 
 
-def _verify_redis() -> None:
-    """Prove the external Redis is still durable, pinned and single before
-    rolling anything that depends on it."""
+def _verify_redis(environment: Any = None) -> None:
+    """Prove the external Redis/Valkey store is ready before rolling Crawl4AI.
+
+    When REDIS_SENTINELS is configured in the application environment, prove a
+    Sentinel quorum is reachable over TCP. Otherwise verify the legacy
+    single-replica Swarm Redis service identified by CRAWL4AI_REDIS_SERVICE.
+    """
+    endpoints = (
+        rollout_policy._verify_redis_environment(environment)
+        if environment is not None
+        else None
+    )
+    if endpoints is not None:
+        quorum = (len(endpoints) // 2) + 1
+        reachable = 0
+        for host, port in endpoints:
+            try:
+                with socket.create_connection((host, port), timeout=3.0):
+                    reachable += 1
+            except OSError:
+                continue
+        if reachable < quorum:
+            raise RuntimeError("Crawl4AI Redis Sentinel quorum is unreachable")
+        return
+
     redis_service = rollout_policy.redis_service()
     spec = _service_spec(redis_service)
     task = spec.get("TaskTemplate") or {}

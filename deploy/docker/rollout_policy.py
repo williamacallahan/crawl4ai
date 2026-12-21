@@ -109,11 +109,84 @@ def health_urls() -> tuple[str, ...]:
     return urls
 
 
+MIN_REDIS_SENTINELS = 3
+_MASKED_SECRET_VALUES = frozenset({"[redacted]", "********", "REDACTED"})
+
+
 def redis_service() -> str:
     service = os.environ.get("CRAWL4AI_REDIS_SERVICE", "").strip()
     if not service:
         raise ValueError("CRAWL4AI_REDIS_SERVICE is required")
     return service
+
+
+def parse_sentinel_endpoints(raw: str) -> tuple[tuple[str, int], ...]:
+    """Parse comma-separated host:port (or [ipv6]:port) Sentinel endpoints using stdlib only."""
+    endpoints: list[tuple[str, int]] = []
+    for entry in raw.split(","):
+        item = entry.strip()
+        if not item:
+            continue
+        if item.startswith("["):
+            host, sep, rest = item[1:].partition("]")
+            if not sep or not rest.startswith(":"):
+                raise ValueError(f"Invalid REDIS_SENTINELS endpoint {item!r}")
+            port_text = rest[1:]
+        else:
+            host, sep, port_text = item.rpartition(":")
+            if not sep:
+                raise ValueError(f"Invalid REDIS_SENTINELS endpoint {item!r}")
+        host = host.strip()
+        if not host or any(ch.isspace() for ch in host):
+            raise ValueError(f"Invalid REDIS_SENTINELS host in {item!r}")
+        try:
+            port = int(port_text)
+        except ValueError as exc:
+            raise ValueError(f"Invalid REDIS_SENTINELS port in {item!r}") from exc
+        if not (1 <= port <= 65535):
+            raise ValueError(f"REDIS_SENTINELS port out of range in {item!r}")
+        endpoints.append((host, port))
+    return tuple(endpoints)
+
+
+def uses_redis_sentinel(environment: Any) -> bool:
+    values = _environment_values(environment)
+    return bool(
+        values.get("REDIS_SENTINELS", "").strip()
+        or values.get("REDIS_SENTINEL_MASTER", "").strip()
+    )
+
+
+def _verify_redis_environment(environment: Any) -> tuple[tuple[str, int], ...] | None:
+    values = _environment_values(environment)
+    raw_sentinels = values.get("REDIS_SENTINELS", "").strip()
+    master_name = values.get("REDIS_SENTINEL_MASTER", "").strip()
+    if not raw_sentinels and not master_name:
+        return None
+    if not raw_sentinels or not master_name:
+        raise ValueError("REDIS_SENTINELS and REDIS_SENTINEL_MASTER must be set together")
+    endpoints = parse_sentinel_endpoints(raw_sentinels)
+    if len(set(endpoints)) < MIN_REDIS_SENTINELS:
+        raise ValueError(
+            "REDIS_SENTINELS must list at least three distinct host:port endpoints"
+        )
+    redis_host = values.get("REDIS_HOST", "").strip()
+    if redis_host and redis_host not in {"localhost", "127.0.0.1", "::1"}:
+        raise ValueError("REDIS_HOST must not be set alongside REDIS_SENTINELS")
+    password = values.get("REDIS_PASSWORD", "").strip()
+    if not password or password in _MASKED_SECRET_VALUES:
+        raise ValueError("REDIS_PASSWORD is missing or masked")
+    raw_db = values.get("REDIS_DB", "")
+    if raw_db != "":
+        if raw_db != raw_db.strip():
+            raise ValueError("REDIS_DB must be a nonnegative integer")
+        try:
+            db = int(raw_db)
+        except ValueError as exc:
+            raise ValueError("REDIS_DB must be a nonnegative integer") from exc
+        if db < 0:
+            raise ValueError("REDIS_DB must be a nonnegative integer")
+    return endpoints
 
 
 def placement_capacity(ready_nodes: int, placement: dict[str, Any]) -> float:
@@ -143,7 +216,18 @@ def _environment_values(environment: Any) -> dict[str, str]:
     else:
         raise ValueError("Crawl4AI environment is not configured")
     values = {}
-    protected = {"LLM_PROVIDER", "LLM_BASE_URL", "LLM_API_KEY"}
+    protected = {
+        "LLM_PROVIDER",
+        "LLM_BASE_URL",
+        "LLM_API_KEY",
+        "REDIS_SENTINELS",
+        "REDIS_SENTINEL_MASTER",
+        "REDIS_HOST",
+        "REDIS_PORT",
+        "REDIS_DB",
+        "REDIS_USERNAME",
+        "REDIS_PASSWORD",
+    }
     for line in lines:
         key, separator, value = line.partition("=")
         if separator:
@@ -259,6 +343,7 @@ def _policy(application: dict[str, Any]) -> None:
     if application.get("sourceType") != "docker":
         raise ValueError("Crawl4AI must remain a stock Dokploy Docker-image app")
     _verify_llm_environment(application.get("env"))
+    _verify_redis_environment(application.get("env"))
     if application.get("replicas") != REPLICAS:
         raise ValueError(f"Crawl4AI must keep {REPLICAS} replicas")
     if application.get("healthCheckSwarm") != HEALTHCHECK:
@@ -300,6 +385,7 @@ def _running_spec(
     ):
         raise ValueError("running artifact or labels differ from Dokploy")
     _verify_llm_environment(container.get("Env"))
+    _verify_redis_environment(container.get("Env"))
     if container.get("Healthcheck") != HEALTHCHECK:
         raise ValueError("running healthcheck drifted")
     if task.get("Placement") not in placements:

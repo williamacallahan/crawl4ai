@@ -13,10 +13,19 @@ DOCKER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if DOCKER_DIR not in sys.path:
     sys.path.insert(0, DOCKER_DIR)
 
+from redis.asyncio.sentinel import SentinelConnectionPool
+
 from redis_config import (  # noqa: E402
     ResilientAsyncConnection,
     ResilientAsyncSSLConnection,
     ResilientConnectionPool,
+    ResilientSentinelConnection,
+    ResilientSentinelSSLConnection,
+    build_redis_url,
+    parse_sentinel_endpoints,
+    redis_db_from_config,
+    redis_sentinel_from_config,
+    resilient_redis_from_config,
     resilient_redis_from_url,
 )
 
@@ -138,3 +147,93 @@ async def test_resilient_redis_from_url_wiring_and_aclose() -> None:
     await plain.aclose()
     await tls.aclose()
     assert disconnected is True
+
+
+def test_redis_db_override_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = {"redis": {"host": "127.0.0.1", "port": 6379, "db": 0}}
+    monkeypatch.delenv("REDIS_DB", raising=False)
+    monkeypatch.delenv("REDIS_HOST", raising=False)
+    monkeypatch.delenv("REDIS_PORT", raising=False)
+    monkeypatch.delenv("REDIS_PASSWORD", raising=False)
+    assert redis_db_from_config(cfg) == 0
+    assert build_redis_url(cfg) == "redis://127.0.0.1:6379/0"
+
+    monkeypatch.setenv("REDIS_DB", "1")
+    assert redis_db_from_config(cfg) == 1
+    assert build_redis_url(cfg) == "redis://127.0.0.1:6379/1"
+
+    for bad in ("-1", "abc", " 1", "1 "):
+        monkeypatch.setenv("REDIS_DB", bad)
+        with pytest.raises(ValueError, match="REDIS_DB"):
+            redis_db_from_config(cfg)
+
+
+def test_parse_sentinel_endpoints_and_config_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert parse_sentinel_endpoints("192.0.2.10:26379, sentinel-b.example:26380, [2001:db8::1]:26379") == [
+        ("192.0.2.10", 26379),
+        ("sentinel-b.example", 26380),
+        ("2001:db8::1", 26379),
+    ]
+    for bad in ("", "   ", "missing-port", "192.0.2.10:0", "192.0.2.10:70000", "192.0.2.10:abc", "[2001:db8::1]"):
+        with pytest.raises(ValueError):
+            parse_sentinel_endpoints(bad)
+
+    cfg = {"redis": {"host": "localhost", "port": 6379, "db": 0}}
+    for key in ("REDIS_SENTINELS", "REDIS_SENTINEL_MASTER", "REDIS_SENTINEL_USERNAME", "REDIS_SENTINEL_PASSWORD"):
+        monkeypatch.delenv(key, raising=False)
+    assert redis_sentinel_from_config(cfg) is None
+
+    monkeypatch.setenv("REDIS_SENTINELS", "192.0.2.10:26379,192.0.2.11:26379,192.0.2.12:26379")
+    with pytest.raises(ValueError, match="must be set together"):
+        redis_sentinel_from_config(cfg)
+
+    monkeypatch.delenv("REDIS_SENTINELS")
+    monkeypatch.setenv("REDIS_SENTINEL_MASTER", "crawl4ai-primary")
+    with pytest.raises(ValueError, match="must be set together"):
+        redis_sentinel_from_config(cfg)
+
+
+@pytest.mark.asyncio
+async def test_resilient_redis_from_config_sentinel_and_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "REDIS_SENTINELS", "REDIS_SENTINEL_MASTER", "REDIS_SENTINEL_USERNAME",
+        "REDIS_SENTINEL_PASSWORD", "REDIS_USERNAME", "REDIS_PASSWORD", "REDIS_DB",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    cfg = {"redis": {"host": "127.0.0.1", "port": 6379, "db": 0, "ssl": False}}
+
+    standalone = resilient_redis_from_config(cfg)
+    assert isinstance(standalone.connection_pool, ResilientConnectionPool)
+    await standalone.aclose()
+
+    # Sentinel mode: Sentinel authenticates with password only (no username) by default,
+    # while the master pool carries ACL username + password + db.
+    monkeypatch.setenv("REDIS_HOST", "localhost")
+    monkeypatch.setenv("REDIS_SENTINELS", "192.0.2.10:26379,192.0.2.11:26379,192.0.2.12:26379")
+    monkeypatch.setenv("REDIS_SENTINEL_MASTER", "crawl4ai-primary")
+    monkeypatch.setenv("REDIS_USERNAME", "crawler_app")
+    monkeypatch.setenv("REDIS_PASSWORD", "test-secret")
+    monkeypatch.setenv("REDIS_DB", "1")
+
+    client = resilient_redis_from_config(cfg, decode_responses=False)
+    assert isinstance(client.connection_pool, SentinelConnectionPool)
+    assert client.connection_pool.is_master is True
+    assert client.connection_pool.service_name == "crawl4ai-primary"
+    assert client.connection_pool.connection_class is ResilientSentinelConnection
+    assert client.connection_pool.connection_kwargs["username"] == "crawler_app"
+    assert client.connection_pool.connection_kwargs["password"] == "test-secret"
+    assert client.connection_pool.connection_kwargs["db"] == 1
+    assert client.connection_pool.connection_kwargs["decode_responses"] is False
+    sentinel_mgr = client.connection_pool.sentinel_manager
+    assert len(sentinel_mgr.sentinels) == 3
+    first_sentinel_kwargs = sentinel_mgr.sentinels[0].connection_pool.connection_kwargs
+    assert first_sentinel_kwargs.get("password") == "test-secret"
+    assert first_sentinel_kwargs.get("username") is None
+    await client.aclose()
+
+    ssl_cfg = {"redis": {"host": "localhost", "port": 6379, "db": 0, "ssl": True}}
+    monkeypatch.setenv("REDIS_SENTINEL_USERNAME", "sentinel_reader")
+    ssl_client = resilient_redis_from_config(ssl_cfg)
+    assert ssl_client.connection_pool.connection_class is ResilientSentinelSSLConnection
+    assert ssl_client.connection_pool.sentinel_manager.sentinels[0].connection_pool.connection_kwargs["username"] == "sentinel_reader"
+    await ssl_client.aclose()

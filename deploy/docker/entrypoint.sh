@@ -13,10 +13,14 @@ if [[ -z "${REDIS_PASSWORD:-}" && -n "${REDIS_PASSWORD_FROM_HOST:-}" ]]; then
     REDIS_PASSWORD="${REDIS_PASSWORD_FROM_HOST}"
 fi
 unset REDIS_PASSWORD_FROM_HOST
-case "${REDIS_HOST:-localhost}" in
-    ""|localhost|127.0.0.1|::1) EMBEDDED_REDIS=true ;;
-    *) EMBEDDED_REDIS=false ;;
-esac
+if [[ -n "${REDIS_SENTINELS:-}" ]]; then
+    EMBEDDED_REDIS=false
+else
+    case "${REDIS_HOST:-localhost}" in
+        ""|localhost|127.0.0.1|::1) EMBEDDED_REDIS=true ;;
+        *) EMBEDDED_REDIS=false ;;
+    esac
+fi
 if [[ -z "${REDIS_PASSWORD:-}" && "${EMBEDDED_REDIS}" == "true" ]]; then
     echo "entrypoint: embedded Redis requires an existing operator-managed REDIS_PASSWORD." >&2
     exit 1
@@ -26,6 +30,7 @@ fi
 # unprotected sidecar reject every authenticated request.  Export an empty
 # value so supervisord interpolation and redis_config share the same posture.
 export REDIS_PASSWORD="${REDIS_PASSWORD:-}"
+export REDIS_SENTINELS="${REDIS_SENTINELS:-}"
 
 # --- API token: prefer a mounted secret, else an existing env var. -----------
 if [[ -z "${CRAWL4AI_API_TOKEN:-}" && -f /run/secrets/api_token ]]; then
