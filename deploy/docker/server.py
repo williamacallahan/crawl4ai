@@ -72,6 +72,10 @@ from rank_bm25 import BM25Okapi
 from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import OutOfMemoryError as RedisOutOfMemoryError
 from redis.exceptions import TimeoutError as RedisTimeoutError
+from redis_auth_probe import (
+    redis_auth_probe_members_from_config as _redis_auth_probe_members_from_config,
+    run_redis_auth_probe_loop as _run_redis_auth_probe_loop,
+)
 from redis_config import (
     build_rate_limit_storage_uri as _build_rate_limit_storage_uri,
     build_redis_url as _build_redis_url,
@@ -263,6 +267,7 @@ async def lifespan(_: FastAPI):
     # Enforce auth posture before serving any traffic.
     _resolve_auth()
     llm_orphan_scan_settings(config)
+    probe_members = _redis_auth_probe_members_from_config(config)
 
     app.state.egress_proxy = None
     app.state.readiness_checks_active = False
@@ -300,14 +305,18 @@ async def lifespan(_: FastAPI):
         app.state.llm_orphan_reaper = asyncio.create_task(reap_llm_tasks(redis, config))
         app.state.ready_once = False
         app.state.readiness_initializer = asyncio.create_task(_initialize_readiness())
+        if probe_members:
+            app.state.redis_auth_probe = asyncio.create_task(
+                _run_redis_auth_probe_loop(config, probe_members)
+            )
 
         yield
     finally:
         app.state.readiness_checks_active = False
         background_tasks = []
         for task_name in (
-            "readiness_initializer", "janitor", "timeline_updater", "artifact_janitor",
-            "llm_orphan_reaper",
+            "readiness_initializer", "redis_auth_probe", "janitor", "timeline_updater",
+            "artifact_janitor", "llm_orphan_reaper",
         ):
             task = getattr(app.state, task_name, None)
             if task is not None:

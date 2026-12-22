@@ -39,6 +39,30 @@ def redis_db_from_config(config: dict) -> int:
     return db
 
 
+def parse_host_port(raw_endpoint: str, *, context: str = "endpoint") -> tuple[str, int]:
+    """Parse a host:port or [ipv6]:port endpoint string."""
+    item = raw_endpoint.strip()
+    if item.startswith("["):
+        host, sep, rest = item[1:].partition("]")
+        if not sep or not rest.startswith(":"):
+            raise ValueError(f"Invalid {context} {item!r}: expected [host]:port")
+        port_text = rest[1:]
+    else:
+        host, sep, port_text = item.rpartition(":")
+        if not sep:
+            raise ValueError(f"Invalid {context} {item!r}: expected host:port")
+    host = host.strip()
+    if not host or any(ch.isspace() for ch in host):
+        raise ValueError(f"Invalid {context} host in {item!r}")
+    try:
+        port = int(port_text)
+    except ValueError as exc:
+        raise ValueError(f"Invalid {context} port in {item!r}") from exc
+    if not (1 <= port <= 65535):
+        raise ValueError(f"{context} port out of range in {item!r}")
+    return host, port
+
+
 def parse_sentinel_endpoints(raw: str) -> list[tuple[str, int]]:
     """Parse comma-separated host:port (or [ipv6]:port) Sentinel endpoints."""
     endpoints: list[tuple[str, int]] = []
@@ -46,25 +70,7 @@ def parse_sentinel_endpoints(raw: str) -> list[tuple[str, int]]:
         item = entry.strip()
         if not item:
             continue
-        if item.startswith("["):
-            host, sep, rest = item[1:].partition("]")
-            if not sep or not rest.startswith(":"):
-                raise ValueError(f"Invalid Sentinel endpoint {item!r}: expected [host]:port")
-            port_text = rest[1:]
-        else:
-            host, sep, port_text = item.rpartition(":")
-            if not sep:
-                raise ValueError(f"Invalid Sentinel endpoint {item!r}: expected host:port")
-        host = host.strip()
-        if not host or any(ch.isspace() for ch in host):
-            raise ValueError(f"Invalid Sentinel host in {item!r}")
-        try:
-            port = int(port_text)
-        except ValueError as exc:
-            raise ValueError(f"Invalid Sentinel port in {item!r}") from exc
-        if not (1 <= port <= 65535):
-            raise ValueError(f"Sentinel port out of range in {item!r}")
-        endpoints.append((host, port))
+        endpoints.append(parse_host_port(item, context="Sentinel endpoint"))
     if not endpoints:
         raise ValueError("REDIS_SENTINELS must contain at least one host:port endpoint")
     return endpoints
