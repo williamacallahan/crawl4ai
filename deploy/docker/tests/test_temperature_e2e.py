@@ -32,6 +32,7 @@ import crawler_pool
 import egress_broker
 import llm_broker
 import pytest
+from redis.exceptions import NoScriptError
 import utils
 from crawl4ai import LLMConfig, LLMExtractionStrategy
 from utils import load_config
@@ -42,6 +43,7 @@ class PermitRedis:
         self.hset = AsyncMock()
         self.expire = AsyncMock()
         self.eval = AsyncMock(return_value=1)
+        self.evalsha = AsyncMock(side_effect=NoScriptError("NOSCRIPT"))
 
 
 def _resolve(sever_temperature):

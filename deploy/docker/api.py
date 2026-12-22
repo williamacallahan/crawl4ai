@@ -26,6 +26,7 @@ from hook_registry import HookValidationError, build_declarative_hooks
 from llm_broker import LLMProviderNotAllowed
 from redis import asyncio as aioredis
 from redis.exceptions import RedisError
+from redis_config import run_lua_script
 from utils import (
     CorrelatedError,
     CrawlResourceSettings,
@@ -121,7 +122,7 @@ async def llm_permit(redis, config):
     # view of a lease Redis may already be counting down.
     confirmed_expiry = time.monotonic() + ttl
     try:
-        acquired = await redis.eval(_ACQUIRE_LLM_PERMIT, 1, LLM_PERMIT_KEY, token, ttl)
+        acquired = await run_lua_script(redis, _ACQUIRE_LLM_PERMIT, 1, LLM_PERMIT_KEY, token, ttl)
     except BaseException:
         # The script may have run before its reply was lost; release our token
         # so a failed or cancelled acquisition never strands the global permit.
@@ -152,7 +153,7 @@ async def llm_permit(redis, config):
                 renewal_started = time.monotonic()
                 try:
                     renewed = await asyncio.wait_for(
-                        redis.eval(_RENEW_LLM_PERMIT, 1, LLM_PERMIT_KEY, token, ttl),
+                        run_lua_script(redis, _RENEW_LLM_PERMIT, 1, LLM_PERMIT_KEY, token, ttl),
                         timeout=confirmed_expiry - renewal_started,
                     )
                 except (RedisError, asyncio.TimeoutError):
@@ -195,7 +196,7 @@ async def llm_permit(redis, config):
 
 async def _release_llm_permit(redis, token):
     try:
-        await redis.eval(_RELEASE_LLM_PERMIT, 1, LLM_PERMIT_KEY, token)
+        await run_lua_script(redis, _RELEASE_LLM_PERMIT, 1, LLM_PERMIT_KEY, token)
     except Exception:
         # Cleanup must never mask the result of the protected work; the
         # permit self-releases via TTL when the Lua compare-and-del fails.
@@ -681,8 +682,8 @@ def llm_orphan_scan_settings(config: dict) -> Tuple[int, int]:
 
 
 async def _recover_llm_task(redis, task_id: str, config: dict) -> dict:
-    recovered, fields = await redis.eval(
-        _RECOVER_LLM_TASK_SCRIPT, 1, f"task:{task_id}",
+    recovered, fields = await run_lua_script(
+        redis, _RECOVER_LLM_TASK_SCRIPT, 1, f"task:{task_id}",
         3 * llm_task_heartbeat_seconds(config), get_redis_task_ttl(config),
     )
     task = decode_redis_hash(dict(zip(fields[::2], fields[1::2])))
@@ -746,7 +747,7 @@ async def _heartbeat_llm_task(redis, task_id: str, config: dict) -> None:
     while True:
         await asyncio.sleep(delay)
         try:
-            if not await redis.eval(_LLM_TASK_HEARTBEAT_SCRIPT, 1, f"task:{task_id}"):
+            if not await run_lua_script(redis, _LLM_TASK_HEARTBEAT_SCRIPT, 1, f"task:{task_id}"):
                 return
             delay = interval
         except RedisError:
@@ -765,8 +766,8 @@ async def _stop_llm_heartbeat(heartbeat: asyncio.Task) -> None:
 
 async def _finish_llm_task(redis, key: str, mapping: dict, config: dict) -> bool:
     fields = [item for pair in mapping.items() for item in pair]
-    return bool(await redis.eval(
-        _FINISH_LLM_TASK_SCRIPT, 1, key, get_redis_task_ttl(config), *fields,
+    return bool(await run_lua_script(
+        redis, _FINISH_LLM_TASK_SCRIPT, 1, key, get_redis_task_ttl(config), *fields,
     ))
 
 
@@ -898,7 +899,7 @@ async def process_llm_extraction(
     try:
         webhook_service = WebhookDeliveryService(config)
         # Recovery may have won while this factory was waiting in the queue.
-        if not await redis.eval(_LLM_TASK_HEARTBEAT_SCRIPT, 1, f"task:{task_id}"):
+        if not await run_lua_script(redis, _LLM_TASK_HEARTBEAT_SCRIPT, 1, f"task:{task_id}"):
             return
         # Validate provider
         is_valid, error_msg = validate_llm_provider(config, provider)

@@ -12,6 +12,7 @@ import llm_broker
 import pytest
 import utils
 from redis import asyncio as aioredis
+from redis.exceptions import NoScriptError
 from test_crawl_job_queue_redis import redis_url  # noqa: F401
 
 
@@ -61,7 +62,11 @@ def test_llm_job_classifies_permit_backpressure_without_hiding_defects(
                     raise failure
                 return 0
 
+            async def missing_sha(*_args, **_kwargs):
+                raise NoScriptError("NOSCRIPT")
+
             monkeypatch.setattr(redis, "eval", acquire_refused)
+            monkeypatch.setattr(redis, "evalsha", missing_sha)
             await api.process_llm_extraction(
                 redis, config, task_id, "https://example.com", "extract"
             )

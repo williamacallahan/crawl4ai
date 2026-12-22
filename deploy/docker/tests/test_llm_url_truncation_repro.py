@@ -64,6 +64,7 @@ import crawler_pool
 import egress_broker
 import llm_broker
 import pytest
+from redis.exceptions import NoScriptError
 from auth import create_access_token
 from utils import load_config
 
@@ -80,6 +81,7 @@ class PermitRedis:
         self.hset = AsyncMock()
         self.expire = AsyncMock()
         self.eval = AsyncMock(return_value=1)
+        self.evalsha = AsyncMock(side_effect=NoScriptError("NOSCRIPT"))
 
 
 def _llm_config():

@@ -8,7 +8,7 @@ from collections import defaultdict
 
 import pytest
 from fastapi import HTTPException
-from redis.exceptions import ResponseError
+from redis.exceptions import NoScriptError, ResponseError
 
 DOCKER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if DOCKER_DIR not in sys.path:
@@ -131,9 +131,8 @@ class FakeRedis:
     def _zset_remove(self, key, member):
         self.zsets[key].pop(member, None)
 
-    async def xlen(self, stream):
-        return len(self.streams[stream])
-
+    async def xlen(self, stream): return len(self.streams[stream])
+    async def evalsha(self, *_a): raise NoScriptError("NOSCRIPT")
     async def eval(self, script, numkeys, *keys_and_args):
         self.eval_scripts.append(script)
         keys = keys_and_args[:numkeys]

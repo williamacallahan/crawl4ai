@@ -16,7 +16,7 @@ import pytest
 from egress_broker import PinnedTarget
 import redis as sync_redis
 from redis import asyncio as aioredis
-from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ConnectionError as RedisConnectionError, NoScriptError
 from test_crawl_job_queue_redis import redis_url  # noqa: F401
 from utils import TaskStatus, decode_redis_hash
 
@@ -180,7 +180,11 @@ def test_recovery_race_delivers_one_real_webhook(redis_url, monkeypatch, competi
 
                 # Both contenders reach the real Redis Lua boundary with the
                 # same stale job. Neither Redis nor webhook outcomes are faked.
+                async def missing_sha(*_args, **_kwargs):
+                    raise NoScriptError("NOSCRIPT")
+
                 monkeypatch.setattr(client, "eval", race_recovery)
+                monkeypatch.setattr(client, "evalsha", missing_sha)
                 other = (
                     api.scan_llm_orphans(client, config)
                     if competitor == "reaper"
@@ -253,7 +257,11 @@ def test_permit_renewal_connection_error_preserves_work_until_real_renewal(
                 return result
             return await evaluate(script, *args, **kwargs)
 
+        async def missing_sha(*_args, **_kwargs):
+            raise NoScriptError("NOSCRIPT")
+
         monkeypatch.setattr(client, "eval", fail_first_renewal)
+        monkeypatch.setattr(client, "evalsha", missing_sha)
         try:
             async with api.llm_permit(client, {"llm": {"permit_ttl_seconds": 3}}):
                 token = await client.get(api.LLM_PERMIT_KEY)
@@ -345,7 +353,11 @@ def test_permit_renewal_failure_cancels_only_at_confirmed_expiry(
                 await never.wait()
             finished_normally.set()
 
+        async def missing_sha(*_args, **_kwargs):
+            raise NoScriptError("NOSCRIPT")
+
         monkeypatch.setattr(client, "eval", unavailable_renewal)
+        monkeypatch.setattr(client, "evalsha", missing_sha)
         started = stdlib_time.monotonic()
         worker = asyncio.create_task(protected_work())
         try:

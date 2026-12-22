@@ -14,6 +14,7 @@ if DOCKER_DIR not in sys.path:
     sys.path.insert(0, DOCKER_DIR)
 
 from redis.asyncio.sentinel import SentinelConnectionPool
+from redis.exceptions import NoScriptError, ResponseError
 
 from redis_config import (  # noqa: E402
     ResilientAsyncConnection,
@@ -27,6 +28,7 @@ from redis_config import (  # noqa: E402
     redis_sentinel_from_config,
     resilient_redis_from_config,
     resilient_redis_from_url,
+    run_lua_script,
 )
 
 
@@ -237,3 +239,46 @@ async def test_resilient_redis_from_config_sentinel_and_fallback(monkeypatch: py
     assert ssl_client.connection_pool.connection_class is ResilientSentinelSSLConnection
     assert ssl_client.connection_pool.sentinel_manager.sentinels[0].connection_pool.connection_kwargs["username"] == "sentinel_reader"
     await ssl_client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_run_lua_script_uses_evalsha_and_falls_back_on_noscript() -> None:
+    import hashlib
+
+    script = "return KEYS[1]"
+    expected_sha = hashlib.sha1(script.encode("utf-8"), usedforsecurity=False).hexdigest()
+
+    class _ScriptClient:
+        def __init__(self, *, miss_once: bool = False, error: Exception | None = None) -> None:
+            self.miss_once = miss_once
+            self.error = error
+            self.calls: list[tuple[str, str, int, tuple[object, ...]]] = []
+
+        async def evalsha(self, sha: str, numkeys: int, *args: object) -> str:
+            self.calls.append(("evalsha", sha, numkeys, args))
+            if self.error is not None:
+                raise self.error
+            if self.miss_once:
+                self.miss_once = False
+                raise NoScriptError("NOSCRIPT")
+            return "cached"
+
+        async def eval(self, body: str, numkeys: int, *args: object) -> str:
+            self.calls.append(("eval", body, numkeys, args))
+            return "loaded"
+
+    cached = _ScriptClient()
+    assert await run_lua_script(cached, script, 1, "k1", "a1") == "cached"
+    assert cached.calls == [("evalsha", expected_sha, 1, ("k1", "a1"))]
+
+    cold = _ScriptClient(miss_once=True)
+    assert await run_lua_script(cold, script, 1, "k1", "a1") == "loaded"
+    assert cold.calls == [
+        ("evalsha", expected_sha, 1, ("k1", "a1")),
+        ("eval", script, 1, ("k1", "a1")),
+    ]
+
+    failing = _ScriptClient(error=ResponseError("ERR boom"))
+    with pytest.raises(ResponseError, match="ERR boom"):
+        await run_lua_script(failing, script, 1, "k1")
+    assert failing.calls == [("evalsha", expected_sha, 1, ("k1",))]

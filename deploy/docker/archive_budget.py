@@ -33,6 +33,8 @@ import math
 import os
 from urllib.parse import urljoin, urlparse
 
+from redis_config import run_lua_script
+
 from fastapi import HTTPException, status
 
 FETCH_USER_AGENT = "aVentureBot/1.0 (+https://aventure.vc) crawl4ai"
@@ -140,8 +142,8 @@ async def reserve(redis, config: dict) -> float:
     ``archive.max_wait_seconds``.
     """
     node_name = node()
-    ok, wait_ms = await redis.eval(
-        _RESERVE_LUA, 1, BUDGET_KEY_PREFIX + node_name,
+    ok, wait_ms = await run_lua_script(
+        redis, _RESERVE_LUA, 1, BUDGET_KEY_PREFIX + node_name,
         _ms(config, "spacing_seconds"), _ms(config, "max_wait_seconds"),
     )
     if int(ok) != 1:
@@ -156,8 +158,8 @@ async def pause(redis, config: dict) -> float:
     seconds, suitable for ArchiveBudgetSpent's retry_after.
     """
     key = BUDGET_KEY_PREFIX + node()
-    wait_ms = await redis.eval(
-        _PAUSE_LUA, 2, key, key + ":pause", _ms(config, "throttle_pause_seconds"),
+    wait_ms = await run_lua_script(
+        redis, _PAUSE_LUA, 2, key, key + ":pause", _ms(config, "throttle_pause_seconds"),
     )
     return int(wait_ms) / 1000.0
 

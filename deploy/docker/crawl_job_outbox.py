@@ -4,6 +4,7 @@ import json
 from uuid import uuid4
 
 from redis.exceptions import ResponseError
+from redis_config import run_lua_script
 from utils import decode_task_result
 from webhook import DEFAULT_WEBHOOK_ATTEMPTS
 
@@ -128,7 +129,7 @@ end
 return 1
 """
         limit = self.config.get("webhooks", {}).get("retry", {}).get("max_attempts", DEFAULT_WEBHOOK_ATTEMPTS)
-        return int(await self.redis.eval(script, 2, self.outbox_stream,
+        return int(await run_lua_script(self.redis, script, 2, self.outbox_stream,
             f"{self.outbox_stream}:attempts", self.outbox_group, consumer, stream_id, action, uuid4().hex, limit))
 
     async def reserve_outbox_attempt(self, stream_id: str, consumer: str) -> int:

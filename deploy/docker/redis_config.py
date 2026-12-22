@@ -5,8 +5,10 @@ helpers keep every Redis client (the app and optional rate-limit storage) using
 the same authenticated URL shape.
 """
 
+import hashlib
 import os
 from collections.abc import Iterable
+from functools import lru_cache
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -20,6 +22,23 @@ from redis.asyncio.sentinel import (
     SentinelManagedSSLConnection,
 )
 from redis.backoff import EqualJitterBackoff
+from redis.exceptions import NoScriptError
+
+
+@lru_cache(maxsize=256)
+def _lua_script_sha(script: str) -> str:
+    return hashlib.sha1(script.encode("utf-8"), usedforsecurity=False).hexdigest()
+
+
+async def run_lua_script(
+    redis_client: Any, script: str, numkeys: int, *keys_and_args: Any
+) -> Any:
+    """Execute a Lua script via cached EVALSHA, falling back to EVAL once on NoScriptError."""
+    sha = _lua_script_sha(script)
+    try:
+        return await redis_client.evalsha(sha, numkeys, *keys_and_args)
+    except NoScriptError:
+        return await redis_client.eval(script, numkeys, *keys_and_args)
 
 
 def redis_db_from_config(config: dict) -> int:

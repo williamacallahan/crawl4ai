@@ -11,6 +11,7 @@ import llm_broker
 import pytest
 import utils
 from redis import asyncio as aioredis
+from redis.exceptions import NoScriptError
 from test_crawl_job_queue_redis import redis_url  # noqa: F401
 
 from crawl4ai import AsyncWebCrawler, CrawlerRunConfig
@@ -25,6 +26,7 @@ class PermitRedis:
         self.hset = AsyncMock()
         self.expire = AsyncMock()
         self.eval = AsyncMock(return_value=1 if acquired else 0)
+        self.evalsha = AsyncMock(side_effect=NoScriptError("NOSCRIPT"))
 
 
 @pytest.mark.parametrize(

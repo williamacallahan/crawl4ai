@@ -22,6 +22,7 @@ from uuid import uuid4
 
 import pytest
 from redis import asyncio as aioredis
+from redis.exceptions import NoScriptError
 
 from test_crawl_job_queue_redis import redis_url  # noqa: F401
 
@@ -421,6 +422,9 @@ class RecordingRedis:
 
     def __getattr__(self, name):
         return getattr(self.client, name)
+
+    async def evalsha(self, *_args):
+        raise NoScriptError("NOSCRIPT")
 
     async def eval(self, *args):
         self.calls.append(args)

@@ -24,6 +24,8 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 from uuid import uuid4
 
+from redis_config import run_lua_script
+
 logger = logging.getLogger("crawl4ai.workqueue")
 
 JobFactory = Callable[[], Awaitable[None]]
@@ -84,7 +86,8 @@ async def acquire_principal_quota(
     if per_principal <= 0 or not principal:
         return True
     now = time.time()
-    acquired = await redis.eval(
+    acquired = await run_lua_script(
+        redis,
         _ACQUIRE_PRINCIPAL_QUOTA_SCRIPT,
         1,
         principal_lease_key(principal),
@@ -101,7 +104,8 @@ async def release_principal_quota(
 ) -> bool:
     if not claim_token or not principal:
         return False
-    released = await redis.eval(
+    released = await run_lua_script(
+        redis,
         _RELEASE_PRINCIPAL_QUOTA_SCRIPT,
         1,
         principal_lease_key(principal),

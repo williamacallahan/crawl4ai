@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from redis.exceptions import ResponseError
+from redis_config import run_lua_script
 from egress_broker import TargetResolutionUnavailable
 from crawl_job_outbox import APPEND_OUTBOX_LUA, CrawlJobOutbox
 from schemas import CrawlRequest
@@ -576,8 +577,8 @@ class CrawlJobQueue(CrawlJobOutbox):
             result_fields=result_fields, webhook_config=webhook_config, created_at=created_at, owner=owner or "",
             trace_id=trace_id,
         )
-        enqueued = await self.redis.eval(
-            _ENQUEUE_IF_CAPACITY_SCRIPT, 4, self.settings.stream, self.task_key(task_id),
+        enqueued = await run_lua_script(
+            self.redis, _ENQUEUE_IF_CAPACITY_SCRIPT, 4, self.settings.stream, self.task_key(task_id),
             self.payload_key(task_id), principal_lease_key(owner or ""),
             self.settings.max_pending_jobs, self.settings.per_principal, TaskStatus.PROCESSING.value,
             created_at, json.dumps(canonical_urls), "", "",
@@ -605,8 +606,8 @@ class CrawlJobQueue(CrawlJobOutbox):
 
     async def claim_stale(self, consumer: str) -> list[CrawlJobEntry]:
         """Claim one stale pending entry whose lease was not heartbeated."""
-        response = await self.redis.eval(
-            _CLAIM_STALE_SCRIPT, 1, self.settings.stream, self.settings.group, consumer,
+        response = await run_lua_script(
+            self.redis, _CLAIM_STALE_SCRIPT, 1, self.settings.stream, self.settings.group, consumer,
             self.settings.lease_seconds * 1000, self._claim_cursor, f"claim-{uuid4().hex}",
             self.payload_prefix, self.settings.protocol_version,
         )
@@ -627,8 +628,8 @@ class CrawlJobQueue(CrawlJobOutbox):
     async def start_attempt(self, entry: CrawlJobEntry, payload: dict, consumer: str) -> CrawlJobAttempt:
         fence_token = uuid4().hex
         owner = payload.get("owner") or ""
-        result = await self.redis.eval(
-            _START_ATTEMPT_SCRIPT, 3, self.settings.stream, self.payload_key(entry.task_id),
+        result = await run_lua_script(
+            self.redis, _START_ATTEMPT_SCRIPT, 3, self.settings.stream, self.payload_key(entry.task_id),
             self.task_key(entry.task_id), self.settings.group, consumer, entry.stream_id, fence_token,
             TaskStatus.PROCESSING.value, payload["created_at"], json.dumps(payload["urls"]), owner,
             self._created_at(), self.settings.protocol_version,
@@ -640,8 +641,8 @@ class CrawlJobQueue(CrawlJobOutbox):
     async def heartbeat(self, entry: CrawlJobEntry, payload: dict, consumer: str, attempt: CrawlJobAttempt,
     ) -> None:
         """Renew both the pending-entry lease and its durable task metadata."""
-        renewed = await self.redis.eval(
-            _HEARTBEAT_SCRIPT, 3, self.settings.stream, self.payload_key(entry.task_id),
+        renewed = await run_lua_script(
+            self.redis, _HEARTBEAT_SCRIPT, 3, self.settings.stream, self.payload_key(entry.task_id),
             self.task_key(entry.task_id), self.settings.group, consumer, entry.stream_id,
             attempt.fence_token, attempt.number, TaskStatus.PROCESSING.value, payload["created_at"],
             json.dumps(payload["urls"]), payload.get("owner") or "", self._created_at(),
@@ -651,8 +652,8 @@ class CrawlJobQueue(CrawlJobOutbox):
 
     async def mark_retry(self, entry: CrawlJobEntry, payload: dict, consumer: str, attempt: CrawlJobAttempt,
         error: str) -> None:
-        updated = await self.redis.eval(
-            _MARK_RETRY_SCRIPT, 2, self.payload_key(entry.task_id), self.task_key(entry.task_id),
+        updated = await run_lua_script(
+            self.redis, _MARK_RETRY_SCRIPT, 2, self.payload_key(entry.task_id), self.task_key(entry.task_id),
             attempt.fence_token, consumer, TaskStatus.PROCESSING.value, payload["created_at"],
             json.dumps(payload["urls"]), payload.get("owner") or "", attempt.number, error, entry.stream_id,
             self._created_at(),
@@ -676,8 +677,8 @@ class CrawlJobQueue(CrawlJobOutbox):
             failure_telemetry = {"reason": "result_too_large", "hop": "redis", "phase": "result_store"}
         status = TaskStatus.COMPLETED.value if error is None else TaskStatus.FAILED.value
         event, include_result = self._webhook_event(entry.task_id, payload, status, error)
-        completed = await self.redis.eval(
-            _COMPLETE_SCRIPT, 5, self.payload_key(entry.task_id), self.task_key(entry.task_id),
+        completed = await run_lua_script(
+            self.redis, _COMPLETE_SCRIPT, 5, self.payload_key(entry.task_id), self.task_key(entry.task_id),
             self.settings.stream, principal_lease_key(payload.get("owner") or ""), self.outbox_stream,
             attempt.fence_token, attempt.consumer, status, payload["created_at"],
             json.dumps(payload["urls"]), encoded, error or "", self._created_at(),
@@ -717,8 +718,8 @@ class CrawlJobQueue(CrawlJobOutbox):
         event, _include = self._webhook_event(entry.task_id,
             {"urls": json.loads(url), "webhook_config": json.loads(webhook)},
             "failed", "Durable crawl job payload is missing")
-        discarded = await self.redis.eval(
-            _DISCARD_MISSING_PAYLOAD_SCRIPT, 5, self.task_key(entry.task_id),
+        discarded = await run_lua_script(
+            self.redis, _DISCARD_MISSING_PAYLOAD_SCRIPT, 5, self.task_key(entry.task_id),
             self.payload_key(entry.task_id), self.settings.stream, principal_lease_key(stream_owner),
             self.outbox_stream, self.settings.group, consumer, entry.stream_id, TaskStatus.PROCESSING.value,
             TaskStatus.FAILED.value, "Durable crawl job payload is missing", self._created_at(),

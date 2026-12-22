@@ -42,6 +42,7 @@ import crawler_pool
 import egress_broker
 import llm_broker
 import pytest
+from redis.exceptions import NoScriptError
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig
 from utils import load_config
 
@@ -181,6 +182,7 @@ class PermitRedis:
         self.hset = AsyncMock()
         self.expire = AsyncMock()
         self.eval = AsyncMock(return_value=1)
+        self.evalsha = AsyncMock(side_effect=NoScriptError("NOSCRIPT"))
 
 
 def _llm_config():

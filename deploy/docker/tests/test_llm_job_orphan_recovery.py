@@ -11,7 +11,7 @@ from uuid import uuid4
 import api
 import pytest
 from redis import asyncio as aioredis
-from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import ConnectionError as RedisConnectionError, NoScriptError
 from test_crawl_job_queue_redis import redis_url  # noqa: F401
 from utils import TaskStatus, decode_redis_hash
 
@@ -216,7 +216,11 @@ def test_heartbeat_survives_a_redis_outage(redis_url):
                 raise RedisConnectionError("Error 111 connecting to redis")
             return await evaluate(*args)
 
+        async def missing_sha(*_args, **_kwargs):
+            raise NoScriptError("NOSCRIPT")
+
         client.eval = eval_after_outage
+        client.evalsha = missing_sha
         config = {"llm": {"task_heartbeat_seconds": 1}}
         beating = asyncio.create_task(api._heartbeat_llm_task(client, task_id, config))
         try:

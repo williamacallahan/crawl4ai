@@ -6,6 +6,7 @@ import logging
 from typing import TYPE_CHECKING
 
 from redis.exceptions import ResponseError
+from redis_config import run_lua_script
 
 if TYPE_CHECKING:
     from crawl_job_queue import CrawlJobQueue
@@ -49,8 +50,8 @@ async def reap_idle_consumers(queue: CrawlJobQueue) -> int:
     for stream, group in ((settings.stream, settings.group),
                           (queue.outbox_stream, queue.outbox_group)):
         try:
-            removed += int(await queue.redis.eval(
-                _REAP_IDLE_CONSUMERS_SCRIPT, 1, stream, group,
+            removed += int(await run_lua_script(
+                queue.redis, _REAP_IDLE_CONSUMERS_SCRIPT, 1, stream, group,
                 settings.max_attempt_seconds * 1000, settings.consumer_reap_batch,
             ))
         except ResponseError as error:
