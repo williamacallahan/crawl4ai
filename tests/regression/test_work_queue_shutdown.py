@@ -3,6 +3,7 @@
 import asyncio
 
 import pytest
+from redis.exceptions import NoScriptError
 
 from deploy.docker.work_queue import WorkQueue
 
@@ -12,6 +13,9 @@ class _FailingReleaseRedis:
 
     def __init__(self) -> None:
         self.release_attempts = 0
+
+    async def evalsha(self, *_args) -> int:
+        raise NoScriptError("NOSCRIPT")
 
     async def eval(self, script: str, *args) -> int:
         if "release-principal-quota" in script:
