@@ -13,22 +13,18 @@ DOCKER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if DOCKER_DIR not in sys.path:
     sys.path.insert(0, DOCKER_DIR)
 
-from redis.asyncio.sentinel import MasterNotFoundError, SentinelConnectionPool
-from redis.exceptions import (
-    BusyLoadingError,
-    ConnectionError as RedisConnectionError,
-    NoScriptError,
-    ReadOnlyError,
-    ResponseError,
-    TimeoutError as RedisTimeoutError,
-)
+from redis.asyncio.sentinel import MasterNotFoundError, SentinelConnectionPool, SentinelManagedConnection
+from redis.exceptions import BusyLoadingError, NoScriptError, ReadOnlyError, ResponseError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import TimeoutError as RedisTimeoutError
 
 from redis_config import (  # noqa: E402
-    QuorumSentinel,
+    FastFailoverSentinel,
     ResilientAsyncConnection,
     ResilientAsyncSSLConnection,
     ResilientConnectionPool,
     ResilientSentinelConnection,
+    ResilientSentinelConnectionPool,
     ResilientSentinelSSLConnection,
     build_redis_url,
     parse_sentinel_endpoints,
@@ -235,7 +231,7 @@ async def test_resilient_redis_from_config_sentinel_and_fallback(monkeypatch: py
     assert client.connection_pool.connection_kwargs["db"] == 1
     assert client.connection_pool.connection_kwargs["decode_responses"] is False
     sentinel_mgr = client.connection_pool.sentinel_manager
-    assert isinstance(sentinel_mgr, QuorumSentinel)
+    assert isinstance(sentinel_mgr, FastFailoverSentinel)
     assert len(sentinel_mgr.sentinels) == 3
     first_sentinel_kwargs = sentinel_mgr.sentinels[0].connection_pool.connection_kwargs
     assert first_sentinel_kwargs.get("password") == "test-secret"
@@ -293,102 +289,159 @@ async def test_run_lua_script_uses_evalsha_and_falls_back_on_noscript() -> None:
     assert failing.calls == [("evalsha", expected_sha, 1, ("k1",))]
 
 
-def _master_state(ip: str, port: int, config_epoch: int, *, is_sdown: bool = False) -> dict[str, object]:
-    return {
-        "ip": ip,
-        "port": port,
-        "config-epoch": config_epoch,
-        "is_master": True,
-        "is_sdown": is_sdown,
-        "is_odown": False,
-        "num-other-sentinels": 2,
-    }
+@pytest.mark.asyncio
+async def test_fast_failover_sentinel_and_stale_socket_eviction() -> None:
+    class _Peer:
+        def __init__(self, state: dict[str, object] | Exception, reply: object = None, err: Exception | None = None) -> None:
+            self._state = state
+            self._reply = reply
+            self._err = err
 
+        async def sentinel_masters(self) -> dict[str, dict[str, object]]:
+            if isinstance(self._state, Exception):
+                raise self._state
+            return {"crawl4ai-primary": self._state}
 
-class _StubSentinel:
-    def __init__(self, result: dict[str, dict[str, object]] | BaseException, label: str = "sentinel") -> None:
-        self._result = result
-        self._label = label
-        self.calls = 0
+        async def execute_command(self, *_args: object) -> object:
+            if self._err is not None:
+                raise self._err
+            return self._reply
 
-    async def sentinel_masters(self) -> dict[str, dict[str, object]]:
-        self.calls += 1
-        if isinstance(self._result, BaseException):
-            raise self._result
-        return self._result
-
-    def __repr__(self) -> str:
-        return self._label
-
-
-def _make_quorum_sentinel(
-    stubs: list[_StubSentinel], *, force_master_ip: str | None = None
-) -> QuorumSentinel:
-    sentinel = QuorumSentinel(
-        [("192.0.2.10", 26379), ("192.0.2.11", 26379), ("192.0.2.12", 26379)][: len(stubs)],
-        force_master_ip=force_master_ip,
+    in_prog = _Peer(
+        {"ip": "10.0.0.1", "port": 16380, "flags": "master,failover_in_progress", "is_master": True,
+         "is_sdown": False, "is_odown": False, "num-other-sentinels": 2, "config-epoch": 4},
+        reply=[b"10.0.0.3", b"16380"],
     )
-    sentinel.sentinels = stubs  # type: ignore[assignment]
-    return sentinel
+    settled_hi = _Peer(
+        {"ip": "10.0.0.2", "port": 16380, "flags": "master", "is_master": True,
+         "is_sdown": False, "is_odown": False, "num-other-sentinels": 2, "config-epoch": 5},
+    )
+    sentinel = object.__new__(FastFailoverSentinel)
+    sentinel.min_other_sentinels = 0
+    sentinel._force_master_ip = None
+    sentinel.sentinels = [in_prog, settled_hi]
+    assert await sentinel.discover_master("crawl4ai-primary") == ("10.0.0.2", 16380)
+    assert sentinel.sentinels[0] is settled_hi
+
+    sentinel.sentinels = [in_prog]
+    assert await sentinel.discover_master("crawl4ai-primary") == ("10.0.0.3", 16380)
+
+    fallback_peer = _Peer(
+        {"ip": "10.0.0.1", "port": 16380, "flags": "master,failover_in_progress", "is_master": True,
+         "is_sdown": False, "is_odown": False, "num-other-sentinels": 2, "config-epoch": 4},
+        err=RedisConnectionError("timeout"),
+    )
+    sentinel.sentinels = [fallback_peer]
+    assert await sentinel.discover_master("crawl4ai-primary") == ("10.0.0.1", 16380)
+
+    sentinel.sentinels = [_Peer(RedisConnectionError("down"))]
+    with pytest.raises(MasterNotFoundError):
+        await sentinel.discover_master("crawl4ai-primary")
+
+    class _Mgr:
+        async def discover_master(self, _name: str) -> tuple[str, int]:
+            return ("10.0.0.2", 16380)
+
+    class _FakeConn(SentinelManagedConnection):
+        def __init__(self, host: str, port: int) -> None:
+            self.host = host
+            self.port = port
+            self._connected = True
+            self._reconnect = False
+            self._re_auth_token = None
+            self.disconnect_calls = 0
+            self.connect_calls = 0
+
+        @property
+        def is_connected(self) -> bool:
+            return self._connected
+
+        def should_reconnect(self) -> bool:
+            return self._reconnect
+
+        def mark_for_reconnect(self) -> None:
+            self._reconnect = True
+
+        async def disconnect(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
+            self.disconnect_calls += 1
+            self._connected = False
+            self._reconnect = False
+
+        async def connect(self) -> None:
+            self.connect_calls += 1
+            self._connected = True
+
+        async def can_read(self) -> bool:
+            return False
+
+    pool = ResilientSentinelConnectionPool("crawl4ai-primary", _Mgr())
+    pool.master_address = ("10.0.0.1", 16380)
+    stale_idle = _FakeConn("10.0.0.1", 16380)
+    fresh_idle = _FakeConn("10.0.0.2", 16380)
+    stale_in_use = _FakeConn("10.0.0.1", 16380)
+    pool._available_connections = [stale_idle, fresh_idle]
+    pool._in_use_connections = {stale_in_use}
+
+    assert await pool.get_master_address() == ("10.0.0.2", 16380)
+    assert stale_idle.disconnect_calls == 1
+    assert fresh_idle.disconnect_calls == 0
+    assert stale_in_use.should_reconnect() is True
+
+    extra = _FakeConn("10.0.0.1", 16380)
+    await pool.ensure_connection(extra)
+    assert extra.disconnect_calls == 1
+    assert extra.connect_calls == 1
+
+    await pool.release(stale_in_use)
+    assert stale_in_use.disconnect_calls == 1
+    assert stale_in_use not in pool._in_use_connections
+
+
+def _sentinel_stub(result: dict[str, object] | BaseException, label: str = "s") -> object:
+    class _Stub:
+        async def sentinel_masters(self) -> dict[str, dict[str, object]]:
+            if isinstance(result, BaseException):
+                raise result
+            return {"mymaster": result}
+
+        def __repr__(self) -> str:
+            return label
+
+    return _Stub()
+
+
+def _master(ip: str, epoch: int, port: int = 16380) -> dict[str, object]:
+    return {"ip": ip, "port": port, "config-epoch": epoch, "is_master": True, "is_sdown": False, "is_odown": False, "num-other-sentinels": 2}
+
+
+def _make_sentinel(stubs: list[object], force_ip: str | None = None) -> FastFailoverSentinel:
+    s = FastFailoverSentinel([("192.0.2.10", 26379), ("192.0.2.11", 26379), ("192.0.2.12", 26379)][: len(stubs)], force_master_ip=force_ip)
+    s.sentinels = stubs  # type: ignore[assignment]
+    return s
 
 
 @pytest.mark.asyncio
-async def test_quorum_sentinel_picks_highest_epoch_and_tolerates_sentinel_errors() -> None:
-    s0 = _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 6)}, "s0")
-    s1 = _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 7)}, "s1")
-    s2 = _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 7)}, "s2")
-    qs = _make_quorum_sentinel([s0, s1, s2])
-    assert await qs.discover_master("mymaster") == ("192.0.2.2", 16380)
-    assert (s0.calls, s1.calls, s2.calls) == (1, 1, 1)
-
-    degraded = _make_quorum_sentinel([
-        _StubSentinel(RedisConnectionError("down"), "s0"),
-        _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 7)}, "s1"),
-        _StubSentinel(RedisTimeoutError("timed out"), "s2"),
-    ])
-    assert await degraded.discover_master("mymaster") == ("192.0.2.2", 16380)
-
-    forced = _make_quorum_sentinel([
-        _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 6)}, "s0"),
-        _StubSentinel({"mymaster": _master_state("192.0.2.2", 16381, 7)}, "s1"),
-    ], force_master_ip="127.0.0.1")
-    assert await forced.discover_master("mymaster") == ("127.0.0.1", 16381)
-
-    all_failed = _make_quorum_sentinel([
-        _StubSentinel(RedisConnectionError("refused"), "s0"),
-        _StubSentinel(TimeoutError("deadline"), "s1"),
-    ])
-    with pytest.raises(MasterNotFoundError, match=r"s0 - .*ConnectionError.*s1 - TimeoutError"):
-        await all_failed.discover_master("mymaster")
-
-
-@pytest.mark.asyncio
-async def test_quorum_sentinel_equal_epoch_tie_breaks_away_from_rejected_until_ttl(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+async def test_fast_failover_epoch_rejection_ttl_and_connection_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     now = [100.0]
     monkeypatch.setattr("redis_config.time.monotonic", lambda: now[0])
 
-    qs = _make_quorum_sentinel([
-        _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 7)}, "s0"),
-        _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 7)}, "s1"),
-        _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 7)}, "s2"),
-    ])
-    qs.mark_master_rejected(("192.0.2.1", 16380))
-    assert await qs.discover_master("mymaster") == ("192.0.2.2", 16380)
+    s = _make_sentinel([_sentinel_stub(_master("192.0.2.1", 6)), _sentinel_stub(_master("192.0.2.2", 7)), _sentinel_stub(RedisTimeoutError("t"))])
+    assert await s.discover_master("mymaster") == ("192.0.2.2", 16380)
+    assert await _make_sentinel([_sentinel_stub(_master("192.0.2.1", 6)), _sentinel_stub(_master("192.0.2.2", 7, 16381))], "127.0.0.1").discover_master("mymaster") == ("127.0.0.1", 16381)
+    with pytest.raises(MasterNotFoundError, match=r"s0 - .*ConnectionError.*s1 - TimeoutError"):
+        await _make_sentinel([_sentinel_stub(RedisConnectionError("x"), "s0"), _sentinel_stub(TimeoutError("y"), "s1")]).discover_master("mymaster")
 
-    # Rejection never blocks a higher epoch or expires into a permanent blacklist.
-    higher_epoch = _make_quorum_sentinel([
-        _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 7)}, "s0"),
-        _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 8)}, "s1"),
-    ])
-    higher_epoch.mark_master_rejected(("192.0.2.2", 16380))
-    assert await higher_epoch.discover_master("mymaster") == ("192.0.2.2", 16380)
-
+    # Equal-epoch tie breaks away from rejected master until TTL expires; higher epoch still wins.
+    tied = _make_sentinel([_sentinel_stub(_master("192.0.2.1", 7)), _sentinel_stub(_master("192.0.2.1", 7)), _sentinel_stub(_master("192.0.2.2", 7))])
+    tied.mark_master_rejected(("192.0.2.1", 16380))
+    assert await tied.discover_master("mymaster") == ("192.0.2.2", 16380)
     now[0] += 61.0
-    assert await qs.discover_master("mymaster") == ("192.0.2.1", 16380)
-
-    sole = _make_quorum_sentinel([_StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 7)}, "s0")])
+    assert await tied.discover_master("mymaster") == ("192.0.2.1", 16380)
+    hi = _make_sentinel([_sentinel_stub(_master("192.0.2.1", 7)), _sentinel_stub(_master("192.0.2.2", 8))])
+    hi.mark_master_rejected(("192.0.2.2", 16380))
+    assert await hi.discover_master("mymaster") == ("192.0.2.2", 16380)
+    sole = _make_sentinel([_sentinel_stub(_master("192.0.2.1", 7))])
     sole.mark_master_rejected(("192.0.2.1", 16380))
     assert await sole.discover_master("mymaster") == ("192.0.2.1", 16380)
 
@@ -408,47 +461,26 @@ class _StubParser:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("conn_cls", [ResilientSentinelConnection, ResilientSentinelSSLConnection])
-@pytest.mark.parametrize(
-    ("error", "expected_exc", "expected_match"),
-    [
-        (BusyLoadingError("LOADING Valkey is loading the dataset"), BusyLoadingError, "LOADING"),
-        (ReadOnlyError("READONLY You can't write against a read only replica."), aioredis.ConnectionError, "previous master is now a slave"),
-    ],
-)
+@pytest.mark.parametrize(("error", "exc_cls", "match"), [
+    (BusyLoadingError("LOADING Valkey"), BusyLoadingError, "LOADING"),
+    (ReadOnlyError("READONLY replica"), aioredis.ConnectionError, "previous master is now a slave"),
+])
 async def test_sentinel_connection_rejects_master_and_disconnects(
     conn_cls: type[ResilientSentinelConnection] | type[ResilientSentinelSSLConnection],
-    error: Exception,
-    expected_exc: type[Exception],
-    expected_match: str,
+    error: Exception, exc_cls: type[Exception], match: str,
 ) -> None:
-    qs = _make_quorum_sentinel([
-        _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 7)}, "s0"),
-        _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 7)}, "s1"),
-    ])
-    pool = SentinelConnectionPool("mymaster", qs, is_master=True, connection_class=conn_cls)
-    conn = conn_cls(connection_pool=pool, host="192.0.2.1", port=16380)
+    mgr = _make_sentinel([_sentinel_stub(_master("192.0.2.1", 7)), _sentinel_stub(_master("192.0.2.2", 7))])
+    conn = conn_cls(connection_pool=SentinelConnectionPool("mymaster", mgr, is_master=True, connection_class=conn_cls), host="192.0.2.1", port=16380)
     writer = _BrokenTransportWriter(closing=False)
-    conn._reader = asyncio.StreamReader()
-    conn._writer = writer  # type: ignore[assignment]
-    conn._parser = _StubParser(error)  # type: ignore[assignment]
-
-    with pytest.raises(expected_exc, match=expected_match):
+    conn._reader, conn._writer, conn._parser = asyncio.StreamReader(), writer, _StubParser(error)  # type: ignore[assignment]
+    with pytest.raises(exc_cls, match=match):
         await conn.read_response(disconnect_on_error=False)
-    assert writer.closed is True
-    assert conn._writer is None
-    assert await qs.discover_master("mymaster") == ("192.0.2.2", 16380)
+    assert writer.closed is True and conn._writer is None
+    assert await mgr.discover_master("mymaster") == ("192.0.2.2", 16380)
 
-    # Replica errors must not mark the master rejected.
-    replica_qs = _make_quorum_sentinel([
-        _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 7)}, "s0"),
-        _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 7)}, "s1"),
-    ])
-    replica_pool = SentinelConnectionPool("mymaster", replica_qs, is_master=False, connection_class=conn_cls)
-    replica_conn = conn_cls(connection_pool=replica_pool, host="192.0.2.1", port=16380)
-    replica_writer = _BrokenTransportWriter(closing=False)
-    replica_conn._reader = asyncio.StreamReader()
-    replica_conn._writer = replica_writer  # type: ignore[assignment]
-    replica_conn._parser = _StubParser(error)  # type: ignore[assignment]
+    rep_mgr = _make_sentinel([_sentinel_stub(_master("192.0.2.1", 7)), _sentinel_stub(_master("192.0.2.2", 7))])
+    rep = conn_cls(connection_pool=SentinelConnectionPool("mymaster", rep_mgr, is_master=False, connection_class=conn_cls), host="192.0.2.1", port=16380)
+    rep._reader, rep._writer, rep._parser = asyncio.StreamReader(), _BrokenTransportWriter(closing=False), _StubParser(error)  # type: ignore[assignment]
     with pytest.raises(type(error)):
-        await replica_conn.read_response(disconnect_on_error=False)
-    assert await replica_qs.discover_master("mymaster") == ("192.0.2.1", 16380)
+        await rep.read_response(disconnect_on_error=False)
+    assert await rep_mgr.discover_master("mymaster") == ("192.0.2.1", 16380)
