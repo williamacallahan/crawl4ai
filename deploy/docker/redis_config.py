@@ -5,9 +5,9 @@ helpers keep every Redis client (the app and optional rate-limit storage) using
 the same authenticated URL shape.
 """
 
+import asyncio
 import hashlib
 import os
-from collections.abc import Iterable
 from functools import lru_cache
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -16,13 +16,15 @@ from redis import asyncio as aioredis
 from redis.asyncio.connection import AbstractConnection, Connection, ConnectionPool, SSLConnection
 from redis.asyncio.retry import Retry
 from redis.asyncio.sentinel import (
+    MasterNotFoundError,
     Sentinel,
     SentinelConnectionPool,
     SentinelManagedConnection,
     SentinelManagedSSLConnection,
 )
 from redis.backoff import EqualJitterBackoff
-from redis.exceptions import NoScriptError
+from redis.exceptions import ConnectionError as RedisConnectionError
+from redis.exceptions import NoScriptError, ResponseError
 
 
 @lru_cache(maxsize=256)
@@ -221,6 +223,109 @@ class ResilientSentinelSSLConnection(_ResilientConnectionMixin, SentinelManagedS
     pass
 
 
+class FastFailoverSentinel(Sentinel):
+    """Sentinel discovery that skips in-progress peers and prefers highest config-epoch."""
+
+    async def discover_master(self, service_name: str) -> tuple[str, int]:
+        peers = list(self.sentinels)
+        results = await asyncio.gather(*(p.sentinel_masters() for p in peers), return_exceptions=True)
+        errors: list[str] = []
+        settled: list[tuple[int, int, Any, dict[str, Any]]] = []
+        in_progress: list[tuple[int, int, Any, dict[str, Any]]] = []
+        for idx, (peer, result) in enumerate(zip(peers, results, strict=True)):
+            if isinstance(result, (RedisConnectionError, ResponseError, TimeoutError, OSError)):
+                errors.append(f"{peer} - {result!r}" + (f": {result}" if str(result) else ""))
+                continue
+            if isinstance(result, BaseException):
+                raise result
+            state = result.get(service_name)
+            if not state or not self.check_master_state(state, service_name):
+                continue
+            epoch = int(state.get("config-epoch", 0))
+            flags = {f for f in str(state.get("flags", "")).split(",") if f}
+            (in_progress if "failover_in_progress" in flags else settled).append((epoch, idx, peer, state))
+        force_ip = getattr(self, "_force_master_ip", None)
+        if settled:
+            _, idx, peer, state = max(settled, key=lambda item: (item[0], -item[1]))
+            peers[0], peers[idx] = peer, peers[0]
+            self.sentinels = peers
+            return (force_ip if force_ip is not None else str(state["ip"])), int(state["port"])
+        if in_progress:
+            _, idx, peer, state = max(in_progress, key=lambda item: (item[0], -item[1]))
+            peers[0], peers[idx] = peer, peers[0]
+            self.sentinels = peers
+            try:
+                reply = await peer.execute_command("SENTINEL", "GET-MASTER-ADDR-BY-NAME", service_name)
+            except (RedisConnectionError, ResponseError, TimeoutError, OSError):
+                reply = None
+            if isinstance(reply, (list, tuple)) and len(reply) == 2:
+                raw_host, raw_port = reply
+                host = raw_host.decode("utf-8") if isinstance(raw_host, (bytes, bytearray)) else str(raw_host)
+                return (force_ip if force_ip is not None else host), int(raw_port)
+            return (force_ip if force_ip is not None else str(state["ip"])), int(state["port"])
+        detail = f" : {', '.join(errors)}" if errors else ""
+        raise MasterNotFoundError(f"No master found for {service_name!r}{detail}")
+
+
+class ResilientSentinelConnectionPool(SentinelConnectionPool):
+    """Sentinel master pool that drops sockets pointed at a demoted primary."""
+
+    def _is_stale_master_connection(self, connection: AbstractConnection) -> bool:
+        if not self.is_master or self.master_address is None or not connection.is_connected:
+            return False
+        if not isinstance(connection, (SentinelManagedConnection, SentinelManagedSSLConnection)):
+            return False
+        return (connection.host, connection.port) != self.master_address
+
+    async def ensure_connection(self, connection: AbstractConnection) -> None:
+        if self._is_stale_master_connection(connection) or (
+            connection.is_connected and connection.should_reconnect()
+        ):
+            await connection.disconnect()
+        await super().ensure_connection(connection)
+
+    async def disconnect_stale_connections(self) -> None:
+        if not self.is_master or self.master_address is None:
+            return
+        claimed: list[AbstractConnection] = []
+        async with self._lock:
+            for conn in self._in_use_connections:
+                if self._is_stale_master_connection(conn):
+                    conn.mark_for_reconnect()
+            kept: list[AbstractConnection] = []
+            for conn in self._available_connections:
+                if self._is_stale_master_connection(conn):
+                    conn.mark_for_reconnect()
+                    self._in_use_connections.add(conn)
+                    claimed.append(conn)
+                else:
+                    kept.append(conn)
+            self._available_connections = kept
+        if not claimed:
+            return
+        try:
+            await asyncio.gather(*(c.disconnect() for c in claimed), return_exceptions=True)
+        finally:
+            async with self._lock:
+                for conn in claimed:
+                    self._in_use_connections.discard(conn)
+                    self._available_connections.append(conn)
+
+    async def get_master_address(self) -> tuple[str, int]:
+        master_address = await self.sentinel_manager.discover_master(self.service_name)
+        if self.is_master and self.master_address != master_address:
+            self.master_address = master_address
+            await self.disconnect_stale_connections()
+        return master_address
+
+    async def release(self, connection: AbstractConnection) -> None:
+        if self._is_stale_master_connection(connection):
+            connection.mark_for_reconnect()
+        if connection.should_reconnect():
+            await connection.disconnect()
+        await super().release(connection)
+
+
 class ResilientConnectionPool(ConnectionPool):
     def __init__(
         self,
@@ -286,13 +391,13 @@ def resilient_redis_from_config(config: dict, **overrides: Any) -> aioredis.Redi
     if sentinel_username:
         sentinel_kwargs["username"] = sentinel_username
 
-    sentinel = Sentinel(endpoints, sentinel_kwargs=sentinel_kwargs)
+    sentinel = FastFailoverSentinel(endpoints, sentinel_kwargs=sentinel_kwargs)
     conn_cls = ResilientSentinelSSLConnection if ssl_enabled else ResilientSentinelConnection
     master_kwargs: dict[str, Any] = {**kwargs, "db": db}
     if password:
         master_kwargs["password"] = password
         master_kwargs["username"] = username
-    pool = SentinelConnectionPool(
+    pool = ResilientSentinelConnectionPool(
         master_name,
         sentinel,
         is_master=True,

@@ -13,14 +13,17 @@ DOCKER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if DOCKER_DIR not in sys.path:
     sys.path.insert(0, DOCKER_DIR)
 
-from redis.asyncio.sentinel import SentinelConnectionPool
+from redis.asyncio.sentinel import MasterNotFoundError, SentinelConnectionPool, SentinelManagedConnection
+from redis.exceptions import ConnectionError as RedisConnectionError
 from redis.exceptions import NoScriptError, ResponseError
 
 from redis_config import (  # noqa: E402
+    FastFailoverSentinel,
     ResilientAsyncConnection,
     ResilientAsyncSSLConnection,
     ResilientConnectionPool,
     ResilientSentinelConnection,
+    ResilientSentinelConnectionPool,
     ResilientSentinelSSLConnection,
     build_redis_url,
     parse_sentinel_endpoints,
@@ -282,3 +285,112 @@ async def test_run_lua_script_uses_evalsha_and_falls_back_on_noscript() -> None:
     with pytest.raises(ResponseError, match="ERR boom"):
         await run_lua_script(failing, script, 1, "k1")
     assert failing.calls == [("evalsha", expected_sha, 1, ("k1",))]
+
+
+@pytest.mark.asyncio
+async def test_fast_failover_sentinel_and_stale_socket_eviction() -> None:
+    class _Peer:
+        def __init__(self, state: dict[str, object] | Exception, reply: object = None, err: Exception | None = None) -> None:
+            self._state = state
+            self._reply = reply
+            self._err = err
+
+        async def sentinel_masters(self) -> dict[str, dict[str, object]]:
+            if isinstance(self._state, Exception):
+                raise self._state
+            return {"crawl4ai-primary": self._state}
+
+        async def execute_command(self, *_args: object) -> object:
+            if self._err is not None:
+                raise self._err
+            return self._reply
+
+    in_prog = _Peer(
+        {"ip": "10.0.0.1", "port": 16380, "flags": "master,failover_in_progress", "is_master": True,
+         "is_sdown": False, "is_odown": False, "num-other-sentinels": 2, "config-epoch": 4},
+        reply=[b"10.0.0.3", b"16380"],
+    )
+    settled_hi = _Peer(
+        {"ip": "10.0.0.2", "port": 16380, "flags": "master", "is_master": True,
+         "is_sdown": False, "is_odown": False, "num-other-sentinels": 2, "config-epoch": 5},
+    )
+    sentinel = object.__new__(FastFailoverSentinel)
+    sentinel.min_other_sentinels = 0
+    sentinel._force_master_ip = None
+    sentinel.sentinels = [in_prog, settled_hi]
+    assert await sentinel.discover_master("crawl4ai-primary") == ("10.0.0.2", 16380)
+    assert sentinel.sentinels[0] is settled_hi
+
+    sentinel.sentinels = [in_prog]
+    assert await sentinel.discover_master("crawl4ai-primary") == ("10.0.0.3", 16380)
+
+    fallback_peer = _Peer(
+        {"ip": "10.0.0.1", "port": 16380, "flags": "master,failover_in_progress", "is_master": True,
+         "is_sdown": False, "is_odown": False, "num-other-sentinels": 2, "config-epoch": 4},
+        err=RedisConnectionError("timeout"),
+    )
+    sentinel.sentinels = [fallback_peer]
+    assert await sentinel.discover_master("crawl4ai-primary") == ("10.0.0.1", 16380)
+
+    sentinel.sentinels = [_Peer(RedisConnectionError("down"))]
+    with pytest.raises(MasterNotFoundError):
+        await sentinel.discover_master("crawl4ai-primary")
+
+    class _Mgr:
+        async def discover_master(self, _name: str) -> tuple[str, int]:
+            return ("10.0.0.2", 16380)
+
+    class _FakeConn(SentinelManagedConnection):
+        def __init__(self, host: str, port: int) -> None:
+            self.host = host
+            self.port = port
+            self._connected = True
+            self._reconnect = False
+            self._re_auth_token = None
+            self.disconnect_calls = 0
+            self.connect_calls = 0
+
+        @property
+        def is_connected(self) -> bool:
+            return self._connected
+
+        def should_reconnect(self) -> bool:
+            return self._reconnect
+
+        def mark_for_reconnect(self) -> None:
+            self._reconnect = True
+
+        async def disconnect(self, *args: object, **kwargs: object) -> None:
+            del args, kwargs
+            self.disconnect_calls += 1
+            self._connected = False
+            self._reconnect = False
+
+        async def connect(self) -> None:
+            self.connect_calls += 1
+            self._connected = True
+
+        async def can_read(self) -> bool:
+            return False
+
+    pool = ResilientSentinelConnectionPool("crawl4ai-primary", _Mgr())
+    pool.master_address = ("10.0.0.1", 16380)
+    stale_idle = _FakeConn("10.0.0.1", 16380)
+    fresh_idle = _FakeConn("10.0.0.2", 16380)
+    stale_in_use = _FakeConn("10.0.0.1", 16380)
+    pool._available_connections = [stale_idle, fresh_idle]
+    pool._in_use_connections = {stale_in_use}
+
+    assert await pool.get_master_address() == ("10.0.0.2", 16380)
+    assert stale_idle.disconnect_calls == 1
+    assert fresh_idle.disconnect_calls == 0
+    assert stale_in_use.should_reconnect() is True
+
+    extra = _FakeConn("10.0.0.1", 16380)
+    await pool.ensure_connection(extra)
+    assert extra.disconnect_calls == 1
+    assert extra.connect_calls == 1
+
+    await pool.release(stale_in_use)
+    assert stale_in_use.disconnect_calls == 1
+    assert stale_in_use not in pool._in_use_connections
