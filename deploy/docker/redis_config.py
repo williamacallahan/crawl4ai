@@ -258,6 +258,15 @@ class _ResilientSentinelConnectionMixin(_ResilientConnectionMixin):
                 await self.disconnect()
             raise
 
+    async def send_packed_command(self, command: Any, check_health: bool = True) -> None:
+        # redis-py reconnects a retried command to the stored host. Ask Sentinel
+        # again instead; the command's own Retry bounds the attempts.
+        if not self.is_connected:
+            if self._reader is not None:
+                await self.disconnect()
+            await self._connect_retry()
+        await super().send_packed_command(command, check_health=check_health)
+
 
 class ResilientSentinelConnection(_ResilientSentinelConnectionMixin, SentinelManagedConnection):
     pass
@@ -317,7 +326,9 @@ class FastFailoverSentinel(Sentinel):
             flags = {f for f in str(state.get("flags", "")).split(",") if f}
             (in_progress if "failover_in_progress" in flags else settled).append((epoch, idx, peer, state))
         force_ip = getattr(self, "_force_master_ip", None)
-        if settled:
+        max_settled_epoch = max((item[0] for item in settled), default=-1)
+        max_in_progress_epoch = max((item[0] for item in in_progress), default=-1)
+        if settled and max_settled_epoch >= max_in_progress_epoch:
             idx, peer, state = self._pick_candidate(settled, force_ip)
             peers[0], peers[idx] = peer, peers[0]
             self.sentinels = peers
