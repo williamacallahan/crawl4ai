@@ -5,8 +5,11 @@ helpers keep every Redis client (the app and optional rate-limit storage) using
 the same authenticated URL shape.
 """
 
+import asyncio
 import hashlib
 import os
+import time
+from collections import Counter
 from collections.abc import Iterable
 from functools import lru_cache
 from typing import Any
@@ -16,13 +19,20 @@ from redis import asyncio as aioredis
 from redis.asyncio.connection import AbstractConnection, Connection, ConnectionPool, SSLConnection
 from redis.asyncio.retry import Retry
 from redis.asyncio.sentinel import (
+    MasterNotFoundError,
     Sentinel,
     SentinelConnectionPool,
     SentinelManagedConnection,
     SentinelManagedSSLConnection,
 )
 from redis.backoff import EqualJitterBackoff
-from redis.exceptions import NoScriptError
+from redis.exceptions import (
+    BusyLoadingError,
+    ConnectionError as RedisConnectionError,
+    NoScriptError,
+    ReadOnlyError,
+    TimeoutError as RedisTimeoutError,
+)
 
 
 @lru_cache(maxsize=256)
@@ -213,11 +223,118 @@ class ResilientAsyncSSLConnection(_ResilientConnectionMixin, SSLConnection):
     pass
 
 
-class ResilientSentinelConnection(_ResilientConnectionMixin, SentinelManagedConnection):
+_REJECTED_MASTER_TTL_SECONDS = 60.0
+_SENTINEL_DISCOVERY_ERRORS = (
+    RedisConnectionError,
+    RedisTimeoutError,
+    ConnectionError,
+    TimeoutError,
+)
+
+
+class QuorumSentinel(Sentinel):
+    """Query all Sentinels concurrently and pick the highest config-epoch master.
+
+    redis-py's Sentinel.discover_master short-circuits on self.sentinels[0]
+    without comparing config-epoch across Sentinels, so one lagging Sentinel
+    can keep reconnects pinned to a demoted or reloading master during failover.
+    """
+
+    def __init__(
+        self,
+        *args: Any,
+        rejected_ttl_seconds: float = _REJECTED_MASTER_TTL_SECONDS,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self._rejected_ttl_seconds = rejected_ttl_seconds
+        self._rejected_masters: dict[tuple[str, int], float] = {}
+
+    def _active_rejected_masters(self, now: float) -> set[tuple[str, int]]:
+        expired = [addr for addr, deadline in self._rejected_masters.items() if deadline <= now]
+        for addr in expired:
+            del self._rejected_masters[addr]
+        return set(self._rejected_masters)
+
+    def mark_master_rejected(self, address: tuple[str, int]) -> None:
+        """Temporarily deprioritize an address that rejected master traffic."""
+        now = time.monotonic()
+        self._active_rejected_masters(now)
+        self._rejected_masters[(str(address[0]), int(address[1]))] = (
+            now + self._rejected_ttl_seconds
+        )
+
+    async def discover_master(self, service_name: str) -> tuple[str, int]:
+        responses = await asyncio.gather(
+            *(sentinel.sentinel_masters() for sentinel in self.sentinels),
+            return_exceptions=True,
+        )
+        candidates: list[tuple[tuple[str, int], int]] = []
+        collected_errors: list[str] = []
+        for sentinel, result in zip(self.sentinels, responses, strict=True):
+            if isinstance(result, _SENTINEL_DISCOVERY_ERRORS):
+                collected_errors.append(f"{sentinel} - {result!r}")
+                continue
+            if isinstance(result, BaseException):
+                raise result
+            state = result.get(service_name)
+            if state and self.check_master_state(state, service_name):
+                ip = self._force_master_ip if self._force_master_ip is not None else str(state["ip"])
+                candidates.append(((ip, int(state["port"])), int(state.get("config-epoch") or 0)))
+
+        if not candidates:
+            error_info = f" : {', '.join(collected_errors)}" if collected_errors else ""
+            raise MasterNotFoundError(f"No master found for {service_name!r}{error_info}")
+
+        max_epoch = max(epoch for _addr, epoch in candidates)
+        votes = Counter(addr for addr, epoch in candidates if epoch == max_epoch)
+        rejected = self._active_rejected_masters(time.monotonic())
+        return max(votes.items(), key=lambda item: (item[0] not in rejected, item[1]))[0]
+
+
+class _ResilientSentinelConnectionMixin(_ResilientConnectionMixin):
+    """Record rejected masters on ReadOnlyError/BusyLoadingError and disconnect."""
+
+    def _mark_master_rejected(self) -> None:
+        marker = getattr(self.connection_pool.sentinel_manager, "mark_master_rejected", None)
+        if callable(marker):
+            marker((self.host, self.port))
+
+    async def read_response(
+        self,
+        disable_decoding: bool = False,
+        timeout: float | None = None,
+        *,
+        disconnect_on_error: bool = True,
+        push_request: bool | None = False,
+    ) -> Any:
+        try:
+            # Bypass SentinelManagedConnection.read_response so ReadOnlyError is
+            # handled directly before it is rewritten to ConnectionError.
+            return await super(SentinelManagedConnection, self).read_response(
+                disable_decoding=disable_decoding,
+                timeout=timeout,
+                disconnect_on_error=disconnect_on_error,
+                push_request=push_request,
+            )
+        except ReadOnlyError as exc:
+            if self.connection_pool.is_master:
+                self._mark_master_rejected()
+                await self.disconnect()
+                raise aioredis.ConnectionError("The previous master is now a slave") from exc
+            raise
+        except BusyLoadingError:
+            if self.connection_pool.is_master:
+                self._mark_master_rejected()
+                await self.disconnect()
+            raise
+
+
+class ResilientSentinelConnection(_ResilientSentinelConnectionMixin, SentinelManagedConnection):
     pass
 
 
-class ResilientSentinelSSLConnection(_ResilientConnectionMixin, SentinelManagedSSLConnection):
+class ResilientSentinelSSLConnection(_ResilientSentinelConnectionMixin, SentinelManagedSSLConnection):
     pass
 
 
@@ -286,7 +403,7 @@ def resilient_redis_from_config(config: dict, **overrides: Any) -> aioredis.Redi
     if sentinel_username:
         sentinel_kwargs["username"] = sentinel_username
 
-    sentinel = Sentinel(endpoints, sentinel_kwargs=sentinel_kwargs)
+    sentinel = QuorumSentinel(endpoints, sentinel_kwargs=sentinel_kwargs)
     conn_cls = ResilientSentinelSSLConnection if ssl_enabled else ResilientSentinelConnection
     master_kwargs: dict[str, Any] = {**kwargs, "db": db}
     if password:

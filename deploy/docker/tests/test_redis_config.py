@@ -13,10 +13,18 @@ DOCKER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if DOCKER_DIR not in sys.path:
     sys.path.insert(0, DOCKER_DIR)
 
-from redis.asyncio.sentinel import SentinelConnectionPool
-from redis.exceptions import NoScriptError, ResponseError
+from redis.asyncio.sentinel import MasterNotFoundError, SentinelConnectionPool
+from redis.exceptions import (
+    BusyLoadingError,
+    ConnectionError as RedisConnectionError,
+    NoScriptError,
+    ReadOnlyError,
+    ResponseError,
+    TimeoutError as RedisTimeoutError,
+)
 
 from redis_config import (  # noqa: E402
+    QuorumSentinel,
     ResilientAsyncConnection,
     ResilientAsyncSSLConnection,
     ResilientConnectionPool,
@@ -227,6 +235,7 @@ async def test_resilient_redis_from_config_sentinel_and_fallback(monkeypatch: py
     assert client.connection_pool.connection_kwargs["db"] == 1
     assert client.connection_pool.connection_kwargs["decode_responses"] is False
     sentinel_mgr = client.connection_pool.sentinel_manager
+    assert isinstance(sentinel_mgr, QuorumSentinel)
     assert len(sentinel_mgr.sentinels) == 3
     first_sentinel_kwargs = sentinel_mgr.sentinels[0].connection_pool.connection_kwargs
     assert first_sentinel_kwargs.get("password") == "test-secret"
@@ -282,3 +291,164 @@ async def test_run_lua_script_uses_evalsha_and_falls_back_on_noscript() -> None:
     with pytest.raises(ResponseError, match="ERR boom"):
         await run_lua_script(failing, script, 1, "k1")
     assert failing.calls == [("evalsha", expected_sha, 1, ("k1",))]
+
+
+def _master_state(ip: str, port: int, config_epoch: int, *, is_sdown: bool = False) -> dict[str, object]:
+    return {
+        "ip": ip,
+        "port": port,
+        "config-epoch": config_epoch,
+        "is_master": True,
+        "is_sdown": is_sdown,
+        "is_odown": False,
+        "num-other-sentinels": 2,
+    }
+
+
+class _StubSentinel:
+    def __init__(self, result: dict[str, dict[str, object]] | BaseException, label: str = "sentinel") -> None:
+        self._result = result
+        self._label = label
+        self.calls = 0
+
+    async def sentinel_masters(self) -> dict[str, dict[str, object]]:
+        self.calls += 1
+        if isinstance(self._result, BaseException):
+            raise self._result
+        return self._result
+
+    def __repr__(self) -> str:
+        return self._label
+
+
+def _make_quorum_sentinel(
+    stubs: list[_StubSentinel], *, force_master_ip: str | None = None
+) -> QuorumSentinel:
+    sentinel = QuorumSentinel(
+        [("192.0.2.10", 26379), ("192.0.2.11", 26379), ("192.0.2.12", 26379)][: len(stubs)],
+        force_master_ip=force_master_ip,
+    )
+    sentinel.sentinels = stubs  # type: ignore[assignment]
+    return sentinel
+
+
+@pytest.mark.asyncio
+async def test_quorum_sentinel_picks_highest_epoch_and_tolerates_sentinel_errors() -> None:
+    s0 = _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 6)}, "s0")
+    s1 = _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 7)}, "s1")
+    s2 = _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 7)}, "s2")
+    qs = _make_quorum_sentinel([s0, s1, s2])
+    assert await qs.discover_master("mymaster") == ("192.0.2.2", 16380)
+    assert (s0.calls, s1.calls, s2.calls) == (1, 1, 1)
+
+    degraded = _make_quorum_sentinel([
+        _StubSentinel(RedisConnectionError("down"), "s0"),
+        _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 7)}, "s1"),
+        _StubSentinel(RedisTimeoutError("timed out"), "s2"),
+    ])
+    assert await degraded.discover_master("mymaster") == ("192.0.2.2", 16380)
+
+    forced = _make_quorum_sentinel([
+        _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 6)}, "s0"),
+        _StubSentinel({"mymaster": _master_state("192.0.2.2", 16381, 7)}, "s1"),
+    ], force_master_ip="127.0.0.1")
+    assert await forced.discover_master("mymaster") == ("127.0.0.1", 16381)
+
+    all_failed = _make_quorum_sentinel([
+        _StubSentinel(RedisConnectionError("refused"), "s0"),
+        _StubSentinel(TimeoutError("deadline"), "s1"),
+    ])
+    with pytest.raises(MasterNotFoundError, match=r"s0 - .*ConnectionError.*s1 - TimeoutError"):
+        await all_failed.discover_master("mymaster")
+
+
+@pytest.mark.asyncio
+async def test_quorum_sentinel_equal_epoch_tie_breaks_away_from_rejected_until_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [100.0]
+    monkeypatch.setattr("redis_config.time.monotonic", lambda: now[0])
+
+    qs = _make_quorum_sentinel([
+        _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 7)}, "s0"),
+        _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 7)}, "s1"),
+        _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 7)}, "s2"),
+    ])
+    qs.mark_master_rejected(("192.0.2.1", 16380))
+    assert await qs.discover_master("mymaster") == ("192.0.2.2", 16380)
+
+    # Rejection never blocks a higher epoch or expires into a permanent blacklist.
+    higher_epoch = _make_quorum_sentinel([
+        _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 7)}, "s0"),
+        _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 8)}, "s1"),
+    ])
+    higher_epoch.mark_master_rejected(("192.0.2.2", 16380))
+    assert await higher_epoch.discover_master("mymaster") == ("192.0.2.2", 16380)
+
+    now[0] += 61.0
+    assert await qs.discover_master("mymaster") == ("192.0.2.1", 16380)
+
+    sole = _make_quorum_sentinel([_StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 7)}, "s0")])
+    sole.mark_master_rejected(("192.0.2.1", 16380))
+    assert await sole.discover_master("mymaster") == ("192.0.2.1", 16380)
+
+
+class _StubParser:
+    def __init__(self, outcome: Exception) -> None:
+        self._outcome = outcome
+
+    async def read_response(self, **_kwargs: object) -> object:
+        if isinstance(self._outcome, ReadOnlyError):
+            return self._outcome
+        raise self._outcome
+
+    def on_disconnect(self) -> None:
+        pass
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conn_cls", [ResilientSentinelConnection, ResilientSentinelSSLConnection])
+@pytest.mark.parametrize(
+    ("error", "expected_exc", "expected_match"),
+    [
+        (BusyLoadingError("LOADING Valkey is loading the dataset"), BusyLoadingError, "LOADING"),
+        (ReadOnlyError("READONLY You can't write against a read only replica."), aioredis.ConnectionError, "previous master is now a slave"),
+    ],
+)
+async def test_sentinel_connection_rejects_master_and_disconnects(
+    conn_cls: type[ResilientSentinelConnection] | type[ResilientSentinelSSLConnection],
+    error: Exception,
+    expected_exc: type[Exception],
+    expected_match: str,
+) -> None:
+    qs = _make_quorum_sentinel([
+        _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 7)}, "s0"),
+        _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 7)}, "s1"),
+    ])
+    pool = SentinelConnectionPool("mymaster", qs, is_master=True, connection_class=conn_cls)
+    conn = conn_cls(connection_pool=pool, host="192.0.2.1", port=16380)
+    writer = _BrokenTransportWriter(closing=False)
+    conn._reader = asyncio.StreamReader()
+    conn._writer = writer  # type: ignore[assignment]
+    conn._parser = _StubParser(error)  # type: ignore[assignment]
+
+    with pytest.raises(expected_exc, match=expected_match):
+        await conn.read_response(disconnect_on_error=False)
+    assert writer.closed is True
+    assert conn._writer is None
+    assert await qs.discover_master("mymaster") == ("192.0.2.2", 16380)
+
+    # Replica errors must not mark the master rejected.
+    replica_qs = _make_quorum_sentinel([
+        _StubSentinel({"mymaster": _master_state("192.0.2.1", 16380, 7)}, "s0"),
+        _StubSentinel({"mymaster": _master_state("192.0.2.2", 16380, 7)}, "s1"),
+    ])
+    replica_pool = SentinelConnectionPool("mymaster", replica_qs, is_master=False, connection_class=conn_cls)
+    replica_conn = conn_cls(connection_pool=replica_pool, host="192.0.2.1", port=16380)
+    replica_writer = _BrokenTransportWriter(closing=False)
+    replica_conn._reader = asyncio.StreamReader()
+    replica_conn._writer = replica_writer  # type: ignore[assignment]
+    replica_conn._parser = _StubParser(error)  # type: ignore[assignment]
+    with pytest.raises(type(error)):
+        await replica_conn.read_response(disconnect_on_error=False)
+    assert await replica_qs.discover_master("mymaster") == ("192.0.2.1", 16380)
