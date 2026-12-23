@@ -10,6 +10,7 @@ from lxml import html as lhtml
 
 from crawl4ai.content_scraping_strategy import LXMLWebScrapingStrategy
 from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
+from crawl4ai.utils import sanitize_input_encode
 
 URL = "https://example.com/"
 
@@ -109,3 +110,20 @@ def test_process_element_keeps_tail(strategy, removed, options):
 def test_only_text_keeps_text_after_replaced_element(strategy, body, expected):
     result = strategy._scrap(URL, f"<html><body><article>{body}</article></body></html>", only_text=True)
     assert expected in result["cleaned_html"]
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["\x03", "&#3;"],
+    ids=["raw_etx_control_char", "numeric_etx_entity"],
+)
+def test_control_char_before_script_keeps_following_content(strategy, marker):
+    raw = (
+        f"<html><body><!-- end combined header and navbar -->{marker}"
+        "<script>window.x = 1;</script><main><p>Kept body text.</p></main></body></html>"
+    )
+    sanitized = sanitize_input_encode(raw)
+    assert marker not in sanitized
+    result = strategy._scrap(URL, sanitized)
+    assert "Crawl4AI Error" not in result["cleaned_html"]
+    assert "Kept body text." in result["cleaned_html"]

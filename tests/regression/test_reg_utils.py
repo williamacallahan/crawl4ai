@@ -743,6 +743,22 @@ class TestSanitizeInputEncode:
         assert "Hello" in result
         assert "World" in result
 
+    def test_xml_illegal_control_chars_stripped_and_whitespace_preserved(self):
+        """XML 1.0 illegal control characters and U+FFFE/U+FFFF are stripped."""
+        text = "a\x00b\x03c\x08d\te\nf\x0bg\x0ch\ri\x0ej\x1fk\ufffel\uffffm"
+        assert sanitize_input_encode(text) == "abcd\te\nfgh\rijklm"
+
+    def test_xml_illegal_numeric_character_references_stripped(self):
+        """Illegal numeric char refs are stripped while valid refs stay intact."""
+        text = (
+            "<!-- end -->&#3;&#03;&#x03;&#x1F;&#11;&#12;&#14;&#31;&#x0b;&#x0c;&#x0e;&#3"
+            "keep:&#9;&#10;&#13;&#38;&#160;&#x09;&#x0a;&#x0d;&#x3c;&#x100;&#x1f600;"
+        )
+        assert sanitize_input_encode(text) == (
+            "<!-- end -->"
+            "keep:&#9;&#10;&#13;&#38;&#160;&#x09;&#x0a;&#x0d;&#x3c;&#x100;&#x1f600;"
+        )
+
 
 # ===================================================================
 # Content hashing

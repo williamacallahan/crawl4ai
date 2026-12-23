@@ -865,6 +865,14 @@ def sanitize_html(html):
     return sanitized_html
 
 
+_XML_ILLEGAL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
+_XML_ILLEGAL_NUMREF_RE = re.compile(
+    r"&#(?:(?:0*[0-8]|0*1[12]|0*1[4-9]|0*2[0-9]|0*3[01])(?![0-9])"
+    r"|x(?:0*[0-8bcef]|0*1[0-9a-f])(?![0-9a-f]));?",
+    re.IGNORECASE,
+)
+
+
 def sanitize_input_encode(text: str) -> str:
     """Sanitize input to handle potential encoding issues."""
     try:
@@ -872,13 +880,15 @@ def sanitize_input_encode(text: str) -> str:
             if not text:
                 return ""
             # Attempt to encode and decode as UTF-8 to handle potential encoding issues
-            return text.encode("utf-8", errors="ignore").decode("utf-8")
+            cleaned = text.encode("utf-8", errors="ignore").decode("utf-8")
+            return _XML_ILLEGAL_CHARS_RE.sub("", _XML_ILLEGAL_NUMREF_RE.sub("", cleaned))
         except UnicodeEncodeError as e:
             print(
                 f"Warning: Encoding issue detected. Some characters may be lost. Error: {e}"
             )
             # Fall back to ASCII if UTF-8 fails
-            return text.encode("ascii", errors="ignore").decode("ascii")
+            cleaned = text.encode("ascii", errors="ignore").decode("ascii")
+            return _XML_ILLEGAL_CHARS_RE.sub("", _XML_ILLEGAL_NUMREF_RE.sub("", cleaned))
     except Exception as e:
         raise ValueError(f"Error sanitizing input: {str(e)}") from e
 

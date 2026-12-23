@@ -1006,3 +1006,17 @@ def test_script_observations_survive_an_evidence_window_ending_inside_script():
     document = article + "<script>window._cf_chl_opt = {};" + " " * BLOCK_EVIDENCE_CHARS + "</script></body></html>"
     blocked, reason = is_blocked(200, document)
     assert blocked and "script" in reason.lower()
+
+
+def test_is_blocked_handles_xml_control_chars_and_entities_before_script():
+    from crawl4ai.utils import sanitize_input_encode
+
+    raw = (
+        "<html><body>"
+        "<!-- end combined header and navbar -->\x03<script>window.x = 1;</script>"
+        "<!-- end combined header and navbar -->&#3;<script>window.y = 2;</script>"
+        "<main><h1>Millrose</h1><p>" + "Substantive page content for readers. " * 10 + "</p></main>"
+        "</body></html>"
+    )
+    assert is_blocked(200, sanitize_input_encode(raw)) == (False, "")
+    assert is_blocked(200, raw) == (False, "")

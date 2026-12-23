@@ -221,19 +221,19 @@ def _clean_body_tree(html: str, body_start: object = _UNSET):
         body = lxml_html.document_fromstring(source).body
         if body is None:
             return None
+        doomed = [
+            el for el in body.iter()
+            if el.tag in ("script", "style", "noscript", "template")
+            or el.get("hidden") is not None
+            or _INLINE_HIDDEN_RE.search(el.get("style") or "")
+        ]
+        for el in doomed:
+            if el.getparent() is not None:
+                # drop_tree() preserves .tail text immediately following the removed element.
+                el.drop_tree()
+        return body
     except Exception:
         return None
-    doomed = [
-        el for el in body.iter()
-        if el.tag in ("script", "style", "noscript", "template")
-        or el.get("hidden") is not None
-        or _INLINE_HIDDEN_RE.search(el.get("style") or "")
-    ]
-    for el in doomed:
-        if el.getparent() is not None:
-            # drop_tree() preserves .tail text immediately following the removed element.
-            el.drop_tree()
-    return body
 
 
 def _visible_text_len(html: str, body_start: object = _UNSET) -> Optional[int]:

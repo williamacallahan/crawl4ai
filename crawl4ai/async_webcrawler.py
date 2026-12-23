@@ -530,7 +530,7 @@ class AsyncWebCrawler:
                                         # The markdown cut can remove a challenge script or make an
                                         # article look empty. Inspect the detector's own bounded window.
                                         evidence_truncated = len(async_response.html) > BLOCK_EVIDENCE_CHARS
-                                        evidence = async_response.html[:BLOCK_EVIDENCE_CHARS]
+                                        evidence = sanitize_input_encode(async_response.html[:BLOCK_EVIDENCE_CHARS])
                                         async_response.html = html
                                         async_response.get_delayed_content = None
                                     html = sanitize_input_encode(html)
