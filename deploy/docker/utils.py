@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 import os
@@ -5,10 +6,11 @@ import re
 import uuid
 import zlib
 from collections.abc import Mapping
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from datetime import datetime
 from enum import Enum
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
 from typing import Any, Dict, Optional, assert_never
 
@@ -1527,3 +1529,62 @@ def get_container_memory_percent() -> float:
     except (FileNotFoundError, OSError, ValueError, ZeroDivisionError):
         # Non-container or unsupported: fallback to host
         return psutil.virtual_memory().percent
+
+
+_MIN_DEFAULT_EXECUTOR_WORKERS = 4
+_MAX_DEFAULT_EXECUTOR_WORKERS = 8
+
+
+def get_container_cpu_limit() -> float | None:
+    """Return the container's effective CFS CPU quota in cores, or None if unlimited."""
+    v2_path = Path("/sys/fs/cgroup/cpu.max")
+    try:
+        if v2_path.exists():
+            parts = v2_path.read_text().strip().split()
+            if len(parts) < 2 or parts[0] == "max":
+                return None
+            quota, period = int(parts[0]), int(parts[1])
+            if quota > 0 and period > 0:
+                limit = quota / period
+                return limit if isfinite(limit) else None
+            return None
+
+        quota_path = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+        period_path = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+        if quota_path.exists() and period_path.exists():
+            quota = int(quota_path.read_text().strip())
+            period = int(period_path.read_text().strip())
+            if quota > 0 and period > 0:
+                limit = quota / period
+                return limit if isfinite(limit) else None
+            return None
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    return None
+
+
+def default_thread_pool_workers() -> int:
+    """Size each process's default asyncio thread pool to its cgroup CPU ceiling.
+
+    CPython's default ThreadPoolExecutor uses min(32, os.cpu_count() + 4) from
+    the host rather than the container's CFS quota, spawning ~28-32 idle/burst
+    threads per Python process across gunicorn and both crawl job workers.
+    """
+    cpu_limit = get_container_cpu_limit()
+    effective_cpus = cpu_limit if cpu_limit is not None else float(os.cpu_count() or 1)
+    return max(
+        _MIN_DEFAULT_EXECUTOR_WORKERS,
+        min(_MAX_DEFAULT_EXECUTOR_WORKERS, ceil(effective_cpus) * 2),
+    )
+
+
+def configure_default_executor() -> ThreadPoolExecutor:
+    """Install a cgroup-bounded default ThreadPoolExecutor on the running event loop."""
+    max_workers = default_thread_pool_workers()
+    executor = ThreadPoolExecutor(
+        max_workers=max_workers,
+        thread_name_prefix="crawl4ai-worker",
+    )
+    asyncio.get_running_loop().set_default_executor(executor)
+    logger.info("Configured default ThreadPoolExecutor with max_workers=%d", max_workers)
+    return executor

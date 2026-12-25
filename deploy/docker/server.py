@@ -99,6 +99,7 @@ from starlette.exceptions import HTTPException as _StarletteHTTPException
 from starlette.datastructures import Headers, MutableHeaders
 from starlette.middleware.gzip import GZipResponder, IdentityResponder
 from utils import (
+    configure_default_executor,
     format_failure_telemetry_fields,
     format_renderer_crash_fields,
     get_browser_extra_args,
@@ -266,6 +267,7 @@ async def lifespan(_: FastAPI):
 
     # Enforce auth posture before serving any traffic.
     _resolve_auth()
+    configure_default_executor()
     llm_orphan_scan_settings(config)
     probe_members = _redis_auth_probe_members_from_config(config)
 

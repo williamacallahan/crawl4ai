@@ -33,7 +33,13 @@ from redis_config import (
     resilient_redis_from_config,
     resilient_redis_from_url,
 )
-from utils import RETRY_BUDGET_EXHAUSTED, load_config, setup_logging, worker_exception_outcome
+from utils import (
+    RETRY_BUDGET_EXHAUSTED,
+    configure_default_executor,
+    load_config,
+    setup_logging,
+    worker_exception_outcome,
+)
 from webhook import WebhookDeliveryService
 
 logger = logging.getLogger(__name__)
@@ -436,6 +442,7 @@ class CrawlJobWorker:
 async def run_worker() -> None:
     config = load_config()
     setup_logging(config)
+    configure_default_executor()
     redis = (
         resilient_redis_from_config(config, decode_responses=False)
         if redis_sentinel_from_config(config) is not None

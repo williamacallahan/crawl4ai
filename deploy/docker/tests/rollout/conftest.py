@@ -110,10 +110,10 @@ def application(image=BASELINE, revision="baseline", placement=rollout_policy.PL
             "Order": "start-first",
         },
         "stopGracePeriodSwarm": rollout_policy.STOP_GRACE_NS,
-        "cpuReservation": "500000000",
-        "cpuLimit": "2000000000",
-        "memoryReservation": "1073741824",
-        "memoryLimit": "4294967296",
+        "cpuReservation": str(rollout_policy.RESOURCES["Reservations"]["NanoCPUs"]),
+        "cpuLimit": str(rollout_policy.RESOURCES["Limits"]["NanoCPUs"]),
+        "memoryReservation": str(rollout_policy.RESOURCES["Reservations"]["MemoryBytes"]),
+        "memoryLimit": str(rollout_policy.RESOURCES["Limits"]["MemoryBytes"]),
     }
 
 

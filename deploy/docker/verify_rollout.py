@@ -95,12 +95,18 @@ def _deploy() -> None:
     for url in health_urls:
         if not rollout_tasks._exact_health(rollout_http._request_json(f"{url}?baseline={uuid.uuid4()}"), baseline_revision):
             raise RuntimeError("public Crawl4AI baseline is not ready")
-    prior_deployments = rollout_dokploy._deployments(base, api_key, application_id)
-    if any(
-        row.get("status") not in {"done", "error", "cancelled"}
-        for row in prior_deployments
-    ):
-        raise RuntimeError("Crawl4AI already has a nonterminal Dokploy deployment")
+    while True:
+        prior_deployments = rollout_dokploy._deployments(base, api_key, application_id)
+        if all(
+            row.get("status") in {"done", "error", "cancelled"}
+            for row in prior_deployments
+        ):
+            break
+        if not waited:
+            raise RuntimeError("Crawl4AI already has a nonterminal Dokploy deployment")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("prior Crawl4AI Dokploy deployment did not finish")
+        time.sleep(5)
     # A rerun of an already-deployed revision has nothing to submit: Dokploy
     # makes no spec change for an image the record already carries, so it opens
     # no deployment row and the wait below would time out on a row that never

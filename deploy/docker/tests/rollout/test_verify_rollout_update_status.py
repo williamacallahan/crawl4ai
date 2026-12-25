@@ -310,3 +310,69 @@ def test_deploy_times_out_when_only_stale_terminal_update_status_remains(
     assert "application.deploy" in events
     assert ("tasks", CANDIDATE) not in events
     assert not rollout_tasks._task_proof_path().exists()
+
+
+def test_deploy_waits_for_prior_dokploy_row_to_settle_after_swarm_update(
+    monkeypatch, tmp_path, capsys
+):
+    _submitted, events = _wire_update_outcome(monkeypatch, tmp_path)
+    states = iter([("updating", PRIOR_UPDATE_STARTED), ("completed", PRIOR_UPDATE_STARTED)])
+    prior_rows = iter([
+        [{"deploymentId": "old", "status": "running"}],
+        [{"deploymentId": "old", "status": "done"}],
+    ])
+    orig_deployments = rollout_dokploy._deployments
+    settled = {"done": False}
+
+    def deployments(*args):
+        if not settled["done"]:
+            rows = next(prior_rows)
+            if all(row["status"] == "done" for row in rows):
+                settled["done"] = True
+            return rows
+        return orig_deployments(*args)
+
+    monkeypatch.setattr(
+        rollout_tasks,
+        "_update_state",
+        lambda _name: next(states, ("completed", PRIOR_UPDATE_STARTED)),
+    )
+    monkeypatch.setattr(rollout_dokploy, "_deployments", deployments)
+    monkeypatch.setattr(rollout.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(
+        rollout_tasks, "_update_snapshot", lambda _name: ("completed", CURRENT_UPDATE_STARTED, "new")
+    )
+
+    rollout.deploy()
+
+    receipt = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert receipt["deploymentId"] == "new"
+    assert ("tasks", CANDIDATE) in events
+
+
+def test_deploy_times_out_when_prior_dokploy_row_never_settles(monkeypatch, tmp_path):
+    _submitted, events = _wire_update_outcome(monkeypatch, tmp_path)
+    clock = {"seconds": 0}
+    states = iter([("updating", PRIOR_UPDATE_STARTED), ("completed", PRIOR_UPDATE_STARTED)])
+    monkeypatch.setattr(rollout_policy, "TIMEOUT_SECONDS", 10)
+    monkeypatch.setattr(
+        rollout_tasks,
+        "_update_state",
+        lambda _name: next(states, ("completed", PRIOR_UPDATE_STARTED)),
+    )
+    monkeypatch.setattr(
+        rollout_dokploy,
+        "_deployments",
+        lambda *_args: [{"deploymentId": "prior", "status": "running"}],
+    )
+    monkeypatch.setattr(rollout.time, "monotonic", lambda: clock["seconds"])
+    monkeypatch.setattr(
+        rollout.time,
+        "sleep",
+        lambda seconds: clock.__setitem__("seconds", clock["seconds"] + seconds),
+    )
+
+    with pytest.raises(TimeoutError, match="prior Crawl4AI Dokploy deployment did not finish"):
+        rollout.deploy()
+
+    assert "application.deploy" not in events

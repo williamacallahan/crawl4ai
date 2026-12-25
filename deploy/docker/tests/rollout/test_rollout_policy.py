@@ -377,6 +377,28 @@ def test_policy_rejects_the_retired_replica_count():
         rollout_policy._policy(retired)
 
 
+def test_resource_policy_pins_4_cpu_limit_and_start_first_placement_capacity():
+    assert rollout_policy.RESOURCES == {
+        "Reservations": {"NanoCPUs": 500_000_000, "MemoryBytes": 1_073_741_824},
+        "Limits": {"NanoCPUs": 4_000_000_000, "MemoryBytes": 4_294_967_296},
+    }
+    retired_app = application()
+    retired_app["cpuLimit"] = "2000000000"
+    with pytest.raises(ValueError, match="cpuLimit drifted"):
+        rollout_policy._policy(retired_app)
+
+    retired_spec = service_spec()
+    retired_spec["TaskTemplate"]["Resources"]["Limits"]["NanoCPUs"] = 2_000_000_000
+    with pytest.raises(ValueError, match="running resources drifted"):
+        rollout_policy._running_spec(retired_spec, BASELINE, rollout_policy._labels("baseline"))
+
+    spread_capped = {**rollout_policy._SPREAD_PLACEMENT, "MaxReplicas": 3}
+    assert spread_capped in rollout_policy.PLACEMENTS
+    assert rollout_policy.placement_capacity(
+        rollout_policy.MIN_READY_NODES, spread_capped
+    ) >= rollout_policy.REPLICAS + rollout_policy.PARALLELISM
+
+
 def test_running_spec_rejects_artifact_drift():
     rollout_policy._running_spec(service_spec(), BASELINE, rollout_policy._labels("baseline"))
     changed = service_spec()

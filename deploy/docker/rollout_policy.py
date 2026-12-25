@@ -45,7 +45,7 @@ PLACEMENTS = (
 )
 RESOURCES = {
     "Reservations": {"NanoCPUs": 500_000_000, "MemoryBytes": 1_073_741_824},
-    "Limits": {"NanoCPUs": 2_000_000_000, "MemoryBytes": 4_294_967_296},
+    "Limits": {"NanoCPUs": 4_000_000_000, "MemoryBytes": 4_294_967_296},
 }
 DELAY_NS = 400_000_000_000
 STOP_GRACE_NS = 390_000_000_000
@@ -362,8 +362,10 @@ def _policy(application: dict[str, Any]) -> None:
     if int(application.get("stopGracePeriodSwarm") or 0) != STOP_GRACE_NS:
         raise ValueError("Crawl4AI stop grace drifted")
     for field, expected in (
-        ("cpuReservation", "500000000"), ("cpuLimit", "2000000000"),
-        ("memoryReservation", "1073741824"), ("memoryLimit", "4294967296"),
+        ("cpuReservation", str(RESOURCES["Reservations"]["NanoCPUs"])),
+        ("cpuLimit", str(RESOURCES["Limits"]["NanoCPUs"])),
+        ("memoryReservation", str(RESOURCES["Reservations"]["MemoryBytes"])),
+        ("memoryLimit", str(RESOURCES["Limits"]["MemoryBytes"])),
     ):
         if application.get(field) != expected:
             raise ValueError(f"Crawl4AI {field} drifted")

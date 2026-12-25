@@ -219,6 +219,9 @@ crawler:
       - "--disable-dev-shm-usage"
       - "--disable-gpu"
       - "--disable-software-rasterizer"
+      # Cap per-renderer raster worker threads below Chromium's host-CPU-derived
+      # default (4) so concurrent renderers stay inside the replica CFS quota.
+      - "--num-raster-threads=2"
       - "--aggressive-cache-discard"
       # Limits V8 old space, not renderer RSS or total replica memory. Above the
       # 1152 MiB watchdog so a heavy page completes within normal RSS spikes and
