@@ -13,7 +13,7 @@ import uuid
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Dict, Optional
+from typing import BinaryIO, Dict, Iterator, Optional
 
 import psutil
 from fastapi import HTTPException
@@ -265,12 +265,24 @@ class ReplicaPageBudget:
         self.max_pages = max_pages
         self.directory = Path(directory)
 
+    def _open_slots(self) -> Iterator[BinaryIO]:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        for slot in range(self.max_pages):
+            yield (self.directory / f"{slot}.lock").open("a+b")
+
+    def check_openable(self) -> None:
+        """Raise the OSError a crawl would hit opening its slot file.
+
+        Takes no lock, so a replica whose slots are all in use passes and a
+        concurrent crawl is never refused by the check.
+        """
+        for slot_file in self._open_slots():
+            slot_file.close()
+
     async def acquire(self, wait_seconds: float) -> BinaryIO:
         deadline = time.monotonic() + wait_seconds
-        self.directory.mkdir(parents=True, exist_ok=True)
         while True:
-            for slot in range(self.max_pages):
-                lease = (self.directory / f"{slot}.lock").open("a+b")
+            for lease in self._open_slots():
                 try:
                     fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     return lease

@@ -9,6 +9,7 @@ import time
 
 from fastapi import HTTPException
 import pytest
+from starlette.testclient import TestClient
 
 import crawler_pool
 
@@ -167,5 +168,45 @@ async def test_cancelling_a_waiter_does_not_consume_capacity(tmp_path):
         if waiter is not None:
             waiter.cancel()
             await asyncio.gather(waiter, return_exceptions=True)
+        for lease in leases:
+            lease.close()
+
+
+@pytest.fixture
+def ready_replica(server_module, monkeypatch, tmp_path):
+    """A replica past its first readiness, with its own page budget."""
+    budget = crawler_pool.ReplicaPageBudget(max_pages=2, directory=tmp_path / "slots")
+    monkeypatch.setattr(crawler_pool, "PAGE_BUDGET", budget)
+    monkeypatch.setattr(server_module.app.state, "ready_once", True, raising=False)
+    return TestClient(server_module.app), budget
+
+
+@pytest.mark.asyncio
+async def test_liveness_fails_while_slot_files_cannot_be_opened(ready_replica):
+    client, budget = ready_replica
+    budget.directory.mkdir()
+    # No slot file may exist yet: chmod does not stop opening an existing one.
+    budget.directory.chmod(0o555)
+    try:
+        with pytest.raises(OSError):
+            await budget.acquire(wait_seconds=0)
+        response = client.get("/health/live")
+        assert response.status_code == 503
+        assert response.json()["status"] == "unhealthy"
+    finally:
+        budget.directory.chmod(0o755)
+
+    assert client.get("/health/live").status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_liveness_passes_and_keeps_every_lease_while_slots_are_all_in_use(ready_replica):
+    client, budget = ready_replica
+    leases = [await budget.acquire(wait_seconds=0) for _ in range(budget.max_pages)]
+    try:
+        assert client.get("/health/live").status_code == 200
+        with pytest.raises(crawler_pool.BrowserCapacityError):
+            await budget.acquire(wait_seconds=0)
+    finally:
         for lease in leases:
             lease.close()

@@ -1350,7 +1350,11 @@ async def get_hooks_info():
 async def liveness():
     # Until the first readiness, liveness waits on Redis too: a rollout must
     # never promote a candidate that cannot reach it. After that, a Redis
-    # outage leaves the replica alive and its in-flight crawls running.
+    # outage leaves the replica alive and its in-flight crawls running. A
+    # replica that cannot open its page-slot files fails every crawl, so it
+    # must leave the load balancer.
+    from crawler_pool import PAGE_BUDGET
+
     body = {
         "status": "alive",
         "revision": os.environ.get("C4AI_GIT_SHA", ""),
@@ -1358,6 +1362,11 @@ async def liveness():
     }
     if not getattr(app.state, "ready_once", False):
         return JSONResponse({**body, "status": "starting"}, status_code=503)
+    try:
+        PAGE_BUDGET.check_openable()
+    except OSError as exc:
+        logger.error("liveness: page-slot files cannot be opened: %r", exc)
+        return JSONResponse({**body, "status": "unhealthy"}, status_code=503)
     return body
 
 
