@@ -173,12 +173,10 @@ async def test_cancelling_a_waiter_does_not_consume_capacity(tmp_path):
 
 
 @pytest.fixture
-def ready_replica(server_module, monkeypatch, tmp_path):
+def ready_replica(server_module, page_budget, monkeypatch):
     """A replica past its first readiness, with its own page budget."""
-    budget = crawler_pool.ReplicaPageBudget(max_pages=2, directory=tmp_path / "slots")
-    monkeypatch.setattr(crawler_pool, "PAGE_BUDGET", budget)
     monkeypatch.setattr(server_module.app.state, "ready_once", True, raising=False)
-    return TestClient(server_module.app), budget
+    return TestClient(server_module.app), page_budget
 
 
 @pytest.mark.asyncio
@@ -196,6 +194,27 @@ async def test_liveness_fails_while_slot_files_cannot_be_opened(ready_replica):
     finally:
         budget.directory.chmod(0o755)
 
+    assert client.get("/health/live").status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_liveness_fails_and_names_the_slot_when_existing_files_cannot_be_opened(
+    ready_replica, caplog
+):
+    client, budget = ready_replica
+    # The replica has served crawls, so every slot file already exists.
+    for lease in [await budget.acquire(wait_seconds=0) for _ in range(budget.max_pages)]:
+        lease.close()
+    slot_files = sorted(budget.directory.iterdir())
+    for slot_file in slot_files:
+        slot_file.chmod(0o444)
+    with pytest.raises(OSError):
+        await budget.acquire(wait_seconds=0)
+    assert client.get("/health/live").status_code == 503
+    assert str(slot_files[0]) in caplog.text
+
+    for slot_file in slot_files:
+        slot_file.chmod(0o644)
     assert client.get("/health/live").status_code == 200
 
 

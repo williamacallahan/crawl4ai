@@ -75,6 +75,16 @@ def server_module():
 
 
 @pytest.fixture
+def page_budget(monkeypatch, tmp_path):
+    """The replica's page budget, kept out of the host's shared slot directory."""
+    import crawler_pool
+
+    budget = crawler_pool.ReplicaPageBudget(max_pages=2, directory=tmp_path / "slots")
+    monkeypatch.setattr(crawler_pool, "PAGE_BUDGET", budget)
+    return budget
+
+
+@pytest.fixture
 def stock_client(server_module):
     """A TestClient bound to the app as shipped (config.yml defaults).
 

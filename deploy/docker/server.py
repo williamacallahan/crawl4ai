@@ -1365,7 +1365,7 @@ async def liveness():
     try:
         PAGE_BUDGET.check_openable()
     except OSError as exc:
-        logger.error("liveness: page-slot files cannot be opened: %r", exc)
+        logger.error("liveness: page-slot files cannot be opened: %s", exc)
         return JSONResponse({**body, "status": "unhealthy"}, status_code=503)
     return body
 

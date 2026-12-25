@@ -16,7 +16,7 @@ from starlette.testclient import TestClient
 
 
 @pytest.fixture
-def lifespan_server(server_module, monkeypatch, tmp_path):
+def lifespan_server(server_module, page_budget, monkeypatch, tmp_path):
     import artifacts
     import crawler_pool
     import monitor

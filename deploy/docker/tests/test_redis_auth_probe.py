@@ -135,6 +135,7 @@ async def test_probe_all_members_once_with_real_redis_acl_states(
 @pytest.mark.asyncio
 async def test_metrics_exposes_member_gauge_without_leaking_secret_and_health_stays_isolated(
     stock_client,
+    page_budget,
     server_module,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
