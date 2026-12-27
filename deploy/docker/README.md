@@ -346,6 +346,8 @@ In addition to the core `/crawl` and `/crawl/stream` endpoints, the server provi
 ### Markdown Endpoint
 
 `POST /md` accepts `url`, `f` (`fit`, `raw`, `bm25`, or `llm`), optional `q`, and `c`.
+Set `include_capture` to `false` to omit `html` and `raw_markdown` from successful responses;
+it defaults to `true` and does not change failure responses.
 The response preserves the requested `url` and selected `markdown`, and includes observations
 from that same render: `html`, `raw_markdown`, `status_code`, `redirected_url`, and
 `redirected_status_code`. An empty filtered `markdown` can therefore reuse `raw_markdown`

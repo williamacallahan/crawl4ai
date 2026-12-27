@@ -972,6 +972,9 @@ async def get_markdown(
     denial = _markdown_target_denial(capture)
     if denial is not None:
         headers["Crawl4AI-Target-Denial"] = denial
+    if not body.include_capture:
+        capture.pop("html", None)
+        capture.pop("raw_markdown", None)
     response = JSONResponse(
         {
             "url": body.url,

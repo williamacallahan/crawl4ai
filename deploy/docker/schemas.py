@@ -96,6 +96,7 @@ class MarkdownRequest(BaseModel):
     f:   FilterType             = Field(FilterType.FIT, description="Content‑filter strategy: fit, raw, bm25, or llm")
     q:   str | None = Field(None,  description="Query string used by BM25/LLM filters")
     c:   str | None = Field("0",   description="Cache‑bust / revision counter")
+    include_capture: bool = Field(True, description="Include HTML and raw Markdown in successful responses")
     provider: str | None = Field(None, description="LLM provider override (e.g., 'anthropic/claude-3-opus')")
     temperature: float | None = Field(None, ge=0.0, le=2.0, description="LLM temperature override (0.0-2.0)")
     oversize_policy: Literal["reject", "truncate"] = Field(
