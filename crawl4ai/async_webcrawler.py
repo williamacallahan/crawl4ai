@@ -238,6 +238,7 @@ class AsyncWebCrawler:
         config: CrawlerRunConfig = None,
         *,
         truncate_html: bool = False,
+        include_schema_html: bool = True,
         **kwargs,
     ) -> CrawlResultContainer:
         """
@@ -564,6 +565,7 @@ class AsyncWebCrawler:
                                         url=url, html=html,
                                         extracted_content=extracted_content,
                                         config=config,
+                                        include_schema_html=include_schema_html,
                                         screenshot_data=screenshot_data,
                                         pdf_data=pdf_data,
                                         verbose=config.verbose,
@@ -720,6 +722,7 @@ class AsyncWebCrawler:
                                             html=_sanitized_html,
                                             extracted_content=extracted_content,
                                             config=config,
+                                            include_schema_html=include_schema_html,
                                             screenshot_data=None,
                                             pdf_data=None,
                                             verbose=config.verbose,
@@ -1023,6 +1026,8 @@ class AsyncWebCrawler:
         screenshot_data: str,
         pdf_data: str,
         verbose: bool,
+        *,
+        include_schema_html: bool = True,
         **kwargs,
     ) -> CrawlResult:
         """
@@ -1128,11 +1133,6 @@ class AsyncWebCrawler:
             links = result.links.model_dump() if hasattr(result.links, 'model_dump') else result.links
             metadata = result.metadata
 
-        fit_html = await self._run_content_processing(
-            asyncio.to_thread, preprocess_html_for_schema,
-            html_content=html, text_threshold=500, max_size=300_000,
-        )
-
         ################################
         # Generate Markdown            #
         ################################
@@ -1143,6 +1143,13 @@ class AsyncWebCrawler:
         # --- SELECT HTML SOURCE BASED ON CONTENT_SOURCE ---
         # Get the desired source from the generator config, default to 'cleaned_html'
         selected_html_source = getattr(markdown_generator, 'content_source', 'cleaned_html')
+        fit_html = None
+        if (include_schema_html or selected_html_source == 'fit_html'
+                or getattr(config.extraction_strategy, 'input_format', None) == 'fit_html'):
+            fit_html = await self._run_content_processing(
+                asyncio.to_thread, preprocess_html_for_schema,
+                html_content=html, text_threshold=500, max_size=300_000,
+            )
 
         # Define the source selection logic using dict dispatch
         html_source_selector = {

@@ -548,6 +548,8 @@ class PruningContentFilter(RelevantContentFilter):
             "h5": 0.8,
             "h6": 0.7,
         }
+        self._standard_metric_weights = self.metric_weights.copy()
+        self._standard_tag_weights = self.tag_weights.copy()
 
     def filter_content(self, html: str, min_word_threshold: int = None) -> List[str]:
         """
@@ -636,22 +638,34 @@ class PruningContentFilter(RelevantContentFilter):
             return
 
         text_len = len(node.get_text(strip=True))
-        tag_len = len(node.encode_contents().decode("utf-8"))
         link_text_len = sum(len(a.get_text(strip=True)) for a in node.find_all("a"))
 
         metrics = {
             "node": node,
             "tag_name": node.name,
             "text_len": text_len,
-            "tag_len": tag_len,
+            "tag_len": 0,
             "link_text_len": link_text_len,
         }
 
-        score = self._compute_composite_score(
-            metrics, text_len, tag_len, link_text_len, min_word_threshold=min_word_threshold
-        )
+        # Dropping the never-negative text-density term gives a lower bound on the
+        # stock score, so a node already above a fixed threshold is kept without
+        # serializing its subtree. Anything else, ties included, is scored exactly.
+        threshold_type = self.threshold_type
+        score = None
+        if (
+            threshold_type == "fixed" and not min_word_threshold
+            and self._uses_stock_scoring()
+        ):
+            score = self._compute_composite_score(metrics, text_len, 0, link_text_len)
+        if score is None or not score > self.threshold:
+            tag_len = len(node.encode_contents().decode("utf-8"))
+            metrics["tag_len"] = tag_len
+            score = self._compute_composite_score(
+                metrics, text_len, tag_len, link_text_len, min_word_threshold=min_word_threshold
+            )
 
-        if self.threshold_type == "fixed":
+        if threshold_type == "fixed":
             should_remove = score < self.threshold
         else:  # dynamic
             tag_importance = self.tag_importance.get(node.name, 0.7)
@@ -677,6 +691,16 @@ class PruningContentFilter(RelevantContentFilter):
             children = [child for child in node.children if hasattr(child, "name")]
             for child in children:
                 self._prune_tree(child, preserved_ancestors, min_word_threshold=min_word_threshold)
+
+    def _uses_stock_scoring(self) -> bool:
+        """Whether the scorers and weights are the ones this module defines."""
+        return (
+            type(self) is PruningContentFilter
+            and getattr(self._compute_composite_score, "__func__", None) is _STOCK_COMPOSITE_SCORE
+            and getattr(self._compute_class_id_weight, "__func__", None) is _STOCK_CLASS_ID_WEIGHT
+            and self.metric_weights == self._standard_metric_weights
+            and self.tag_weights == self._standard_tag_weights
+        )
 
     def _compute_composite_score(
         self, metrics, text_len, tag_len, link_text_len, min_word_threshold=None
@@ -729,6 +753,11 @@ class PruningContentFilter(RelevantContentFilter):
             if self.negative_patterns.match(element_id):
                 class_id_score -= 0.5
         return class_id_score
+
+
+# Bound here so a scorer patched onto the class later is recognized as not stock.
+_STOCK_COMPOSITE_SCORE = PruningContentFilter._compute_composite_score
+_STOCK_CLASS_ID_WEIGHT = PruningContentFilter._compute_class_id_weight
 
 
 class LLMContentFilter(RelevantContentFilter):

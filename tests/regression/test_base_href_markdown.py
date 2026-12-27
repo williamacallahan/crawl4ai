@@ -76,6 +76,9 @@ def _markdown_for(html, content_source):
 
 BASE_TAG_CASES = {
     "unquoted": ("<base href=/docs/>", "https://example.com/docs/page.html"),
+    "mixed-case": ("<BaSe href='/mixed/'>", "https://example.com/mixed/page.html"),
+    "late": (" " * 100000 + "<base href='/late/'>", "https://example.com/late/page.html"),
+    "empty-then-valid": ("<base href=''><base href='/valid/'>", "https://example.com/valid/page.html"),
     "first-of-two-relative": (
         "<base href='/first/'><base href='second/'>",
         "https://example.com/first/page.html",

@@ -1150,6 +1150,7 @@ async def handle_markdown_request(
             crawler,
             url=decoded_url,
             config=crawler_config,
+            include_schema_html=False,
             truncate_html=(oversize_policy or _cfg["crawler"]["base_config"].get("oversize_policy")) == "truncate",
         ), deadline)
 

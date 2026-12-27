@@ -276,6 +276,8 @@ class _FirstBaseHref(html_parser.HTMLParser):
 
 def first_base_href(document: str) -> Optional[str]:
     """Return the href of the document's first <base> tag, or None."""
+    if re.search(r"<base", document, re.IGNORECASE) is None:
+        return None
     parser = _FirstBaseHref()
     try:
         parser.feed(document)
