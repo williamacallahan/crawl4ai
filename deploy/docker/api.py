@@ -71,6 +71,7 @@ from crawl4ai.content_filter_strategy import (
 )
 from crawl4ai.content_scraping_strategy import LXMLWebScrapingStrategy
 from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
+from crawl4ai.table_extraction import NoTableExtraction
 from crawl4ai.models import CrawlResult, CrawlResultContainer
 from crawl4ai.prompts import PROMPT_FILTER_CONTENT
 from crawl4ai.utils import (
@@ -1129,6 +1130,9 @@ async def handle_markdown_request(
         crawler_kwargs = {
             "markdown_generator": md_generator,
             "scraping_strategy": LXMLWebScrapingStrategy(),
+            # Safe across shared SQLite cache rows: arun pops media["tables"]
+            # before acache_url runs, and crawled_data has no tables column.
+            "table_extraction": NoTableExtraction(),
             "cache_mode": cache_mode,
         }
         if page_timeout_ms is not None:

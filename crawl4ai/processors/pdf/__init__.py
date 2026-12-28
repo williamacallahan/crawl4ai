@@ -167,9 +167,8 @@ class PDFContentScrapingStrategy(ContentScrapingStrategy):
         # Download if URL or use local path
         pdf_path = self._get_pdf_path(url)
         try:
-            # Process PDF
-            # result = self.pdf_processor.process(Path(pdf_path))
-            result = self.pdf_processor.process_batch(Path(pdf_path))
+            # Single-reader extraction avoids opening a fresh PdfReader per page.
+            result = self.pdf_processor.process(Path(pdf_path))
             
             # Combine page HTML
             cleaned_html = f"""

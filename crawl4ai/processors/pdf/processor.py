@@ -162,14 +162,10 @@ class NaivePDFProcessorStrategy(PDFProcessorStrategy):
             version="1.1" 
         )
         _temp_dir = None
+        worker_handles = []
+        handles_lock = threading.Lock()
 
         try:
-            # Get metadata and page count from main thread
-            with pdf_path.open('rb') as file:
-                reader = PdfReader(file)
-                result.metadata = self._extract_metadata(pdf_path, reader)
-                total_pages = self._page_limit(len(reader.pages))
-
             # Handle image directory setup.
             # The temp directory is tracked in a *local* variable so that
             # concurrent ``process_batch`` calls on the same processor instance
@@ -186,34 +182,64 @@ class NaivePDFProcessorStrategy(PDFProcessorStrategy):
                     _temp_dir = tempfile.mkdtemp(prefix='pdf_images_')
                     image_dir = Path(_temp_dir)
 
-            def process_page_safely(page_num: int):
-                # Each thread opens its own file handle
-                with pdf_path.open('rb') as file:
-                    thread_reader = PdfReader(file)
-                    page = thread_reader.pages[page_num]
-                    return self._process_page(page, image_dir, page_num + 1)
+            # Reuse one reader for metadata and single-worker runs; otherwise
+            # keep at most one reader per worker thread instead of one per page.
+            with pdf_path.open('rb') as main_file:
+                main_reader = PdfReader(main_file)
+                result.metadata = self._extract_metadata(pdf_path, main_reader)
+                total_pages = self._page_limit(len(main_reader.pages))
+                if total_pages == 0:
+                    result.pages = []
+                elif self.batch_size <= 1 or total_pages == 1:
+                    result.pages = [
+                        self._process_page(main_reader.pages[page_num], image_dir, page_num + 1)
+                        for page_num in range(total_pages)
+                    ]
+                else:
+                    worker_local = threading.local()
 
-            # Process pages in parallel batches
-            with concurrent.futures.ThreadPoolExecutor(max_workers=self.batch_size) as executor:
-                futures = []
-                for page_num in range(total_pages):
-                    future = executor.submit(process_page_safely, page_num)
-                    futures.append((page_num + 1, future))
+                    def get_worker_reader():
+                        reader = getattr(worker_local, "reader", None)
+                        if reader is None:
+                            file_handle = pdf_path.open('rb')
+                            try:
+                                reader = PdfReader(file_handle)
+                            except Exception:
+                                file_handle.close()
+                                raise
+                            with handles_lock:
+                                worker_handles.append(file_handle)
+                            worker_local.reader = reader
+                        return reader
 
-                # Collect results in order
-                result.pages = [None] * total_pages
-                for page_num, future in futures:
-                    try:
-                        pdf_page = future.result()
-                        result.pages[page_num - 1] = pdf_page
-                    except Exception as e:
-                        logger.error(f"Failed to process page {page_num}: {str(e)}")
-                        raise
+                    def process_page_safely(page_num: int):
+                        thread_reader = get_worker_reader()
+                        page = thread_reader.pages[page_num]
+                        return self._process_page(page, image_dir, page_num + 1)
+
+                    worker_count = min(self.batch_size, total_pages)
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count) as executor:
+                        futures = [
+                            (page_num + 1, executor.submit(process_page_safely, page_num))
+                            for page_num in range(total_pages)
+                        ]
+                        result.pages = [None] * total_pages
+                        for page_num, future in futures:
+                            try:
+                                result.pages[page_num - 1] = future.result()
+                            except Exception as e:
+                                logger.error(f"Failed to process page {page_num}: {str(e)}")
+                                raise
 
         except Exception as e:
             logger.error(f"Failed to process PDF: {str(e)}")
             raise
         finally:
+            for file_handle in worker_handles:
+                try:
+                    file_handle.close()
+                except Exception:
+                    pass
             # Cleanup temp directory if it was created. Only this call's own
             # temp directory is touched; ``ignore_errors=True`` keeps cleanup
             # robust if the directory was already removed by an external caller.
