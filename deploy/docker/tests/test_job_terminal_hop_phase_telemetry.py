@@ -1,7 +1,9 @@
 """Regression tests for async /crawl/job job_terminal hop, phase, and reason telemetry."""
 
 import asyncio
+import json
 import logging
+import zlib
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -16,7 +18,7 @@ from utils import DestinationRefusedError, load_config
 from test_crawl_job_queue_redis import redis_url  # noqa: F401
 
 
-def _test_config(stream: str, *, max_attempts: int = 2, max_serialized_result_bytes: int | None = None) -> dict:
+def _test_config(stream: str, *, max_attempts: int = 2) -> dict:
     cfg = load_config()
     cj = {
         **cfg["crawl_jobs"],
@@ -24,8 +26,6 @@ def _test_config(stream: str, *, max_attempts: int = 2, max_serialized_result_by
         "group": f"workers-{uuid4().hex[:6]}",
         "max_attempts": max_attempts,
     }
-    if max_serialized_result_bytes is not None:
-        cj["max_serialized_result_bytes"] = max_serialized_result_bytes
     return {**cfg, "crawl_jobs": cj, "redis": {**cfg["redis"], "task_ttl_seconds": 120}}
 
 
@@ -206,24 +206,28 @@ def test_async_crawl_job_worker_exception_logs_reason_hop_and_phase(
     assert fields["phase"] == expected_phase
 
 
+@pytest.mark.parametrize("dimension, limit", [("serialized_bytes", 128), ("stored_bytes", 32)])
 def test_job_queue_result_too_large_overrides_reason_and_emits_redis_telemetry(
-    redis_url, monkeypatch, caplog  # noqa: F811
+    redis_url, monkeypatch, caplog, dimension, limit  # noqa: F811
 ):
     monkeypatch.setattr("crawl_job_queue.validate_url_destination", lambda _url: None)
     stream = f"crawl-jobs-big-{uuid4().hex}"
+    urls = ["https://example.com/a", "https://example.com/b"]
+    oversized = {"success": True, "results": [{"url": url, "markdown": "x" * 70_000} for url in urls]}
+    serialized = json.dumps(oversized).encode("utf-8")
 
     async def run_job():
         redis = aioredis.from_url(redis_url, decode_responses=True)
-        cfg = _test_config(stream, max_attempts=2, max_serialized_result_bytes=128)
+        cfg = _test_config(stream)
+        cfg["crawl_jobs"][f"max_{dimension.removesuffix('_bytes')}_result_bytes"] = limit
         queue = CrawlJobQueue(redis, cfg)
         await queue.ensure_group()
         task_id = None
         try:
-            task_id = await queue.enqueue(["https://example.com"], {}, {}, None, None)
+            task_id = await queue.enqueue(urls, {}, {}, None, None)
             entry = (await queue.read_new("worker-big"))[0]
             payload = await queue.load_payload(entry.task_id)
             attempt = await queue.start_attempt(entry, payload, "worker-big")
-            oversized = {"success": True, "results": [{"markdown": "x" * 1024}]}
             return await queue.complete(
                 entry,
                 payload,
@@ -250,6 +254,11 @@ def test_job_queue_result_too_large_overrides_reason_and_emits_redis_telemetry(
     assert fields["reason"] == "result_too_large"
     assert fields["hop"] == "redis"
     assert fields["phase"] == "result_store"
+    assert fields["page_count"] == "2"
+    assert fields["serialized_bytes"] == str(len(serialized))
+    assert fields["compressed_bytes"] == str(len(zlib.compress(serialized, level=6)))
+    assert fields["limit_dimension"] == dimension
+    assert fields["limit_bytes"] == str(limit)
 
 
 def test_job_queue_keeps_all_urls_failed_fallback_when_no_specific_cause(

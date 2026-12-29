@@ -52,10 +52,15 @@ MAX_STORED_RESULT_BYTES = 4 * 1024 * 1024
 class ResultTooLarge(ValueError):
     """A result exceeded its serialized or stored byte budget."""
 
-    def __init__(self, dimension: str, actual: int, limit: int):
+    def __init__(
+        self, dimension: str, actual: int, limit: int, *,
+        serialized_bytes: int | None = None, compressed_bytes: int | None = None,
+    ):
         self.dimension = dimension
         self.actual = actual
         self.limit = limit
+        self.serialized_bytes = serialized_bytes
+        self.compressed_bytes = compressed_bytes
         super().__init__(f"result {dimension} {actual} exceeds limit {limit}")
 
 
@@ -69,19 +74,36 @@ def encode_task_result(
     """Serialize task results at the hash-format owner."""
     serialized = json.dumps(result)
     serialized_bytes = serialized.encode("utf-8")
-    if len(serialized_bytes) > max_serialized_bytes:
-        raise ResultTooLarge("serialized_bytes", len(serialized_bytes), max_serialized_bytes)
+    serialized_size = len(serialized_bytes)
+    if serialized_size > max_serialized_bytes:
+        compressed_size = None
+        if encoding is ResultEncoding.ZLIB:
+            # Count the rejected stream without retaining an oversized compressed copy.
+            compressor = zlib.compressobj(level=6)
+            chunk_size = 64 * 1024
+            view = memoryview(serialized_bytes)
+            compressed_size = sum(
+                len(compressor.compress(view[offset:offset + chunk_size]))
+                for offset in range(0, serialized_size, chunk_size)
+            ) + len(compressor.flush())
+        raise ResultTooLarge(
+            "serialized_bytes", serialized_size, max_serialized_bytes,
+            serialized_bytes=serialized_size, compressed_bytes=compressed_size,
+        )
     match encoding:
         case ResultEncoding.IDENTITY:
             stored = serialized
-            stored_size = len(serialized_bytes)
+            stored_size = serialized_size
         case ResultEncoding.ZLIB:
             stored = zlib.compress(serialized_bytes, level=6)
             stored_size = len(stored)
         case _:
             assert_never(encoding)
     if stored_size > max_stored_bytes:
-        raise ResultTooLarge("stored_bytes", stored_size, max_stored_bytes)
+        raise ResultTooLarge(
+            "stored_bytes", stored_size, max_stored_bytes, serialized_bytes=serialized_size,
+            compressed_bytes=stored_size if encoding is ResultEncoding.ZLIB else None,
+        )
     return stored
 
 

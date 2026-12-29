@@ -69,6 +69,31 @@ def test_find_closest_parent_with_useful_text_single_call_per_node(monkeypatch):
     assert calls == 1
 
 
+def test_image_variants_keep_short_context_and_use_complete_words_from_a_long_block():
+    prefix = "A complete caption. " * 25
+    long_block = prefix + "oversizedcaptionword " + "More article text. " * 30
+    short_caption = "Résumé  of the second photo."
+    result = LXMLWebScrapingStrategy().scrap(
+        "https://example.com/",
+        f"""<html><body><article>{long_block}
+          <picture>
+            <source srcset="/wide.jpg 1600w">
+            <img src="/base.jpg" srcset="/small.jpg 480w, /medium.jpg 960w" alt="Figure">
+          </picture>
+          <p>{short_caption}<img src="/second.jpg" alt="Second figure" width="800" height="600"></p>
+        </article></body></html>""",
+    )
+    excerpt = prefix.rstrip() + "…"
+    assert {image.src: image.desc for image in result.media.images} == {
+        "/base.jpg": excerpt,
+        "/small.jpg": excerpt,
+        "/medium.jpg": excerpt,
+        "/wide.jpg": excerpt,
+        "/second.jpg": short_caption,
+    }
+    assert "oversizedcaptionword" in result.cleaned_html
+
+
 def test_table_extraction_caches_cell_text_and_handles_rowspan_zero(monkeypatch):
     doc = lhtml.fromstring(
         "<html><body><table>"

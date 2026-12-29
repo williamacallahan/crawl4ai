@@ -28,6 +28,10 @@ from .models import ScrapingResult, MediaItem, Link, Media, Links
 import copy
 
 
+# Image context is a short excerpt, not a second copy of the enclosing article.
+_MAX_IMAGE_DESCRIPTION_CHARS = 512
+
+
 # Function to parse srcset
 def parse_srcset(s: str) -> List[Dict]:
     if not s:
@@ -246,6 +250,8 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
         # Process images
         images = element.xpath(".//img")
         total_images = len(images)
+        # Sibling images often inherit context from the same large ancestor.
+        image_context: dict[lhtml.HtmlElement, str | None] = {}
 
         for idx, img in enumerate(images):
             src = img.get("src") or ""
@@ -265,7 +271,7 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
             # Otherwise, process the image as usual.
             try:
                 processed_images = self.process_image(
-                    img, url, idx, total_images, **kwargs
+                    img, url, idx, total_images, image_context=image_context, **kwargs
                 )
                 if processed_images:
                     media["images"].extend(processed_images)
@@ -315,17 +321,28 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
         return True
 
     def find_closest_parent_with_useful_text(
-        self, element: lhtml.HtmlElement, **kwargs
+        self, element: lhtml.HtmlElement, *,
+        image_context: dict[lhtml.HtmlElement, str | None] | None = None, **kwargs,
     ) -> Optional[str]:
-        image_description_min_word_threshold = kwargs.get(
-            "image_description_min_word_threshold", IMAGE_DESCRIPTION_MIN_WORD_THRESHOLD
-        )
+        min_words = kwargs.get("image_description_min_word_threshold", IMAGE_DESCRIPTION_MIN_WORD_THRESHOLD)
         current = element
         while current is not None:
             if current.text:
-                candidate_text = current.text_content()
-                if len(candidate_text.split()) >= image_description_min_word_threshold:
-                    return candidate_text.strip()
+                if image_context is not None and current in image_context:
+                    description = image_context[current]
+                else:
+                    text = current.text_content()
+                    description = text.strip() if len(text.split()) >= min_words else None
+                    if image_context is not None:
+                        if description is not None and len(description) > _MAX_IMAGE_DESCRIPTION_CHARS:
+                            end = _MAX_IMAGE_DESCRIPTION_CHARS - 1
+                            prefix = description[:end]
+                            if not (description[end].isspace() or prefix[-1].isspace()):
+                                prefix = re.sub(r"\S+$", "", prefix)
+                            description = prefix.rstrip() + "…"
+                        image_context[current] = description
+                if description is not None:
+                    return description
             current = current.getparent()
         return None
 
@@ -461,7 +478,8 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
                 img.attrib.pop(attr, None)
 
     def process_image(
-        self, img: lhtml.HtmlElement, url: str, index: int, total_images: int, **kwargs
+        self, img: lhtml.HtmlElement, url: str, index: int, total_images: int, *,
+        image_context: dict[lhtml.HtmlElement, str | None] | None = None, **kwargs,
     ) -> Optional[List[Dict]]:
         # Quick validation checks
         style = img.get("style", "")
@@ -525,7 +543,7 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
         image_variants = []
         base_info = {
             "alt": alt,
-            "desc": self.find_closest_parent_with_useful_text(img, **kwargs),
+            "desc": None,
             "score": score,
             "type": "image",
             "group_id": index,
@@ -540,6 +558,10 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
                 if exclude_external and is_external_url(src, base_domain):
                     return
                 unique_urls.add(src)
+                if not image_variants:
+                    base_info["desc"] = self.find_closest_parent_with_useful_text(
+                        img, image_context=image_context if image_context is not None else {}, **kwargs,
+                    )
                 variant = {**base_info, "src": src}
                 if width:
                     variant["width"] = width

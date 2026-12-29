@@ -410,6 +410,7 @@ def _log_job_terminal(
     task_id: str, payload: dict | None, attempt_number: int, status: str, error: str | None = None,
     reason: str | None = None, crash_telemetry: Mapping[str, Any] | None = None,
     correlation_id: str | None = None, failure_telemetry: Mapping[str, Any] | None = None,
+    result_size_fields: tuple[str, ...] = (),
 ) -> None:
     """One record per finished job, joinable to the caller's trace like md_terminal.
 
@@ -440,6 +441,7 @@ def _log_job_terminal(
     fields.extend(format_renderer_crash_fields(crash_telemetry))
     if status == TaskStatus.FAILED.value:
         fields.extend(format_failure_telemetry_fields(failure_telemetry, include_reason=False))
+    fields.extend(result_size_fields)
     logger.info(" ".join(fields))
 
 
@@ -667,14 +669,26 @@ class CrawlJobQueue(CrawlJobOutbox):
         correlation_id: str | None = None,
         failure_telemetry: Mapping[str, Any] | None = None) -> tuple[str, dict | None, str | None]:
         """Commit the bounded result and webhook together, under the attempt fence."""
-        try:
-            encoded = encode_task_result(result, ResultEncoding.ZLIB,
-                max_serialized_bytes=self.settings.max_serialized_result_bytes,
-                max_stored_bytes=self.settings.max_stored_result_bytes) if result is not None else ""
-        except ResultTooLarge as oversized:
-            result, encoded, error = None, "", f"result_too_large: {oversized}"
-            reason = "result_too_large"
-            failure_telemetry = {"reason": "result_too_large", "hop": "redis", "phase": "result_store"}
+        encoded: str | bytes = ""
+        result_size_fields: tuple[str, ...] = ()
+        if result is not None:
+            try:
+                encoded = await asyncio.to_thread(
+                    encode_task_result, result, ResultEncoding.ZLIB,
+                    max_serialized_bytes=self.settings.max_serialized_result_bytes,
+                    max_stored_bytes=self.settings.max_stored_result_bytes,
+                )
+            except ResultTooLarge as oversized:
+                result, error = None, f"result_too_large: {oversized}"
+                reason = "result_too_large"
+                failure_telemetry = {"reason": reason, "hop": "redis", "phase": "result_store"}
+                result_size_fields = (
+                    f"page_count={len(payload['urls'])}",
+                    f"serialized_bytes={oversized.serialized_bytes}",
+                    f"compressed_bytes={oversized.compressed_bytes}",
+                    f"limit_dimension={oversized.dimension}",
+                    f"limit_bytes={oversized.limit}",
+                )
         status = TaskStatus.COMPLETED.value if error is None else TaskStatus.FAILED.value
         event, include_result = self._webhook_event(entry.task_id, payload, status, error)
         completed = await run_lua_script(
@@ -698,6 +712,7 @@ class CrawlJobQueue(CrawlJobOutbox):
         _log_job_terminal(
             entry.task_id, payload, attempt.number, status, error, reason,
             crash_telemetry=crash_telemetry, correlation_id=effective_cid, failure_telemetry=terminal_ft,
+            result_size_fields=result_size_fields,
         )
         return status, result, error
 
