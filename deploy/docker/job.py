@@ -130,11 +130,14 @@ async def llm_job_status(
 # ---------- CRAWL job -------------------------------------------------------
 @router.post("/crawl/job", status_code=202)
 async def crawl_job_enqueue(
+        request: Request,
         payload: CrawlJobPayload,
         background_tasks: BackgroundTasks,
         _td: Annotated[dict | None, Depends(_principal_dep)],
         traceparent: Annotated[str | None, Header()] = None,
 ):
+    if payload.urls:
+        request.scope.setdefault("state", {})["source_target_url"] = str(payload.urls[0])
     webhook_config = (
         payload.webhook_config.model_dump(mode="json")
         if payload.webhook_config else None

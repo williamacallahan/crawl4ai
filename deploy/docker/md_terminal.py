@@ -7,6 +7,7 @@ import time
 import uuid
 from typing import Callable
 
+from request_metrics import map_terminal_outcome, observe_crawl4ai_request
 from utils import (
     failure_reason,
     resolve_failure_telemetry,
@@ -97,6 +98,7 @@ class MarkdownTerminalMiddleware:
             crash_telemetry=None,
             failure_telemetry=None,
         ):
+            elapsed_seconds = max(0.0, time.monotonic() - started)
             if failure_telemetry is not None:
                 self.emit(
                     started, status_code, outcome, trace_id, client_request_id,
@@ -109,6 +111,18 @@ class MarkdownTerminalMiddleware:
                 )
             else:
                 self.emit(started, status_code, outcome, trace_id, client_request_id, correlation_id, reason)
+            mapped_outcome, mapped_error = map_terminal_outcome(
+                status_code, outcome, reason or state.get("source_error_class")
+            )
+            observe_crawl4ai_request(
+                MARKDOWN_PATH,
+                mapped_outcome,
+                mapped_error,
+                elapsed_seconds,
+                target_url=state.get("source_target_url"),
+                http_status=status_code,
+                trace_id=trace_id,
+            )
 
         try:
             await self.app(scope, watched_receive, watched_send)
