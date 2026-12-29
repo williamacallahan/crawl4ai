@@ -1,6 +1,10 @@
+import asyncio
+import atexit
 import html as html_lib
 import logging
+import multiprocessing
 import re
+import threading
 from abc import ABC, abstractmethod
 from datetime import datetime
 from pathlib import Path
@@ -25,6 +29,8 @@ logger = logging.getLogger(__name__)
 # Single owner for remote/server PDF resource bounds.
 DEFAULT_MAX_PDF_BYTES = 100 * 1024 * 1024  # 100 MiB
 DEFAULT_MAX_PDF_PAGES = 2000
+DEFAULT_PDF_CONCURRENCY = 4
+_PDF_WORKER_JOIN_TIMEOUT_S = 2.0
 
 
 def has_pdf_inspector() -> bool:
@@ -64,21 +70,34 @@ def _cap_page_numbers(
     return [page for page in page_numbers if page >= 1][:max_pdf_pages]
 
 
+def render_pdf_markdown_to_html(markdown: str) -> str:
+    """Render native PDF Markdown as sanitized semantic HTML (raw HTML disabled)."""
+    if not markdown:
+        return ""
+    from markdown_it import MarkdownIt
+
+    renderer = MarkdownIt("commonmark", {"html": False}).enable("table")
+    return renderer.render(markdown)
+
+
 def extract_pdf_bytes_with_inspector(
     data: bytes,
     *,
     max_pdf_bytes: int = DEFAULT_MAX_PDF_BYTES,
     max_pdf_pages: Optional[int] = DEFAULT_MAX_PDF_PAGES,
     page_numbers: Optional[List[int]] = None,
+    include_html: bool = True,
 ) -> Dict[str, Any]:
     """Extract Markdown and OCR diagnostics from PDF bytes without holding the GIL.
 
     Always calls ``process_pdf_with_ocr_bytes(..., mode="off", offline=True)``
     because ``process_pdf_bytes`` and ``classify_pdf_bytes`` hold the Python GIL
-    in pdf-inspector 1.27.2. We intentionally do not invoke pure-Python
-    ``pypdf.PdfReader`` here because 16 concurrent calls contend on the GIL
-    (509-1292 ms event-loop jitter). ``OcrPdfResult`` does not expose
-    ``FontCMapGaps``, so ``cmap_gaps`` is reported as ``None``.
+    in pdf-inspector 1.27.2. ``max_pdf_bytes`` is enforced before calling Rust.
+    Pure-Python ``pypdf.PdfReader`` is intentionally not called here because
+    concurrent xref recovery contends on the GIL; callers needing hard
+    cancellation on pathological PDFs (e.g. >400-page font-stat scans in
+    pdf-inspector) should use ``run_pdf_inspector_isolated``. ``OcrPdfResult``
+    does not expose ``FontCMapGaps``, so ``cmap_gaps`` is reported as ``None``.
     """
     if len(data) > max_pdf_bytes:
         raise ValueError(f"PDF exceeds max_pdf_bytes ({max_pdf_bytes} bytes)")
@@ -103,13 +122,13 @@ def extract_pdf_bytes_with_inspector(
     for page in result.pages:
         if max_pdf_pages is not None and max_pdf_pages > 0 and len(pages) >= max_pdf_pages:
             break
-        escaped_md = html_lib.escape(page.markdown)
+        page_html = render_pdf_markdown_to_html(page.markdown) if include_html else ""
         pages.append(
             PDFPage(
                 page_number=int(page.page_number),
                 raw_text=page.markdown,
                 markdown=page.markdown,
-                html=f"<pre>{escaped_md}</pre>",
+                html=page_html,
             )
         )
 
@@ -137,6 +156,305 @@ def extract_pdf_bytes_with_inspector(
         "metadata": metadata,
         "processing_time": elapsed,
     }
+
+
+def filter_pdf_markdown(
+    raw_markdown: str,
+    filter_type: str,
+    query: Optional[str] = None,
+) -> str:
+    """Apply a content filter ('fit', 'bm25', 'raw', 'llm') to extracted PDF Markdown."""
+    if filter_type in {"raw", "llm"} or not raw_markdown:
+        return raw_markdown
+    from crawl4ai.content_filter_strategy import BM25ContentFilter, PruningContentFilter
+    from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
+
+    content_filter = (
+        PruningContentFilter()
+        if filter_type == "fit"
+        else BM25ContentFilter(user_query=query or "")
+    )
+    semantic_html = render_pdf_markdown_to_html(raw_markdown)
+    md_result = DefaultMarkdownGenerator(content_filter=content_filter).generate_markdown(
+        input_html=semantic_html,
+    )
+    return md_result.fit_markdown or ""
+
+
+def _pdf_inspector_worker_loop(conn) -> None:
+    """Spawned worker process handling one PDF extraction request at a time."""
+    try:
+        while True:
+            try:
+                request = conn.recv()
+            except EOFError:
+                break
+            if request is None:
+                break
+            (
+                data,
+                max_pdf_bytes,
+                max_pdf_pages,
+                page_numbers,
+                include_html,
+                include_pages,
+                filter_mode,
+                filter_query,
+            ) = request
+            try:
+                extracted = extract_pdf_bytes_with_inspector(
+                    data,
+                    max_pdf_bytes=max_pdf_bytes,
+                    max_pdf_pages=max_pdf_pages,
+                    page_numbers=page_numbers,
+                    include_html=include_html,
+                )
+                markdown = extracted["markdown"]
+                fit_markdown = (
+                    filter_pdf_markdown(markdown, filter_mode, filter_query)
+                    if filter_mode in {"fit", "bm25"}
+                    else markdown
+                )
+                payload = {
+                    "ok": True,
+                    "result": {
+                        "markdown": markdown,
+                        "fit_markdown": fit_markdown,
+                        "pages": (
+                            [
+                                {
+                                    "page_number": p.page_number,
+                                    "markdown": p.markdown,
+                                    "html": p.html,
+                                }
+                                for p in extracted["pages"]
+                            ]
+                            if include_pages
+                            else []
+                        ),
+                        "metadata": extracted["metadata"],
+                        "processing_time": extracted["processing_time"],
+                    },
+                }
+            except Exception as exc:
+                payload = {
+                    "ok": False,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                }
+            conn.send(payload)
+    finally:
+        conn.close()
+
+
+class _PdfInspectorWorker:
+    """Reusable spawn subprocess that can be killed immediately on timeout."""
+
+    def __init__(self) -> None:
+        ctx = multiprocessing.get_context("spawn")
+        parent_conn, child_conn = ctx.Pipe(duplex=True)
+        self.conn = parent_conn
+        self.proc = ctx.Process(
+            target=_pdf_inspector_worker_loop,
+            args=(child_conn,),
+            daemon=True,
+        )
+        self.proc.start()
+        child_conn.close()
+
+    def is_alive(self) -> bool:
+        return self.proc.is_alive()
+
+    @property
+    def pid(self) -> Optional[int]:
+        return self.proc.pid
+
+    def request_sync(self, payload):
+        self.conn.send(payload)
+        return self.conn.recv()
+
+    def terminate_and_wait(self) -> None:
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        if self.proc.is_alive():
+            self.proc.kill()
+        self.proc.join(timeout=_PDF_WORKER_JOIN_TIMEOUT_S)
+
+
+class _PdfInspectorWorkerPool:
+    """Bounded pool of spawn workers isolating pdf-inspector from the event loop GIL."""
+
+    def __init__(self, max_workers: int = DEFAULT_PDF_CONCURRENCY) -> None:
+        self._max_workers = max(1, max_workers)
+        self._idle: List[_PdfInspectorWorker] = []
+        self._lock = threading.Lock()
+        self._sem_by_loop: Dict[asyncio.AbstractEventLoop, asyncio.Semaphore] = {}
+
+    def _semaphore(self) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            sem = self._sem_by_loop.get(loop)
+            if sem is None:
+                sem = asyncio.Semaphore(self._max_workers)
+                self._sem_by_loop[loop] = sem
+            return sem
+
+    def _acquire_worker(self) -> _PdfInspectorWorker:
+        with self._lock:
+            while self._idle:
+                worker = self._idle.pop()
+                if worker.is_alive():
+                    return worker
+                worker.terminate_and_wait()
+        return _PdfInspectorWorker()
+
+    def _release_worker(self, worker: _PdfInspectorWorker) -> None:
+        if not worker.is_alive():
+            worker.terminate_and_wait()
+            return
+        with self._lock:
+            if len(self._idle) < self._max_workers:
+                self._idle.append(worker)
+                return
+        worker.terminate_and_wait()
+
+    def close(self) -> None:
+        with self._lock:
+            workers = list(self._idle)
+            self._idle.clear()
+        for worker in workers:
+            worker.terminate_and_wait()
+
+    async def run(
+        self,
+        data: bytes,
+        *,
+        max_pdf_bytes: int,
+        max_pdf_pages: Optional[int],
+        page_numbers: Optional[List[int]],
+        include_html: bool,
+        include_pages: bool = True,
+        filter_mode: Optional[str] = None,
+        filter_query: Optional[str] = None,
+        timeout_s: Optional[float],
+    ) -> Dict[str, Any]:
+        sem = self._semaphore()
+        acquire_started = time()
+        if timeout_s is not None:
+            if timeout_s <= 0:
+                raise asyncio.TimeoutError("PDF extraction exceeded deadline")
+            await asyncio.wait_for(sem.acquire(), timeout=timeout_s)
+        else:
+            await sem.acquire()
+        worker: Optional[_PdfInspectorWorker] = None
+        killed = False
+        try:
+            remaining = (
+                None if timeout_s is None else timeout_s - (time() - acquire_started)
+            )
+            if remaining is not None and remaining <= 0:
+                raise asyncio.TimeoutError("PDF extraction exceeded deadline")
+            worker = await asyncio.to_thread(self._acquire_worker)
+            payload = (
+                data,
+                max_pdf_bytes,
+                max_pdf_pages,
+                page_numbers,
+                include_html,
+                include_pages,
+                filter_mode,
+                filter_query,
+            )
+            task = asyncio.create_task(asyncio.to_thread(worker.request_sync, payload))
+            try:
+                response = (
+                    await asyncio.wait_for(asyncio.shield(task), timeout=remaining)
+                    if remaining is not None
+                    else await task
+                )
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                killed = True
+                # Kill and reap before releasing the admission slot so timed-out
+                # Rust work actually stops and cannot stack past max_workers.
+                await asyncio.to_thread(worker.terminate_and_wait)
+                try:
+                    await asyncio.wait_for(task, timeout=_PDF_WORKER_JOIN_TIMEOUT_S)
+                except BaseException:
+                    pass
+                raise
+            if not response["ok"]:
+                error_type = response.get("error_type", "RuntimeError")
+                message = response.get("error", "PDF extraction failed")
+                if error_type == "ValueError":
+                    raise ValueError(message)
+                raise RuntimeError(message)
+            raw_res = response["result"]
+            pages = [
+                PDFPage(
+                    page_number=int(p["page_number"]),
+                    raw_text=p["markdown"],
+                    markdown=p["markdown"],
+                    html=p["html"],
+                )
+                for p in raw_res["pages"]
+            ]
+            return {
+                "markdown": raw_res["markdown"],
+                "fit_markdown": raw_res["fit_markdown"],
+                "pages": pages,
+                "metadata": raw_res["metadata"],
+                "processing_time": raw_res["processing_time"],
+            }
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            raise
+        except (EOFError, BrokenPipeError, OSError) as exc:
+            killed = True
+            if worker is not None:
+                await asyncio.to_thread(worker.terminate_and_wait)
+            raise RuntimeError(f"PDF worker failed: {exc}") from exc
+        finally:
+            if worker is not None and not killed:
+                self._release_worker(worker)
+            sem.release()
+
+
+_PDF_WORKER_POOL = _PdfInspectorWorkerPool(DEFAULT_PDF_CONCURRENCY)
+atexit.register(_PDF_WORKER_POOL.close)
+
+
+def close_pdf_worker_pool() -> None:
+    """Stop and reap all idle pdf-inspector worker processes."""
+    _PDF_WORKER_POOL.close()
+
+
+async def run_pdf_inspector_isolated(
+    data: bytes,
+    *,
+    max_pdf_bytes: int = DEFAULT_MAX_PDF_BYTES,
+    max_pdf_pages: Optional[int] = DEFAULT_MAX_PDF_PAGES,
+    page_numbers: Optional[List[int]] = None,
+    include_html: bool = True,
+    include_pages: bool = True,
+    filter_mode: Optional[str] = None,
+    filter_query: Optional[str] = None,
+    timeout_s: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Run pdf-inspector in a bounded, hard-killable spawn worker pool."""
+    if len(data) > max_pdf_bytes:
+        raise ValueError(f"PDF exceeds max_pdf_bytes ({max_pdf_bytes} bytes)")
+    return await _PDF_WORKER_POOL.run(
+        data,
+        max_pdf_bytes=max_pdf_bytes,
+        max_pdf_pages=max_pdf_pages,
+        page_numbers=page_numbers,
+        include_html=include_html,
+        include_pages=include_pages,
+        filter_mode=filter_mode,
+        filter_query=filter_query,
+        timeout_s=timeout_s,
+    )
 
 @dataclass
 class PDFMetadata:

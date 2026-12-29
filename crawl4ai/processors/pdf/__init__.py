@@ -203,6 +203,7 @@ class PDFContentScrapingStrategy(ContentScrapingStrategy):
                     pdf_bytes,
                     max_pdf_bytes=self.max_pdf_bytes,
                     max_pdf_pages=self.max_pdf_pages,
+                    include_html=True,
                 )
                 pages = extracted["pages"]
                 cleaned_html = f"""
