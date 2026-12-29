@@ -5,15 +5,25 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
+from uuid import uuid4
 
 import pytest
+from redis import asyncio as aioredis
 from redis.asyncio.sentinel import SentinelConnectionPool
+from redis.exceptions import ReadOnlyError, ResponseError
 
 DOCKER_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if DOCKER_DIR not in sys.path:
     sys.path.insert(0, DOCKER_DIR)
 
-from redis_config import FastFailoverSentinel, ResilientSentinelConnection  # noqa: E402
+from redis_config import (  # noqa: E402
+    FastFailoverSentinel,
+    ResilientSentinelConnection,
+    ResilientSentinelSSLConnection,
+    parse_sentinel_endpoints,
+    resilient_redis_from_config,
+)
 
 
 class _FakeWriter:
@@ -151,42 +161,204 @@ async def test_fast_failover_sentinel_prefers_higher_epoch_in_progress_over_lagg
     assert newer_in_progress.commands == []
 
 
+class _ClosingWriter:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def is_closing(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+    async def wait_closed(self) -> None:
+        return None
+
+
+class _ResponseErrorParser:
+    def __init__(self, outcome: ResponseError) -> None:
+        self._outcome = outcome
+
+    async def read_response(self, **_kwargs: object) -> object:
+        # Return the error object so Connection.read_response raises it like redis-py does.
+        return self._outcome
+
+    def on_disconnect(self) -> None:
+        pass
+
+
+def _two_peer_sentinel(primary_ip: str = "192.0.2.1", standby_ip: str = "192.0.2.2") -> FastFailoverSentinel:
+    def _peer(ip: str) -> object:
+        class _Stub:
+            async def sentinel_masters(self) -> dict[str, dict[str, object]]:
+                return {
+                    "mymaster": {
+                        "ip": ip,
+                        "port": 16380,
+                        "config-epoch": 7,
+                        "is_master": True,
+                        "is_sdown": False,
+                        "is_odown": False,
+                        "num-other-sentinels": 2,
+                    }
+                }
+
+        return _Stub()
+
+    sentinel = FastFailoverSentinel([("192.0.2.10", 26379), ("192.0.2.11", 26379)])
+    sentinel.sentinels = [_peer(primary_ip), _peer(standby_ip)]  # type: ignore[assignment]
+    return sentinel
+
+
 @pytest.mark.asyncio
-async def test_unblocked_response_error_on_master_triggers_reconnect(monkeypatch):
-    from redis.exceptions import ResponseError
-    from redis.asyncio.connection import AbstractConnection
-    from redis_config import ResilientSentinelConnection
+@pytest.mark.parametrize("conn_cls", [ResilientSentinelConnection, ResilientSentinelSSLConnection])
+@pytest.mark.parametrize("error", [
+    ReadOnlyError("READONLY replica"),
+    ResponseError("UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)"),
+    ResponseError(
+        "force unblock from blocking operation, instance state changed (master -> replica?)",
+        status_code="UNBLOCKED",
+    ),
+])
+async def test_sentinel_read_response_converts_demotion_replies(
+    conn_cls: type[ResilientSentinelConnection] | type[ResilientSentinelSSLConnection],
+    error: ResponseError,
+) -> None:
+    """Demotion replies on a master connection reject the host, disconnect, and raise ConnectionError."""
+    mgr = _two_peer_sentinel()
+    pool = SentinelConnectionPool("mymaster", mgr, is_master=True, connection_class=conn_cls)
+    conn = conn_cls(connection_pool=pool, host="192.0.2.1", port=16380)
+    writer = _ClosingWriter()
+    conn._reader, conn._writer, conn._parser = asyncio.StreamReader(), writer, _ResponseErrorParser(error)  # type: ignore[assignment]
+    with pytest.raises(aioredis.ConnectionError, match="previous master is now a slave"):
+        await conn.read_response(disconnect_on_error=False)
+    assert writer.closed is True and conn._writer is None
+    assert await mgr.discover_master("mymaster") == ("192.0.2.2", 16380)
 
-    rejected = []
-    disconnected = []
+    rep_mgr = _two_peer_sentinel()
+    rep_pool = SentinelConnectionPool("mymaster", rep_mgr, is_master=False, connection_class=conn_cls)
+    rep = conn_cls(connection_pool=rep_pool, host="192.0.2.1", port=16380)
+    rep_writer = _ClosingWriter()
+    rep._reader, rep._writer, rep._parser = asyncio.StreamReader(), rep_writer, _ResponseErrorParser(error)  # type: ignore[assignment]
+    with pytest.raises(type(error)):
+        await rep.read_response(disconnect_on_error=False)
+    assert rep_writer.closed is False
+    assert await rep_mgr.discover_master("mymaster") == ("192.0.2.1", 16380)
 
-    class _Manager:
-        def mark_master_rejected(self, addr):
-            rejected.append(addr)
 
-    class _Pool:
-        is_master = True
-        sentinel_manager = _Manager()
+@pytest.mark.asyncio
+@pytest.mark.parametrize("conn_cls", [ResilientSentinelConnection, ResilientSentinelSSLConnection])
+@pytest.mark.parametrize("error", [
+    ResponseError("UNBLOCKED client unblocked via CLIENT UNBLOCK"),
+    ResponseError("client unblocked via CLIENT UNBLOCK", status_code="UNBLOCKED"),
+    ResponseError("ERR boom"),
+    ResponseError("NOGROUP No such key 's' or consumer group 'g' in XREADGROUP"),
+])
+async def test_sentinel_read_response_preserves_non_demotion_errors(
+    conn_cls: type[ResilientSentinelConnection] | type[ResilientSentinelSSLConnection],
+    error: ResponseError,
+) -> None:
+    """Non-demotion ResponseError replies propagate unchanged without rejecting or disconnecting."""
+    mgr = _two_peer_sentinel()
+    pool = SentinelConnectionPool("mymaster", mgr, is_master=True, connection_class=conn_cls)
+    conn = conn_cls(connection_pool=pool, host="192.0.2.1", port=16380)
+    writer = _ClosingWriter()
+    conn._reader, conn._writer, conn._parser = asyncio.StreamReader(), writer, _ResponseErrorParser(error)  # type: ignore[assignment]
+    with pytest.raises(ResponseError) as exc_info:
+        await conn.read_response(disconnect_on_error=False)
+    assert exc_info.value is error
+    assert writer.closed is False and conn._writer is writer
+    assert await mgr.discover_master("mymaster") == ("192.0.2.1", 16380)
 
-    conn = object.__new__(ResilientSentinelConnection)
-    conn.connection_pool = _Pool()
-    conn.host = "10.0.0.1"
-    conn.port = 16380
 
-    async def _fail(*_args, **_kwargs):
-        raise ResponseError(
-            "UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)"
+@pytest.mark.asyncio
+async def test_live_sentinel_failover_unblocks_xreadgroup_without_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocked XREADGROUP survives a live Valkey Sentinel FAILOVER with 0 surfaced errors."""
+    raw_sentinels = os.environ.get("VALKEY_SENTINEL_TEST_ENDPOINTS", "").strip()
+    master_name = os.environ.get("VALKEY_SENTINEL_TEST_MASTER", "").strip()
+    if not raw_sentinels or not master_name:
+        if os.environ.get("CI") == "true":
+            pytest.fail("VALKEY_SENTINEL_TEST_ENDPOINTS and VALKEY_SENTINEL_TEST_MASTER must be set in CI")
+        pytest.skip("VALKEY_SENTINEL_TEST_ENDPOINTS/VALKEY_SENTINEL_TEST_MASTER not configured")
+
+    for key in ("REDIS_SENTINEL_USERNAME", "REDIS_SENTINEL_PASSWORD", "REDIS_USERNAME", "REDIS_PASSWORD", "REDIS_DB"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("REDIS_SENTINELS", raw_sentinels)
+    monkeypatch.setenv("REDIS_SENTINEL_MASTER", master_name)
+
+    s_host, s_port = parse_sentinel_endpoints(raw_sentinels)[0]
+    suffix = uuid4().hex[:10]
+    stream = f"crawl4ai-failover-test-{suffix}"
+    group = f"grp-{suffix}"
+    consumer = f"c-{suffix}"
+    task_id = f"task-{suffix}"
+
+    client = resilient_redis_from_config(
+        {"redis": {"db": 0, "ssl": False}},
+        decode_responses=True,
+        client_name=stream,
+    )
+    sentinel_peer = aioredis.Redis(host=s_host, port=s_port, decode_responses=True)
+    old_ctrl: aioredis.Redis | None = None
+    new_ctrl: aioredis.Redis | None = None
+    read_task: asyncio.Task[object] | None = None
+    try:
+        pool = client.connection_pool
+        old_master = await pool.get_master_address()
+        await client.xgroup_create(stream, group, id="0", mkstream=True)
+        assert await client.execute_command("WAIT", 1, 2000) == 1
+
+        old_ctrl = aioredis.Redis(host=old_master[0], port=old_master[1], decode_responses=True)
+        read_task = asyncio.create_task(
+            client.xreadgroup(group, consumer, {stream: ">"}, count=1, block=10000)
         )
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            clients = await old_ctrl.client_list()
+            if any(c.get("name") == stream and "b" in c.get("flags", "") for c in clients):
+                break
+            await asyncio.sleep(0.05)
+        else:
+            pytest.fail("XREADGROUP client did not enter blocked state before failover")
 
-    async def _disc():
-        disconnected.append(True)
+        await sentinel_peer.execute_command("SENTINEL", "FAILOVER", master_name)
+        new_master: tuple[str, int] | None = None
+        switch_deadline = time.monotonic() + 15.0
+        while time.monotonic() < switch_deadline:
+            reply = await sentinel_peer.execute_command("SENTINEL", "GET-MASTER-ADDR-BY-NAME", master_name)
+            candidate = (str(reply[0]), int(reply[1]))
+            if candidate != old_master:
+                probe = aioredis.Redis(host=candidate[0], port=candidate[1], decode_responses=True)
+                try:
+                    if (await probe.role())[0] == "master":
+                        new_master = candidate
+                        new_ctrl = probe
+                        break
+                except aioredis.RedisError:
+                    pass
+                await probe.aclose()
+            await asyncio.sleep(0.1)
+        assert new_master is not None and new_ctrl is not None, "Sentinel did not promote a new master"
 
-    monkeypatch.setattr(AbstractConnection, "read_response", _fail)
-    monkeypatch.setattr(conn, "disconnect", _disc)
-
-    from redis import asyncio as aioredis
-    with pytest.raises(aioredis.ConnectionError, match="demotion"):
-        await conn.read_response()
-
-    assert rejected == [("10.0.0.1", 16380)]
-    assert disconnected == [True]
+        entry_id = await new_ctrl.xadd(stream, {"task_id": task_id})
+        result = await asyncio.wait_for(read_task, timeout=15.0)
+        assert result == [[stream, [(entry_id, {"task_id": task_id})]]]
+        assert pool.master_address == new_master
+        assert old_master in pool.sentinel_manager._active_rejected_masters(time.monotonic())
+        assert await client.xack(stream, group, entry_id) == 1
+    finally:
+        if read_task is not None and not read_task.done():
+            read_task.cancel()
+            await asyncio.gather(read_task, return_exceptions=True)
+        if new_ctrl is not None:
+            try:
+                await new_ctrl.delete(stream)
+            except aioredis.RedisError:
+                pass
+            await new_ctrl.aclose()
+        if old_ctrl is not None:
+            await old_ctrl.aclose()
+        await sentinel_peer.aclose()
+        await client.aclose()

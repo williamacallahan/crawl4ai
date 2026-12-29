@@ -50,6 +50,46 @@ jobs:
           test "$(docker inspect -f '{{.State.Health.Status}}' ci-redis)" = healthy
           echo "REDIS_HOST_PORT=$(docker port ci-redis 6379/tcp | head -n1 | sed 's/.*://')" >> "$GITHUB_ENV"
 
+      # Isolated Valkey 9.2.2 + Sentinel pair for live failover reconnect tests;
+      # REDIS_URL stays standalone so unrelated Redis tests remain unaffected.
+      - name: Start Valkey Sentinel pair
+        run: |
+          mkdir -p "$RUNNER_TEMP/valkey-sentinel"
+          chmod 0777 "$RUNNER_TEMP/valkey-sentinel"
+          printf '%s\n' \
+            'port 26380' \
+            'bind 127.0.0.1' \
+            'sentinel monitor crawl4ai-ci 127.0.0.1 16380 1' \
+            'sentinel down-after-milliseconds crawl4ai-ci 1000' \
+            'sentinel failover-timeout crawl4ai-ci 5000' \
+            'sentinel parallel-syncs crawl4ai-ci 1' \
+            > "$RUNNER_TEMP/valkey-sentinel/sentinel.conf"
+          chmod 0666 "$RUNNER_TEMP/valkey-sentinel/sentinel.conf"
+          docker run -d --name ci-valkey-a --network host \
+            docker.io/valkey/valkey:9.2.2-alpine \
+            valkey-server --port 16380 --bind 127.0.0.1 --save "" --appendonly no
+          docker run -d --name ci-valkey-b --network host \
+            docker.io/valkey/valkey:9.2.2-alpine \
+            valkey-server --port 16381 --bind 127.0.0.1 --replicaof 127.0.0.1 16380 --save "" --appendonly no
+          docker run -d --name ci-valkey-sentinel --network host \
+            -v "$RUNNER_TEMP/valkey-sentinel:/etc/valkey" \
+            docker.io/valkey/valkey:9.2.2-alpine \
+            valkey-sentinel /etc/valkey/sentinel.conf
+          for _ in $(seq 30); do
+            if docker exec ci-valkey-a valkey-cli -h 127.0.0.1 -p 16380 ping 2>/dev/null | grep -q PONG \
+              && docker exec ci-valkey-b valkey-cli -h 127.0.0.1 -p 16381 ping 2>/dev/null | grep -q PONG \
+              && docker exec ci-valkey-a valkey-cli -h 127.0.0.1 -p 16380 info replication 2>/dev/null | grep -q 'connected_slaves:1' \
+              && docker exec ci-valkey-sentinel valkey-cli -h 127.0.0.1 -p 26380 sentinel ckquorum crawl4ai-ci 2>/dev/null | grep -q '^OK' \
+              && docker exec ci-valkey-sentinel valkey-cli -h 127.0.0.1 -p 26380 sentinel master crawl4ai-ci 2>/dev/null | grep -A1 '^num-slaves$' | tail -n1 | grep -qx '1'; then
+              echo "VALKEY_SENTINEL_TEST_ENDPOINTS=127.0.0.1:26380" >> "$GITHUB_ENV"
+              echo "VALKEY_SENTINEL_TEST_MASTER=crawl4ai-ci" >> "$GITHUB_ENV"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Valkey Sentinel pair failed to reach ready quorum" >&2
+          exit 1
+
       - name: Install uv
         uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78
         with:
@@ -64,6 +104,8 @@ jobs:
       - name: Unit gate
         env:
           REDIS_URL: redis://127.0.0.1:${{ env.REDIS_HOST_PORT }}/0
+          VALKEY_SENTINEL_TEST_ENDPOINTS: ${{ env.VALKEY_SENTINEL_TEST_ENDPOINTS }}
+          VALKEY_SENTINEL_TEST_MASTER: ${{ env.VALKEY_SENTINEL_TEST_MASTER }}
         run: |
           # Directory discovery, not a file list: a test added by a PR runs
           # here automatically (issue #72). --ignore is the explicit opt-out
@@ -114,6 +156,16 @@ jobs:
         run: |
           if [ "${{ job.status }}" != success ]; then docker logs ci-redis || true; fi
           docker rm --force ci-redis
+
+      - name: Stop Valkey Sentinel pair
+        if: always()
+        run: |
+          if [ "${{ job.status }}" != success ]; then
+            for c in ci-valkey-a ci-valkey-b ci-valkey-sentinel; do
+              docker logs "$c" || true
+            done
+          fi
+          docker rm --force ci-valkey-a ci-valkey-b ci-valkey-sentinel || true
 
   # Each architecture builds on a runner of that architecture. QEMU emulation is
   # NOT viable here: the Dockerfile launches Chromium as a build-time smoke test

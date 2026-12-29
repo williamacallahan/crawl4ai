@@ -228,8 +228,21 @@ _SENTINEL_DISCOVERY_ERRORS = (
 )
 
 
+_DEMOTION_UNBLOCKED_PREFIX = "force unblock from blocking operation, instance state changed"
+
+
+def _is_demotion_reply(exc: ResponseError) -> bool:
+    if isinstance(exc, ReadOnlyError):
+        return True
+    # BaseParser.parse_error strips the error code into status_code when registered.
+    message = str(exc)
+    if exc.status_code == "UNBLOCKED":
+        return message.startswith(_DEMOTION_UNBLOCKED_PREFIX)
+    return message.startswith(f"UNBLOCKED {_DEMOTION_UNBLOCKED_PREFIX}")
+
+
 class _ResilientSentinelConnectionMixin(_ResilientConnectionMixin):
-    """Mark rejected masters on ReadOnlyError/BusyLoadingError and disconnect."""
+    """Mark rejected masters on demotion replies or BusyLoadingError and disconnect."""
 
     def _mark_master_rejected(self) -> None:
         marker = getattr(self.connection_pool.sentinel_manager, "mark_master_rejected", None)
@@ -241,13 +254,15 @@ class _ResilientSentinelConnectionMixin(_ResilientConnectionMixin):
         *, disconnect_on_error: bool = True, push_request: bool | None = False,
     ) -> Any:
         try:
-            # Skip SentinelManagedConnection.read_response to catch ReadOnlyError directly.
+            # Skip SentinelManagedConnection.read_response to catch demotion replies directly.
             return await super(SentinelManagedConnection, self).read_response(
                 disable_decoding=disable_decoding, timeout=timeout,
                 disconnect_on_error=disconnect_on_error, push_request=push_request,
             )
-        except ReadOnlyError as exc:
-            if self.connection_pool.is_master:
+        except ResponseError as exc:
+            # Valkey aborts blocked commands on master->replica demotion with UNBLOCKED
+            # (and close_after_reply=1); redis-py 8.0.1 raises generic ResponseError.
+            if self.connection_pool.is_master and _is_demotion_reply(exc):
                 self._mark_master_rejected()
                 await self.disconnect()
                 raise aioredis.ConnectionError("The previous master is now a slave") from exc
@@ -256,14 +271,6 @@ class _ResilientSentinelConnectionMixin(_ResilientConnectionMixin):
             if self.connection_pool.is_master:
                 self._mark_master_rejected()
                 await self.disconnect()
-            raise
-        except ResponseError as exc:
-            if self.connection_pool.is_master and str(exc).startswith("UNBLOCKED"):
-                self._mark_master_rejected()
-                await self.disconnect()
-                raise aioredis.ConnectionError(
-                    "The previous master unblocked a blocking command during demotion"
-                ) from exc
             raise
 
     async def send_packed_command(self, command: Any, check_health: bool = True) -> None:
