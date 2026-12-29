@@ -975,19 +975,16 @@ async def get_markdown(
     if not body.include_capture:
         capture.pop("html", None)
         capture.pop("raw_markdown", None)
-    payload = {
-        "url": body.url,
-        **capture,
-        "filter": body.f,
-        "query": body.q,
-        "cache": body.c,
-        "markdown": markdown,
-        "success": True,
-    }
-    if result.metadata and "pdf_type" in result.metadata:
-        payload["metadata"] = result.metadata
     response = JSONResponse(
-        payload,
+        {
+            "url": body.url,
+            **capture,
+            "filter": body.f,
+            "query": body.q,
+            "cache": body.c,
+            "markdown": markdown,
+            "success": True,
+        },
         headers=headers or None,
     )
     return response

@@ -1,5 +1,4 @@
 import asyncio
-import base64
 import json
 import logging
 import sys
@@ -9,10 +8,9 @@ from contextlib import aclosing, asynccontextmanager, suppress
 from datetime import datetime
 from functools import partial
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, cast
-from urllib.parse import unquote, urljoin, urlparse
+from urllib.parse import unquote
 from uuid import uuid4
 
-import aiohttp
 import psutil
 from crawl_job_queue import (
     CrawlJobPayloadRejected,
@@ -20,14 +18,7 @@ from crawl_job_queue import (
     CrawlJobQueue,
     CrawlJobQueueFull,
 )
-from egress_broker import (
-    ALLOW_INSECURE_TLS,
-    DESTINATION_REFUSED,
-    EgressBlocked,
-    TargetResolutionUnavailable,
-    get_egress_proxy,
-    resolve_and_pin_async,
-)
+from egress_broker import DESTINATION_REFUSED, TargetResolutionUnavailable
 from fastapi import HTTPException, Request, status
 from fastapi.background import BackgroundTasks
 from fastapi.responses import JSONResponse
@@ -80,21 +71,8 @@ from crawl4ai.content_filter_strategy import (
 )
 from crawl4ai.content_scraping_strategy import LXMLWebScrapingStrategy
 from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
-from crawl4ai.models import CrawlResult, CrawlResultContainer, MarkdownGenerationResult
-from crawl4ai.processors.pdf.processor import (
-    DEFAULT_MAX_PDF_BYTES,
-    DEFAULT_MAX_PDF_PAGES,
-    filter_pdf_markdown,
-    has_pdf_inspector,
-    run_pdf_inspector_isolated,
-)
 from crawl4ai.table_extraction import NoTableExtraction
-from archive_budget import (
-    ArchiveBudgetSpent,
-    PinnedResolver as _PinnedResolver,
-    fetch as archive_fetch,
-    is_archive_url,
-)
+from crawl4ai.models import CrawlResult, CrawlResultContainer
 from crawl4ai.prompts import PROMPT_FILTER_CONTENT
 from crawl4ai.utils import (
     aperform_completion_with_backoff,
@@ -1095,399 +1073,6 @@ async def process_llm_extraction(
     finally:
         await _stop_llm_heartbeat(heartbeat)
 
-_PDF_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
-_PDF_MAX_REDIRECTS = 5
-_PDF_CHUNK_BYTES = 65536
-_PDF_MAGIC = b"%PDF-"
-
-
-def _looks_like_pdf_url(url: str) -> bool:
-    parsed = urlparse(str(url))
-    if (parsed.scheme or "").lower() not in ("http", "https"):
-        return False
-    path = (parsed.path or "").lower()
-    return path.endswith(".pdf") or "/pdf/" in path
-
-
-def _is_pdf_payload(content_type: str, head: bytes) -> bool:
-    mime = (content_type or "").split(";", 1)[0].strip().lower()
-    return mime == "application/pdf" or _PDF_MAGIC in head[:1024]
-
-
-def _pdf_limits(config: dict) -> tuple[int, int]:
-    configured_bytes = int(config.get("limits", {}).get("max_body_bytes", 0) or 0)
-    max_bytes = min(configured_bytes, DEFAULT_MAX_PDF_BYTES) if configured_bytes > 0 else DEFAULT_MAX_PDF_BYTES
-    configured_pages = int(
-        config.get("crawler", {}).get("base_config", {}).get("max_pdf_pages", DEFAULT_MAX_PDF_PAGES)
-        or DEFAULT_MAX_PDF_PAGES
-    )
-    return max_bytes, configured_pages
-
-
-def _remaining_timeout(
-    timeout_seconds: Optional[float],
-    deadline: Optional[float],
-    *,
-    default: float = 60.0,
-) -> float:
-    budget = default if timeout_seconds is None else float(timeout_seconds)
-    if deadline is not None:
-        remaining = deadline - asyncio.get_running_loop().time()
-        if remaining <= 0:
-            raise asyncio.TimeoutError("PDF request exceeded deadline")
-        budget = min(budget, remaining)
-    if budget <= 0:
-        raise asyncio.TimeoutError("PDF request exceeded timeout")
-    return budget
-
-
-def _config_supports_pdf_fast_path(cfg: Any) -> bool:
-    """Return False when a CrawlerRunConfig asks for browser-only behavior."""
-    from crawl4ai.extraction_strategy import NoExtractionStrategy
-
-    if getattr(cfg, "screenshot", False) or getattr(cfg, "pdf", False):
-        return False
-    if getattr(cfg, "capture_mhtml", False):
-        return False
-    if getattr(cfg, "capture_network_requests", False) or getattr(cfg, "capture_console_messages", False):
-        return False
-    extraction = getattr(cfg, "extraction_strategy", None)
-    if extraction is not None and not isinstance(extraction, NoExtractionStrategy):
-        return False
-    if getattr(cfg, "js_code", None) or getattr(cfg, "js_code_before_wait", None) or getattr(cfg, "c4a_script", None):
-        return False
-    if getattr(cfg, "wait_for", None) or getattr(cfg, "wait_for_images", False):
-        return False
-    if getattr(cfg, "css_selector", None) or getattr(cfg, "target_elements", None):
-        return False
-    if getattr(cfg, "deep_crawl_strategy", None) is not None:
-        return False
-    if getattr(cfg, "virtual_scroll_config", None) is not None:
-        return False
-    if getattr(cfg, "process_in_browser", False):
-        return False
-    if (getattr(cfg, "method", "GET") or "GET").upper() != "GET":
-        return False
-    if getattr(cfg, "cache_mode", None) == CacheMode.READ_ONLY:
-        return False
-    if getattr(cfg, "check_robots_txt", False):
-        return False
-    if getattr(cfg, "screenshot_quotes", None):
-        return False
-    md_gen = getattr(cfg, "markdown_generator", None)
-    if md_gen is not None and getattr(md_gen, "content_filter", None) is not None:
-        return False
-    return True
-
-
-def _filter_pdf_markdown(
-    raw_markdown: str,
-    filter_type: FilterType,
-    query: Optional[str],
-) -> str:
-    """Apply the requested /md content filter to extracted PDF Markdown."""
-    return filter_pdf_markdown(raw_markdown, filter_type.value, query)
-
-
-def _build_pdf_crawl_result(
-    *,
-    initial_url: str,
-    final_url: str,
-    initial_status: Optional[int],
-    final_status: int,
-    response_headers: dict,
-    extracted: dict,
-    include_html: bool = True,
-) -> CrawlResult:
-    markdown = extracted["markdown"]
-    fit_markdown = extracted.get("fit_markdown", markdown)
-    cleaned_html = (
-        "<html><body>"
-        + "".join(
-            f'<div class="pdf-page" data-page="{page.page_number}">{page.html}</div>'
-            for page in extracted["pages"]
-        )
-        + "</body></html>"
-        if include_html
-        else ""
-    )
-    return CrawlResult(
-        url=initial_url,
-        html="",
-        cleaned_html=cleaned_html,
-        success=True,
-        status_code=initial_status,
-        redirected_url=final_url,
-        redirected_status_code=final_status,
-        response_headers=response_headers,
-        metadata=extracted["metadata"],
-        markdown=MarkdownGenerationResult(
-            raw_markdown=markdown,
-            markdown_with_citations=markdown,
-            references_markdown="",
-            fit_markdown=fit_markdown,
-        ),
-    )
-
-
-async def _fetch_archive_pdf_or_html(
-    redis,
-    config: dict,
-    url: str,
-    *,
-    max_bytes: int,
-    max_pages: int,
-    deadline: Optional[float],
-    remaining_hops: int,
-    timeout_seconds: Optional[float],
-    include_html: bool,
-    filter_mode: Optional[str] = None,
-    filter_query: Optional[str] = None,
-) -> tuple[Optional[CrawlResult], Optional[dict]]:
-    archive_hops = int(config.get("archive", {}).get("max_redirect_hops", remaining_hops))
-    effective_hops = min(remaining_hops, archive_hops)
-    effective_timeout = _remaining_timeout(timeout_seconds, deadline, default=60.0)
-    fetched = await archive_fetch(
-        redis,
-        config,
-        url,
-        binary=True,
-        include_headers=True,
-        max_body_bytes=max_bytes,
-        max_redirect_hops=effective_hops,
-        overflow_status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-        timeout_seconds=effective_timeout,
-        enforce_egress=True,
-    )
-    raw_bytes = base64.b64decode(fetched["bodyBase64"])
-    content_type = fetched.get("contentType") or ""
-    final_status = int(fetched["status"])
-    initial_status = fetched.get("initialStatus")
-    response_headers = fetched.get("responseHeaders") or {}
-    if _is_pdf_payload(content_type, raw_bytes):
-        if not (200 <= final_status < 300):
-            return (
-                CrawlResult(
-                    url=url,
-                    html="",
-                    success=False,
-                    status_code=initial_status,
-                    redirected_url=fetched["url"],
-                    redirected_status_code=final_status,
-                    response_headers=response_headers,
-                    error_message=f"HTTP {final_status}",
-                ),
-                None,
-            )
-        if len(raw_bytes) > max_bytes:
-            raise HTTPException(
-                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                detail=f"PDF exceeds max_body_bytes ({max_bytes} bytes)",
-            )
-        extract_timeout = _remaining_timeout(None, deadline, default=60.0)
-        extracted = await run_pdf_inspector_isolated(
-            raw_bytes,
-            max_pdf_bytes=max_bytes,
-            max_pdf_pages=max_pages,
-            include_html=include_html,
-            include_pages=include_html,
-            filter_mode=filter_mode,
-            filter_query=filter_query,
-            timeout_s=extract_timeout,
-        )
-        return (
-            _build_pdf_crawl_result(
-                initial_url=url,
-                final_url=fetched["url"],
-                initial_status=initial_status,
-                final_status=final_status,
-                response_headers=response_headers,
-                extracted=extracted,
-                include_html=include_html,
-            ),
-            None,
-        )
-    if final_status < 200 or final_status >= 400:
-        return (
-            CrawlResult(
-                url=url,
-                html="",
-                success=False,
-                status_code=initial_status,
-                redirected_url=fetched["url"],
-                redirected_status_code=final_status,
-                response_headers=response_headers,
-                error_message=f"HTTP {final_status}",
-            ),
-            None,
-        )
-    return (
-        None,
-        {
-            "url": fetched["url"],
-            "status": final_status,
-            "initialStatus": initial_status,
-            "contentType": content_type,
-            "responseHeaders": response_headers,
-            "body": raw_bytes.decode("utf-8", errors="replace"),
-        },
-    )
-
-
-async def _try_fetch_pdf_result(
-    redis,
-    config: dict,
-    url: str,
-    *,
-    deadline: Optional[float] = None,
-    timeout_seconds: Optional[float] = None,
-    include_html: bool = True,
-    filter_mode: Optional[str] = None,
-    filter_query: Optional[str] = None,
-    max_redirects: int = _PDF_MAX_REDIRECTS,
-) -> tuple[Optional[CrawlResult], Optional[dict]]:
-    """Pre-browser PDF fast-path with SSRF pinning, redirects, caps, and archive budget."""
-    if not has_pdf_inspector() or not _looks_like_pdf_url(url):
-        return None, None
-    max_bytes, max_pages = _pdf_limits(config)
-    if is_archive_url(url):
-        return await _fetch_archive_pdf_or_html(
-            redis,
-            config,
-            url,
-            max_bytes=max_bytes,
-            max_pages=max_pages,
-            deadline=deadline,
-            remaining_hops=max_redirects,
-            timeout_seconds=timeout_seconds,
-            include_html=include_html,
-            filter_mode=filter_mode,
-            filter_query=filter_query,
-        )
-
-    current = url
-    initial_status: Optional[int] = None
-    proxy_url = get_egress_proxy()
-    total_timeout = _remaining_timeout(timeout_seconds, deadline, default=60.0)
-    client_timeout = aiohttp.ClientTimeout(connect=min(10.0, total_timeout), total=total_timeout)
-    ssl_opt = False if ALLOW_INSECURE_TLS else None
-
-    for hop in range(max_redirects + 1):
-        remaining_hops = max_redirects - hop
-        await asyncio.to_thread(validate_url_destination, current)
-        if is_archive_url(current):
-            return await _fetch_archive_pdf_or_html(
-                redis,
-                config,
-                current,
-                max_bytes=max_bytes,
-                max_pages=max_pages,
-                deadline=deadline,
-                remaining_hops=remaining_hops,
-                timeout_seconds=timeout_seconds,
-                include_html=include_html,
-                filter_mode=filter_mode,
-                filter_query=filter_query,
-            )
-        if proxy_url:
-            connector = aiohttp.TCPConnector(ssl=ssl_opt)
-            request_kwargs: dict[str, Any] = {"proxy": proxy_url}
-        else:
-            target = await resolve_and_pin_async(current)
-            connector = aiohttp.TCPConnector(
-                resolver=_PinnedResolver(target.host, target.port, target.ip),
-                ssl=ssl_opt,
-            )
-            request_kwargs = {}
-        try:
-            async with aiohttp.ClientSession(connector=connector, timeout=client_timeout) as session:
-                async with session.get(current, allow_redirects=False, **request_kwargs) as response:
-                    if initial_status is None:
-                        initial_status = response.status
-                    location = response.headers.get("location")
-                    if response.status in _PDF_REDIRECT_STATUSES and location:
-                        if remaining_hops <= 0:
-                            raise HTTPException(
-                                status_code=status.HTTP_502_BAD_GATEWAY,
-                                detail="Too many redirects downloading PDF",
-                            )
-                        current = urljoin(current, location)
-                        continue
-                    if response.status >= 400:
-                        return None, None
-                    content_type = response.headers.get("content-type") or ""
-                    mime = content_type.split(";", 1)[0].strip().lower()
-                    content_length = response.headers.get("content-length")
-                    if mime == "application/pdf" and max_bytes > 0 and content_length:
-                        try:
-                            declared = int(content_length)
-                        except ValueError:
-                            declared = -1
-                        if declared > max_bytes:
-                            raise HTTPException(
-                                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                                detail=f"PDF exceeds max_body_bytes ({max_bytes} bytes)",
-                            )
-                    chunks: list[bytes] = []
-                    total = 0
-                    decided = False
-                    async for chunk in response.content.iter_chunked(_PDF_CHUNK_BYTES):
-                        chunks.append(chunk)
-                        total += len(chunk)
-                        if not decided and total >= 1024:
-                            head = b"".join(chunks)
-                            if not _is_pdf_payload(content_type, head):
-                                return None, None
-                            decided = True
-                        if total > max_bytes:
-                            if not decided and not _is_pdf_payload(content_type, b"".join(chunks)):
-                                return None, None
-                            raise HTTPException(
-                                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
-                                detail=f"PDF exceeds max_body_bytes ({max_bytes} bytes)",
-                            )
-                    raw_bytes = b"".join(chunks)
-                    if not decided and not _is_pdf_payload(content_type, raw_bytes):
-                        return None, None
-                    final_status = response.status
-                    response_headers = dict(response.headers)
-                    break
-        except (HTTPException, DestinationRefusedError, EgressBlocked, TargetResolutionUnavailable, ArchiveBudgetSpent):
-            raise
-        except asyncio.TimeoutError:
-            if timeout_seconds is not None:
-                raise
-            return None, None
-        except (aiohttp.ClientError, OSError):
-            return None, None
-    else:
-        return None, None
-
-    extract_timeout = _remaining_timeout(None, deadline, default=60.0)
-    extracted = await run_pdf_inspector_isolated(
-        raw_bytes,
-        max_pdf_bytes=max_bytes,
-        max_pdf_pages=max_pages,
-        include_html=include_html,
-        include_pages=include_html,
-        filter_mode=filter_mode,
-        filter_query=filter_query,
-        timeout_s=extract_timeout,
-    )
-    return (
-        _build_pdf_crawl_result(
-            initial_url=url,
-            final_url=current,
-            initial_status=initial_status,
-            final_status=final_status,
-            response_headers=response_headers,
-            extracted=extracted,
-            include_html=include_html,
-        ),
-        None,
-    )
-
-
 async def handle_markdown_request(
     redis,
     url: str,
@@ -1523,115 +1108,57 @@ async def handle_markdown_request(
             decoded_url = 'https://' + decoded_url
         await asyncio.to_thread(validate_url_destination, decoded_url)
 
+        if filter_type in {FilterType.RAW, FilterType.LLM}:
+            md_generator = DefaultMarkdownGenerator()
+        else:
+            content_filter = {
+                FilterType.FIT: PruningContentFilter(),
+                FilterType.BM25: BM25ContentFilter(user_query=query or ""),
+            }[filter_type]
+            md_generator = DefaultMarkdownGenerator(content_filter=content_filter)
+
+        cache_mode = CacheMode.ENABLED if cache == "1" else CacheMode.WRITE_ONLY
+
         from utils import load_config as _load_config
         _cfg = config or _load_config()
-        cache_mode = CacheMode.ENABLED if cache == "1" else CacheMode.WRITE_ONLY
-        # Check cache before probing/fetching PDFs so cache hits skip download and parse.
-        cached_hit = False
-        if cache_mode == CacheMode.ENABLED and not decoded_url.startswith(("raw:", "raw://")):
-            from crawl4ai.async_webcrawler import async_db_manager
-
-            cached = await async_db_manager.aget_cached_url(decoded_url)
-            if (
-                cached is not None
-                and cached.success
-                and cached.get_markdown_generation_result() is not None
-            ):
-                if filter_type == FilterType.RAW:
-                    return cached.markdown.raw_markdown, cached
-                if filter_type in {FilterType.FIT, FilterType.BM25}:
-                    cached_fit = cached.markdown.fit_markdown
-                    if cached_fit:
-                        return cached_fit, cached
-                    selected_md = await asyncio.to_thread(
-                        _filter_pdf_markdown, cached.markdown.raw_markdown, filter_type, query
-                    )
-                    return selected_md, cached
-                result = cached
-                cached_hit = True
-
-        # Keep the request wall-clock deadline untouched for PDF fast-path,
-        # archive prefetch, pool admission, and teardown; `_crawl_web` enforces
-        # `page_timeout` + `page_termination_timeout` inside `_crawler_arun`.
+        browser_cfg = BrowserConfig(
+            extra_args=get_browser_extra_args(_cfg),
+            **_cfg["crawler"]["browser"].get("kwargs", {}),
+        )
+        from egress_broker import enforce_egress
+        enforce_egress(browser_cfg)
+        crawler_kwargs = {
+            "markdown_generator": md_generator,
+            "scraping_strategy": LXMLWebScrapingStrategy(),
+            # Safe across shared SQLite cache rows: arun pops media["tables"]
+            # before acache_url runs, and crawled_data has no tables column.
+            "table_extraction": NoTableExtraction(),
+            "cache_mode": cache_mode,
+        }
+        if page_timeout_ms is not None:
+            crawler_kwargs["page_timeout"] = page_timeout_ms
+        crawler_config = server_crawler_config(_cfg, **crawler_kwargs)
+        # Fetch archive URLs through the node budget before taking a pooled
+        # browser: the crawl runs on the raw body, so no browser touches
+        # archive.org. A spent budget raises ArchiveBudgetSpent (429) here.
+        # Keep the request wall-clock deadline untouched for archive prefetch,
+        # pool admission, and teardown; `_crawl_web` enforces `page_timeout`
+        # + `page_termination_timeout` inside `_crawler_arun`.
         seconds = wall_clock_seconds(_cfg)
         deadline = asyncio.get_running_loop().time() + seconds if seconds > 0 else None
-        pdf_result: Optional[CrawlResult] = None
-        archive_entry: Optional[dict] = None
-        pdf_from_fast_path = False
-        if not cached_hit and has_pdf_inspector() and _looks_like_pdf_url(decoded_url):
-            pdf_result, archive_entry = await _await_before_deadline(
-                _try_fetch_pdf_result(
-                    redis,
-                    _cfg,
-                    decoded_url,
-                    deadline=deadline,
-                    timeout_seconds=(page_timeout_ms / 1000.0 if page_timeout_ms is not None else None),
-                    include_html=(filter_type == FilterType.LLM),
-                    filter_mode=filter_type.value,
-                    filter_query=query,
-                ),
-                deadline,
-            )
-        if cached_hit:
-            pass
-        elif pdf_result is not None:
-            result = pdf_result
-            pdf_from_fast_path = True
-        else:
-            if filter_type in {FilterType.RAW, FilterType.LLM}:
-                md_generator = DefaultMarkdownGenerator()
-            else:
-                content_filter = {
-                    FilterType.FIT: PruningContentFilter(),
-                    FilterType.BM25: BM25ContentFilter(user_query=query or ""),
-                }[filter_type]
-                md_generator = DefaultMarkdownGenerator(content_filter=content_filter)
-
-            browser_cfg = BrowserConfig(
-                extra_args=get_browser_extra_args(_cfg),
-                **_cfg["crawler"]["browser"].get("kwargs", {}),
-            )
-            from egress_broker import enforce_egress
-            enforce_egress(browser_cfg)
-            crawler_kwargs = {
-                "markdown_generator": md_generator,
-                "scraping_strategy": LXMLWebScrapingStrategy(),
-                # Safe across shared SQLite cache rows: arun pops media["tables"]
-                # before acache_url runs, and crawled_data has no tables column.
-                "table_extraction": NoTableExtraction(),
-                "cache_mode": cache_mode,
-            }
-            if page_timeout_ms is not None:
-                crawler_kwargs["page_timeout"] = page_timeout_ms
-            crawler_config = server_crawler_config(_cfg, **crawler_kwargs)
-            # Fetch archive URLs through the node budget before taking a pooled
-            # browser: the crawl runs on the raw body, so no browser touches
-            # archive.org. A spent budget raises ArchiveBudgetSpent (429) here.
-            responses = (
-                {decoded_url: archive_entry}
-                if archive_entry is not None
-                else await _await_before_deadline(
-                    prefetch_archive(redis, _cfg, [decoded_url]), deadline
-                )
-            )
-            crawler = await _await_before_deadline(acquire_crawler(browser_cfg, responses), deadline)
-            result = await _await_before_deadline(_crawler_arun(
-                crawler,
-                url=decoded_url,
-                config=crawler_config,
-                include_schema_html=False,
-                truncate_html=(oversize_policy or _cfg["crawler"]["base_config"].get("oversize_policy")) == "truncate",
-            ), deadline)
+        responses = await _await_before_deadline(
+            prefetch_archive(redis, _cfg, [decoded_url]), deadline
+        )
+        crawler = await _await_before_deadline(acquire_crawler(browser_cfg, responses), deadline)
+        result = await _await_before_deadline(_crawler_arun(
+            crawler,
+            url=decoded_url,
+            config=crawler_config,
+            include_schema_html=False,
+            truncate_html=(oversize_policy or _cfg["crawler"]["base_config"].get("oversize_policy")) == "truncate",
+        ), deadline)
 
         _raise_for_crawl_failure(result, url=decoded_url, correlate_error=True)
-
-        if pdf_from_fast_path and cache_mode == CacheMode.ENABLED and result.success:
-            from crawl4ai.async_webcrawler import async_db_manager
-
-            await async_db_manager.acache_url(result)
-
-        if pdf_from_fast_path and filter_type in {FilterType.FIT, FilterType.BM25}:
-            return result.markdown.fit_markdown or "", result
 
         if filter_type == FilterType.LLM:
             prompt = PROMPT_FILTER_CONTENT.replace(
@@ -2251,106 +1778,42 @@ async def handle_crawl_request(
         hooks = build_declarative_hooks(
             hooks_config.get("hooks", []) or []
         ) if hooks_config else {}
+        responses = await _await_before_deadline(
+            prefetch_archive(redis, config, urls), deadline_at
+        )
 
-        pdf_results_by_index: Dict[int, CrawlResult] = {}
-        prefetched_archive: Dict[str, dict] = {}
-        remaining_indices: List[int] = []
-        remaining_urls: List[str] = []
-        for idx, url in enumerate(urls):
-            if isinstance(effective_config, list):
-                matched_cfg = next((c for c in effective_config if c.is_match(url)), None)
-            else:
-                matched_cfg = effective_config
-            can_fast_path = (
-                not hooks
-                and matched_cfg is not None
-                and _config_supports_pdf_fast_path(matched_cfg)
-                and has_pdf_inspector()
-                and _looks_like_pdf_url(url)
-            )
-            if can_fast_path:
-                page_timeout = getattr(matched_cfg, "page_timeout", None)
-                pdf_result, archive_entry = await _await_before_deadline(
-                    _try_fetch_pdf_result(
-                        redis,
-                        config,
-                        url,
-                        deadline=deadline_at,
-                        timeout_seconds=(page_timeout / 1000.0 if page_timeout else None),
-                        include_html=True,
-                    ),
-                    deadline_at,
-                )
-            else:
-                pdf_result, archive_entry = None, None
-            if pdf_result is not None:
-                pdf_results_by_index[idx] = pdf_result
-            else:
-                if archive_entry is not None:
-                    prefetched_archive[url] = archive_entry
-                remaining_indices.append(idx)
-                remaining_urls.append(url)
+        from crawler_pool import get_crawler
 
         hooks_status = {}
-        browser_results: List[Any] = []
-        if remaining_urls:
-            missing_archive_urls = [u for u in remaining_urls if u not in prefetched_archive]
-            responses = dict(prefetched_archive)
-            if missing_archive_urls:
-                responses.update(
-                    await _await_before_deadline(
-                        prefetch_archive(redis, config, missing_archive_urls), deadline_at
-                    )
-                )
-            # Keep the full matcher list intact; never index matcher configs by URL position.
-            remaining_config = effective_config
-
-            from crawler_pool import get_crawler
-
-            if responses:
-                if hooks_config:
-                    hooks_status = {"status": "success", "attached": list(hooks)}
-                browser_results = await _await_before_deadline(collect_results(grouped_results(
-                    remaining_urls, loaded_browser_config, remaining_config, responses, hooks,
-                    lambda: _memory_dispatcher(config),
-                )), deadline_at)
-            else:
-                if hooks_config:
-                    crawler = await _await_before_deadline(
-                        _new_hook_crawler(loaded_browser_config), deadline_at
-                    )
-                    hooks_status = _attach_declarative_hooks(crawler, hooks)
-                    logger.info(f"Hooks attachment status: {hooks_status['status']}")
-                else:
-                    crawler = await _await_before_deadline(
-                        get_crawler(loaded_browser_config), deadline_at
-                    )
-                dispatcher = _memory_dispatcher(config)
-                use_arun_many = isinstance(remaining_config, list) or len(remaining_urls) > 1
-                func = getattr(crawler, "arun_many" if use_arun_many else "arun")
-                partial_func = partial(
-                    func,
-                    remaining_urls if use_arun_many else remaining_urls[0],
-                    config=remaining_config,
-                    dispatcher=dispatcher,
-                )
-                browser_results = await _await_before_deadline(partial_func(), deadline_at)
-
-            # A single arun call returns a container of CrawlResult instances.
-            if isinstance(browser_results, CrawlResultContainer):
-                browser_results = list(browser_results)
-            elif not isinstance(browser_results, list):
-                browser_results = [browser_results]
-
-        if pdf_results_by_index:
-            merged: List[Any] = [None] * len(urls)
-            for idx, pdf_res in pdf_results_by_index.items():
-                merged[idx] = pdf_res
-            for idx, browser_res in zip(remaining_indices, browser_results):
-                merged[idx] = browser_res
-            results = [item for item in merged if item is not None]
+        if responses:
+            if hooks_config:
+                hooks_status = {"status": "success", "attached": list(hooks)}
+            results = await _await_before_deadline(collect_results(grouped_results(
+                urls, loaded_browser_config, effective_config, responses, hooks,
+                lambda: _memory_dispatcher(config),
+            )), deadline_at)
         else:
-            results = browser_results
+            if hooks_config:
+                crawler = await _await_before_deadline(
+                    _new_hook_crawler(loaded_browser_config), deadline_at
+                )
+                hooks_status = _attach_declarative_hooks(crawler, hooks)
+                logger.info(f"Hooks attachment status: {hooks_status['status']}")
+            else:
+                crawler = await _await_before_deadline(
+                    get_crawler(loaded_browser_config), deadline_at
+                )
+            dispatcher = _memory_dispatcher(config)
+            func = getattr(crawler, "arun" if len(urls) == 1 else "arun_many")
+            partial_func = partial(func, urls[0] if len(urls) == 1 else urls,
+                                   config=effective_config, dispatcher=dispatcher)
+            results = await _await_before_deadline(partial_func(), deadline_at)
+        
+        # A single arun call returns a container of CrawlResult instances.
+        if isinstance(results, CrawlResultContainer):
+            results = list(results)
+        elif not isinstance(results, list):
+            results = [results]
 
         end_mem_mb = _get_memory_mb() # <--- Get memory after
         end_time = time.time()

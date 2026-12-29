@@ -10,6 +10,7 @@ constructor value when supplied, falls back to the constructor value when
 ``None``, and does not mutate instance state.
 """
 import pytest
+from bs4 import BeautifulSoup
 
 from crawl4ai.content_filter_strategy import PruningContentFilter
 
@@ -141,3 +142,16 @@ class TestPerCallMinWordThreshold:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_low_scoring_cell_keeps_its_place_and_text():
+    html = (
+        "<table><tr><th>Metric for the full fiscal year</th><th>Net income</th>"
+        "<th>Diluted earnings per share</th></tr><tr><td>Constant currency impact on results</td>"
+        '<td class="nav"><a href="/x">$56</a></td><td>$0.01 for each diluted share</td></tr></table>'
+    )
+    row = BeautifulSoup("".join(PruningContentFilter().filter_content(html)), "lxml").find_all("tr")[-1]
+    assert [cell.get_text() for cell in row.find_all("td")] == [
+        "Constant currency impact on results", "$56", "$0.01 for each diluted share",
+    ]
+    assert row.find("a") is None

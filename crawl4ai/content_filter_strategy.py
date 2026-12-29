@@ -686,7 +686,11 @@ class PruningContentFilter(RelevantContentFilter):
         # to a whitelisted descendant. Keep that path, then continue pruning
         # its non-preserved siblings normally.
         if should_remove and id(node) not in preserved_ancestors:
-            node.decompose()
+            if node.name in ("td", "th"):
+                # A deleted cell shifts every later value under the wrong header.
+                node.string = node.get_text(" ", strip=True)
+            else:
+                node.decompose()
         else:
             children = [child for child in node.children if hasattr(child, "name")]
             for child in children:
