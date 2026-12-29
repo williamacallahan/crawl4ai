@@ -107,6 +107,111 @@ async def _consume_stream(**kwargs):
     assert [result async for result in results] == []
 
 
+@pytest.mark.parametrize("forbidden", [False, True])
+def test_single_crawl_selects_matching_config_and_validates_all(monkeypatch, forbidden):
+    from crawl4ai.models import CrawlResult
+
+    crawler = _RecordingCrawler()
+    _install_recording_crawler(monkeypatch, crawler)
+
+    async def arun(url, *, config, **_kwargs):
+        crawler.arun_calls.append({"url": url, "config": config})
+        return CrawlResult(url=url, html="<p>ok</p>", success=True)
+
+    crawler.arun = arun
+    configs = [
+        {"url_matcher": "*other*", "css_selector": "article"},
+        {"url_matcher": "*site-a*", "css_selector": "main"},
+    ]
+    if forbidden:
+        configs[0]["proxy_config"] = {"server": "http://evil:8080"}
+    async def run():
+        return await api.handle_crawl_request(
+            urls=["https://site-a.example/x"], browser_config={}, crawler_config={},
+            config=_stream_config(), crawler_configs=configs,
+        )
+    if forbidden:
+        with pytest.raises(HTTPException) as exc:
+            asyncio.run(run())
+        assert exc.value.status_code == 400
+        assert not crawler.arun_calls
+    else:
+        result = asyncio.run(run())
+        assert result["results"][0]["success"]
+        assert crawler.arun_calls[0]["config"].css_selector == "main"
+
+
+@pytest.mark.parametrize("forbidden", [False, True])
+def test_single_stream_selects_config_and_validates_all(monkeypatch, forbidden):
+    crawler = _RecordingCrawler()
+    _install_recording_crawler(monkeypatch, crawler)
+    configs = [
+        {"url_matcher": "*other*", "css_selector": "article"},
+        {"url_matcher": "*site-a*", "css_selector": "main"},
+    ]
+    if forbidden:
+        configs[0]["proxy_config"] = {"server": "http://evil:8080"}
+    async def run():
+        await _consume_stream(
+            urls=["https://site-a.example/x"], browser_config={}, crawler_config={},
+            config=_stream_config(), crawler_configs=configs,
+        )
+    if forbidden:
+        with pytest.raises(HTTPException) as error:
+            asyncio.run(run())
+        assert error.value.status_code == 400
+    else:
+        asyncio.run(run())
+        assert crawler.arun_many_calls[0]["config"].css_selector == "main"
+        assert crawler.arun_many_calls[0]["config"].stream
+
+
+def test_single_stream_unmatched_config_is_a_failed_result(monkeypatch):
+    from crawl4ai.models import CrawlResult
+
+    crawler = _RecordingCrawler()
+    _install_recording_crawler(monkeypatch, crawler)
+
+    async def arun_many(*, urls, config, dispatcher):
+        assert dispatcher.select_config(urls[0], config) is None
+        async def generate():
+            yield CrawlResult(url=urls[0], html="", success=False,
+                              error_message=f"No matching configuration found for URL: {urls[0]}")
+        return generate()
+
+    crawler.arun_many = arun_many
+    async def run():
+        _, results, _, _ = await api.handle_stream_crawl_request(
+            urls=["https://site-a.example/x"], browser_config={}, crawler_config={},
+            config=_stream_config(), crawler_configs=[{"url_matcher": "*other*"}],
+        )
+        return [result async for result in results]
+    results = asyncio.run(run())
+    assert not results[0].success
+    assert "No matching configuration" in results[0].error_message
+
+
+def test_single_crawl_unmatched_config_is_a_failed_result(monkeypatch):
+    from crawl4ai.models import CrawlResult
+
+    crawler = _RecordingCrawler()
+    _install_recording_crawler(monkeypatch, crawler)
+
+    async def arun_many(urls, *, config, dispatcher):
+        selected = dispatcher.select_config(urls[0], config)
+        assert selected is None
+        return [CrawlResult(url=urls[0], html="", success=False,
+                            error_message=f"No matching configuration found for URL: {urls[0]}")]
+
+    crawler.arun_many = arun_many
+    result = asyncio.run(api.handle_crawl_request(
+        urls=["https://site-a.example/x"], browser_config={}, crawler_config={},
+        config=_stream_config(), crawler_configs=[{"url_matcher": "*other*"}],
+    ))
+    assert not result["results"][0]["success"]
+    assert not crawler.arun_calls
+
+
 # ─── signature / acceptance ──────────────────────────────────────────────
 
 

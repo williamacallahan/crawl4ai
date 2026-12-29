@@ -80,6 +80,44 @@ def _mock_crawl(monkeypatch, result: CrawlResult, server_module=None):
     return captured
 
 
+@pytest.mark.parametrize("endpoint", ["/crawl", "/crawl/stream"])
+@pytest.mark.parametrize("base_screenshot_only", [False, True])
+def test_screenshot_projection_uses_each_url_config(stock_client, monkeypatch, endpoint, base_screenshot_only):
+    import json
+
+    urls = ["https://image.example/page", "https://content.example/page"]
+    results = [_sample_crawl_result(url) for url in reversed(urls)]
+
+    class Crawler:
+        async def arun_many(self, urls, *, config, **_kwargs):
+            if endpoint.endswith("stream"):
+                async def generate():
+                    for result in results:
+                        yield result
+                return generate()
+            return results
+
+    monkeypatch.setattr(api, "validate_url_destination", lambda _url: None)
+    monkeypatch.setattr(crawler_pool, "get_crawler", AsyncMock(return_value=Crawler()))
+    monkeypatch.setattr(crawler_pool, "release_crawler", AsyncMock())
+    response = stock_client.post(endpoint, headers=_auth_headers(), json={
+        "urls": urls,
+        "crawler_config": {"screenshot": True, "screenshot_only_payload": base_screenshot_only},
+        "crawler_configs": [
+            {"url_matcher": "*image.example*", "screenshot": True, "screenshot_only_payload": True},
+            {"url_matcher": "*content.example*", "screenshot": False},
+        ],
+    })
+    assert response.status_code == 200, response.text
+    items = ([json.loads(line) for line in response.text.splitlines()]
+             if endpoint.endswith("stream") else response.json()["results"])
+    by_url = {item["url"]: item for item in items if "url" in item}
+    assert "html" not in by_url[urls[0]]
+    assert "markdown" not in by_url[urls[0]]
+    assert by_url[urls[1]]["html"] == results[0].html
+    assert by_url[urls[1]]["markdown"]["raw_markdown"] == "# Hello"
+
+
 @pytest.mark.parametrize(
     "payload",
     [

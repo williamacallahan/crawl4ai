@@ -28,6 +28,7 @@ from api import (
     MarkdownFailure,
     PREVIEWS,
     _raise_for_crawl_failure,
+    _load_url_crawler_configs,
     handle_crawl_request,
     handle_llm_qa,
     handle_markdown_request,
@@ -1643,10 +1644,6 @@ async def stream_process(crawl_request: CrawlRequestWithHooks, *, preview: bool 
         )
     except UntrustedConfigError as e:
         raise HTTPException(400, f"Rejected config: {e}")
-    screenshot_only_payload = bool(
-        loaded_stream_cfg.screenshot_only_payload and loaded_stream_cfg.screenshot
-    )
-
     deadline_at = stream_deadline(config) if preview else None
     crawler, gen, hooks_info, request_id = await handle_stream_crawl_request(
         urls=crawl_request.urls,
@@ -1659,6 +1656,10 @@ async def stream_process(crawl_request: CrawlRequestWithHooks, *, preview: bool 
         **({"preview_deadline_at": deadline_at} if preview else {}),
     )
     
+    projection_config = loaded_stream_cfg
+    if effective_crawler_configs and loaded_stream_cfg.deep_crawl_strategy is None:
+        projection_config = _load_url_crawler_configs(effective_crawler_configs, config, stream=True)
+
     # Add hooks info to response headers if available
     headers = {
         "Cache-Control": "no-cache",
@@ -1676,7 +1677,7 @@ async def stream_process(crawl_request: CrawlRequestWithHooks, *, preview: bool 
         gen,
         request_id,
         result_fields=crawl_request.result_fields,
-        screenshot_only_payload=screenshot_only_payload,
+        effective_config=projection_config,
     )
     if preview:
         headers["X-Accel-Buffering"] = "no"

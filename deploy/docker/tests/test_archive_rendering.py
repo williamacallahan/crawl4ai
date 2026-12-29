@@ -84,6 +84,105 @@ async def test_mixed_groups_keep_both_results_and_release_on_close(monkeypatch, 
         assert active == 0
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_binary_archive_does_not_abort_other_urls(monkeypatch, stream):
+    import archive_transport as transport
+    from fastapi import HTTPException
+
+    refused = "https://archive.org/binary"
+    ordinary = "raw:<p>ordinary content</p>"
+
+    async def fetch(_redis, _config, url, **_kwargs):
+        assert url == refused
+        raise HTTPException(status_code=415, detail="Archive response is not text")
+
+    @asynccontextmanager
+    async def owned(browser, responses, hooks):
+        assert not responses
+        crawler = AsyncWebCrawler(config=browser)
+        crawler.ready = True
+        yield crawler
+
+    monkeypatch.setattr(transport, "fetch", fetch)
+    monkeypatch.setattr(transport, "owned_crawler", owned)
+    responses = await transport.prefetch_archive(None, {}, [refused, ordinary])
+    config = CrawlerRunConfig(cache_mode=CacheMode.BYPASS, word_count_threshold=0, stream=stream)
+    results = [result async for result in grouped_results(
+        [refused, ordinary], BrowserConfig(), config, responses, {}, dispatcher,
+    )]
+    by_url = {result.url: result for result in results}
+    assert not by_url[refused].success
+    assert by_url[refused].status_code == 415
+    assert by_url[ordinary].success
+
+
+@pytest.mark.parametrize("endpoint", ["/crawl", "/crawl/stream", "job"])
+def test_binary_archive_isolated_at_request_boundary(monkeypatch, stock_client, server_module, endpoint):
+    import asyncio
+    import json
+    from types import SimpleNamespace
+    import api
+    import archive_transport as transport
+    import egress_broker
+    from auth import create_access_token
+    from crawl_job_worker import CrawlJobWorker
+    from fastapi import HTTPException
+
+    refused = "https://archive.org/binary"
+    ordinary = "raw:<p>ordinary content for the crawler</p>"
+
+    async def fetch(_redis, _config, url, **_kwargs):
+        raise HTTPException(415, "Archive response is not text")
+
+    @asynccontextmanager
+    async def owned(browser, responses, hooks):
+        assert not responses
+        crawler = AsyncWebCrawler(config=browser)
+        crawler.ready = True
+        yield crawler
+
+    monkeypatch.setattr(transport, "fetch", fetch)
+    monkeypatch.setattr(transport, "owned_crawler", owned)
+    monkeypatch.setattr(api, "validate_url_destination", lambda _url: None)
+    monkeypatch.setattr(egress_broker, "enforce_egress", lambda _browser: None)
+    payload = {"urls": [refused, ordinary], "browser_config": {},
+               "crawler_config": {"word_count_threshold": 0, "cache_mode": "bypass"}}
+    if endpoint == "job":
+        worker = CrawlJobWorker(SimpleNamespace(redis=None), server_module.config,
+                                "worker", webhook_service=object())
+        results = asyncio.run(worker._crawl(payload))["results"]
+    else:
+        token = create_access_token({"sub": "test@example.com"})
+        response = stock_client.post(endpoint, json=payload,
+                                     headers={"Authorization": f"Bearer {token}"})
+        assert response.status_code == 200, response.text
+        results = ([json.loads(line) for line in response.text.splitlines()]
+                   if endpoint.endswith("stream") else response.json()["results"])
+    by_url = {result["url"]: result for result in results if "url" in result}
+    assert not by_url[refused]["success"]
+    assert by_url[ordinary]["success"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("urls,status", [
+    (["https://archive.org/binary"], 415),
+    (["https://archive.org/binary", "https://example.com"], 429),
+    (["https://archive.org/binary", "https://example.com"], 503),
+])
+async def test_archive_single_or_retryable_error_still_aborts(monkeypatch, urls, status):
+    import archive_transport as transport
+    from fastapi import HTTPException
+
+    async def fetch(*_args, **_kwargs):
+        raise HTTPException(status_code=status, detail="refused")
+
+    monkeypatch.setattr(transport, "fetch", fetch)
+    with pytest.raises(HTTPException) as error:
+        await transport.prefetch_archive(None, {}, urls)
+    assert error.value.status_code == status
+
+
 @pytest.mark.browser
 @pytest.mark.asyncio
 async def test_raw_screenshot_never_fetches_remote_assets(effective_browser_args):

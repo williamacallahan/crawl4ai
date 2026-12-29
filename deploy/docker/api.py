@@ -467,16 +467,22 @@ def _is_screenshot_only_payload(cfg) -> bool:
     )
 
 
-def _resolve_result_config(effective_config, url: Optional[str], index: int):
+def _resolve_result_config(effective_config, url: Optional[str]):
     if not isinstance(effective_config, list):
         return effective_config
-    if url:
-        for cfg in effective_config:
-            if hasattr(cfg, "is_match") and cfg.is_match(url):
-                return cfg
-    if 0 <= index < len(effective_config):
-        return effective_config[index]
-    return None
+    return next((cfg for cfg in effective_config if url and cfg.is_match(url)), None)
+
+
+def _load_url_crawler_configs(crawler_configs, config, *, stream=False):
+    configs = [CrawlerRunConfig.load(cc, provenance=Provenance.UNTRUSTED) for cc in crawler_configs]
+    for cfg, request_config in zip(configs, crawler_configs):
+        apply_server_crawler_defaults(cfg, request_config, config)
+        if stream:
+            from governor import clamp_deep_crawl
+            clamp_deep_crawl(cfg)
+            cfg.scraping_strategy = LXMLWebScrapingStrategy()
+            cfg.stream = True
+    return configs
 
 
 def _strip_screenshot_only_payload(result_dict: Dict[str, Any]) -> Dict[str, Any]:
@@ -1124,7 +1130,11 @@ async def handle_markdown_request(
             }[filter_type]
             md_generator = DefaultMarkdownGenerator(content_filter=content_filter)
 
-        cache_mode = CacheMode.ENABLED if cache == "1" else CacheMode.WRITE_ONLY
+        cache_mode = (
+            CacheMode.ENABLED
+            if cache == "1" and filter_type in {FilterType.RAW, FilterType.LLM}
+            else CacheMode.WRITE_ONLY
+        )
 
         from utils import load_config as _load_config
         _cfg = config or _load_config()
@@ -1615,7 +1625,7 @@ async def stream_results(
     request_id: Optional[str] = None,
     *,
     result_fields: Optional[List[str]] = None,
-    screenshot_only_payload: bool = False,
+    effective_config=None,
 ) -> AsyncGenerator[bytes, None]:
     """Stream results with heartbeats and completion markers.
 
@@ -1657,7 +1667,9 @@ async def stream_results(
                 elif first_error is None:
                     first_error = result_dict.get("error_message") or "Crawl failed"
                 logger.info(f"Streaming result for {result_dict.get('url', 'unknown')}")
-                if screenshot_only_payload:
+                if _is_screenshot_only_payload(
+                    _resolve_result_config(effective_config, result_dict.get("url"))
+                ):
                     _strip_screenshot_only_payload(result_dict)
                 result_dict = _project_crawl_result(result_dict, result_fields)
                 if preview is not None and (preview.reason == 'replaced' or (preview.reason == 'sent' and not result.success)):
@@ -1776,12 +1788,12 @@ async def handle_crawl_request(
         # Every request input must validate before a reservation is spent:
         # per-URL crawler overrides and declarative hook specs both reject
         # with 400, so they are loaded ahead of the archive materialization.
-        if crawler_configs and len(urls) > 1:
+        if crawler_configs:
             # Per-URL config list: deserialize each and apply base_config
-            config_list = [CrawlerRunConfig.load(cc, provenance=Provenance.UNTRUSTED) for cc in crawler_configs]
-            for cfg, request_config in zip(config_list, crawler_configs):
-                apply_server_crawler_defaults(cfg, request_config, config)
+            config_list = _load_url_crawler_configs(crawler_configs, config)
             effective_config = config_list
+            if len(urls) == 1:
+                effective_config = _resolve_result_config(config_list, urls[0]) or config_list
         else:
             # Single config (original behavior)
             effective_config = apply_server_crawler_defaults(
@@ -1820,8 +1832,9 @@ async def handle_crawl_request(
                     get_crawler(loaded_browser_config), deadline_at
                 )
             dispatcher = _memory_dispatcher(config)
-            func = getattr(crawler, "arun" if len(urls) == 1 else "arun_many")
-            partial_func = partial(func, urls[0] if len(urls) == 1 else urls,
+            single_config = len(urls) == 1 and not isinstance(effective_config, list)
+            func = getattr(crawler, "arun" if single_config else "arun_many")
+            partial_func = partial(func, urls[0] if single_config else urls,
                                    config=effective_config, dispatcher=dispatcher)
             results = await _await_before_deadline(partial_func(), deadline_at)
         
@@ -1916,7 +1929,7 @@ async def handle_crawl_request(
                     first_error = result_dict.get("error_message") or "Crawl failed"
 
                 if _is_screenshot_only_payload(
-                    _resolve_result_config(effective_config, result_dict.get("url"), idx)
+                    _resolve_result_config(effective_config, result_dict.get("url"))
                 ):
                     _strip_screenshot_only_payload(result_dict)
 
@@ -2107,21 +2120,11 @@ async def handle_stream_crawl_request(
         # Every request input must validate before a reservation is spent:
         # per-URL crawler overrides and declarative hook specs both reject
         # with 400, so they are loaded ahead of the archive materialization.
-        if (
-            crawler_configs
-            and len(urls) > 1
-            and loaded_crawler_config.deep_crawl_strategy is None
-        ):
-            # Match the shared streaming config's policy for every URL.
-            effective_config = [
-                CrawlerRunConfig.load(cc, provenance=Provenance.UNTRUSTED)
-                for cc in crawler_configs
-            ]
-            for cfg, request_config in zip(effective_config, crawler_configs):
-                apply_server_crawler_defaults(cfg, request_config, config)
-                clamp_deep_crawl(cfg)
-                cfg.scraping_strategy = LXMLWebScrapingStrategy()
-                cfg.stream = True
+        if crawler_configs and loaded_crawler_config.deep_crawl_strategy is None:
+            config_list = _load_url_crawler_configs(crawler_configs, config, stream=True)
+            effective_config = config_list
+            if len(urls) == 1:
+                effective_config = _resolve_result_config(config_list, urls[0]) or config_list
         else:
             effective_config = loaded_crawler_config
 

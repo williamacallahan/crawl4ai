@@ -134,6 +134,51 @@ def test_md_page_timeout_ms_preserves_request_wall_clock_deadline(
     assert captured["config"].page_termination_timeout == 5.0
 
 
+@pytest.mark.parametrize("requests", [
+    [("bm25", "apples"), ("bm25", "oranges")],
+    [("bm25", "oranges"), ("bm25", "apples")],
+    [("raw", None), ("fit", None)],
+])
+def test_md_cache_does_not_reuse_filtered_markdown(monkeypatch, requests):
+    from crawl4ai import CacheMode
+    from utils import load_config
+
+    html = ("<html><body><h2>Apples harvest guide</h2>"
+            "<p>Apples grow in orchards and ripen during autumn harvest.</p>"
+            "<h2>Oranges harvest guide</h2>"
+            "<p>Oranges grow in groves and ripen during winter harvest.</p>"
+            "<p>Bananas grow in tropical climates with abundant sunshine.</p>"
+            "<p>Grapes grow on vines and are cultivated around the world.</p>"
+            "<p>Pears grow on trees and provide a sweet seasonal crop.</p>"
+            "</body></html>")
+    cached = None
+    _stub_markdown_crawl(monkeypatch)
+
+    async def crawl(_crawler, *, url, config, **_kwargs):
+        nonlocal cached
+        if config.cache_mode == CacheMode.ENABLED and cached is not None:
+            return cached
+        markdown = config.markdown_generator.generate_markdown(html, base_url=url)
+        cached = CrawlResult(url=url, html=html, success=True, markdown=markdown)
+        return cached
+
+    monkeypatch.setattr(api, "_crawler_arun", crawl)
+    outputs = []
+    for kind, query in requests:
+        markdown, _ = asyncio.run(api.handle_markdown_request(
+            object(), "https://example.test/", api.FilterType(kind),
+            query=query, cache="1", config=load_config(),
+        ))
+        outputs.append(markdown)
+    if requests[0][0] == "bm25":
+        assert requests[0][1] in outputs[0].lower()
+        assert requests[1][1] in outputs[1].lower()
+        assert outputs[0] != outputs[1]
+    else:
+        assert outputs[1]
+        assert outputs[1] == cached.markdown.fit_markdown
+
+
 def test_md_page_timeout_returns_classified_502_page_timeout(
     stock_client, server_module, monkeypatch, caplog
 ):

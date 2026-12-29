@@ -2,14 +2,24 @@
 from contextlib import aclosing, asynccontextmanager
 
 from archive_budget import fetch, is_archive_url
+from fastapi import HTTPException
 from crawl4ai.async_crawler_strategy import AsyncPlaywrightCrawlerStrategy
+from crawl4ai.models import CrawlResult
 
 
 async def prefetch_archive(redis, config, urls):
     responses = {}
     for url in urls:
         if is_archive_url(url) and url not in responses:
-            responses[url] = await fetch(redis, config, url, include_headers=True)
+            try:
+                responses[url] = await fetch(redis, config, url, include_headers=True)
+            except HTTPException as error:
+                if len(urls) == 1 or error.status_code != 415:
+                    raise
+                responses[url] = CrawlResult(
+                    url=url, html="", success=False, status_code=415,
+                    error_message=str(error.detail),
+                )
     return responses
 
 
@@ -84,7 +94,10 @@ async def owned_crawler(browser, responses, hooks):
 async def grouped_results(urls, browser, run_config, responses, hooks,
                           dispatcher_factory):
     """Never hold two browser leases. Native dispatch selects original URLs."""
-    groups = ([u for u in urls if u in responses],
+    for url in urls:
+        if isinstance(responses.get(url), CrawlResult):
+            yield responses[url]
+    groups = ([u for u in urls if u in responses and not isinstance(responses[u], CrawlResult)],
               [u for u in urls if u not in responses])
     for group in groups:
         if not group:
