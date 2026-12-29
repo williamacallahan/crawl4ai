@@ -141,6 +141,7 @@ security:
 
 # Crawler Configuration
 crawler:
+  previews_enabled: true
   base_config:
     max_html_bytes: 8388608  # 8 MiB UTF-8 HTML bound before scraping/markdown
     # Give JavaScript application shells time to hydrate before validation.

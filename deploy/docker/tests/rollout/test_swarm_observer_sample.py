@@ -401,10 +401,8 @@ def test_write_sample_retries_once_on_census_change_and_bounds_repeated_change(
     assert "crawl4ai_coverage_complete 0\n" in metrics_path.read_text()
 
 
-@pytest.mark.parametrize("update_state,expected_complete", [("updating", 1), ("completed", 0)])
-def test_sample_treats_healthy_start_first_overlap_as_complete_only_while_updating(
-    monkeypatch, update_state, expected_complete
-):
+@pytest.mark.parametrize("update_state", ["updating", "completed"])
+def test_sample_reports_start_first_overlap_as_incomplete(monkeypatch, update_state):
     rows = [
         {"ID": f"task-{i}", "Name": f"crawl4ai.{i + 1}", "Node": f"node-{i}",
          "DesiredState": "Running", "CurrentState": "Running 1m"}
@@ -436,12 +434,12 @@ def test_sample_treats_healthy_start_first_overlap_as_complete_only_while_updati
     monkeypatch.setattr(observer, "_fdb_comparison", lambda *_args: observer.NetworkDbFdbComparison.MISSING)
 
     snapshot, comparison = observer.sample("crawl4ai")
-    assert snapshot.complete == expected_complete
+    assert snapshot.updating is (update_state == "updating")
+    assert snapshot.complete == 0
     assert snapshot.authoritative_task_count == 4
     assert snapshot.direct_healthy_count == 3
     assert snapshot.public_covered_count == 3
-    if expected_complete:
-        assert comparison is observer.NetworkDbFdbComparison.INCONCLUSIVE
+    assert comparison is observer.NetworkDbFdbComparison.MISSING
 
 
 def test_sample_parallelizes_direct_health_probes_and_logs_structured_failure(monkeypatch, caplog):

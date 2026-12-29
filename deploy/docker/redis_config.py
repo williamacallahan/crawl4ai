@@ -257,6 +257,14 @@ class _ResilientSentinelConnectionMixin(_ResilientConnectionMixin):
                 self._mark_master_rejected()
                 await self.disconnect()
             raise
+        except ResponseError as exc:
+            if self.connection_pool.is_master and str(exc).startswith("UNBLOCKED"):
+                self._mark_master_rejected()
+                await self.disconnect()
+                raise aioredis.ConnectionError(
+                    "The previous master unblocked a blocking command during demotion"
+                ) from exc
+            raise
 
     async def send_packed_command(self, command: Any, check_health: bool = True) -> None:
         # redis-py reconnects a retried command to the stored host. Ask Sentinel

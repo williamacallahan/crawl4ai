@@ -90,6 +90,14 @@ class CrawlRequestWithHooks(CrawlRequest):
         description="Optional user-provided hook functions"
     )
 
+class PreviewOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+
+class StreamCrawlRequest(CrawlRequestWithHooks):
+    picture_stream: PreviewOptions | None = None
+
+
 class MarkdownRequest(BaseModel):
     """Request body for the /md endpoint."""
     url: str                    = Field(...,  description="Absolute http/https URL to fetch")

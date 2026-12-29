@@ -49,6 +49,7 @@ from .browser_budget import page_deadline, within_page_budget
 from .config import SCREENSHOT_HEIGHT_TRESHOLD
 from .js_snippet import load_js_script
 from .models import AsyncCrawlResponse
+from .picture_stream import active_preview
 from .picture_quotes import QuoteCapture
 from .robots_navigation import RobotsNavigation
 from .ssl_certificate import SSLCertificate
@@ -891,6 +892,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             AsyncCrawlResponse: The response containing HTML, headers, status code, and optional data
         """
         config.url = url
+        preview = active_preview.get()
         response_headers = {}
         execution_result = None
         status_code = None
@@ -1036,6 +1038,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     urldefrag(navigation_response.url)[0] == urldefrag(frame.url)[0]
                 ):
                     document_response = navigation_response
+                    if preview is not None and execution_session is not None:
+                        preview.navigate(execution_session, document_response)
                 navigation_response = None
 
         def on_document_request_failed(request):
@@ -1778,6 +1782,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             if config.screenshot:
                 if config.screenshot_wait_for:
                     await asyncio.sleep(config.screenshot_wait_for)
+                if preview is not None:
+                    preview.stop()
                 if config.screenshot_quotes and execution_session:
                     quote_capture = QuoteCapture(execution_session, config.screenshot_quotes)
                 screenshot_data = await self.take_screenshot(
@@ -1940,6 +1946,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             raise
 
         finally:
+            if preview is not None:
+                preview.stop()
             if page is not None:
                 cleanup_cancelled = False
                 # Always clean up event listeners to prevent accumulation across

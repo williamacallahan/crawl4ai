@@ -223,6 +223,8 @@ RUN --mount=type=bind,source=.,target=/tmp/project \
         tests/regression/test_robots_blocked_return_type.py \
         tests/regression/test_c4a_wait_text_injection.py \
         tests/regression/test_c4a_wait_text_integration.py \
+        deploy/docker/tests/test_picture_stream.py \
+        tests/regression/test_picture_frame_geometry.py \
         tests/regression/test_picture_quotes.py \
         tests/regression/test_reg_browser.py \
         tests/regression/test_reg_deep_crawl.py \

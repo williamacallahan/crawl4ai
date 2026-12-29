@@ -149,3 +149,44 @@ async def test_fast_failover_sentinel_prefers_higher_epoch_in_progress_over_lagg
     assert await sentinel.discover_master("crawl4ai-primary") == ("10.0.0.2", 16380)
     assert sentinel.sentinels[0] is settled_eq
     assert newer_in_progress.commands == []
+
+
+@pytest.mark.asyncio
+async def test_unblocked_response_error_on_master_triggers_reconnect(monkeypatch):
+    from redis.exceptions import ResponseError
+    from redis.asyncio.connection import AbstractConnection
+    from redis_config import ResilientSentinelConnection
+
+    rejected = []
+    disconnected = []
+
+    class _Manager:
+        def mark_master_rejected(self, addr):
+            rejected.append(addr)
+
+    class _Pool:
+        is_master = True
+        sentinel_manager = _Manager()
+
+    conn = object.__new__(ResilientSentinelConnection)
+    conn.connection_pool = _Pool()
+    conn.host = "10.0.0.1"
+    conn.port = 16380
+
+    async def _fail(*_args, **_kwargs):
+        raise ResponseError(
+            "UNBLOCKED force unblock from blocking operation, instance state changed (master -> replica?)"
+        )
+
+    async def _disc():
+        disconnected.append(True)
+
+    monkeypatch.setattr(AbstractConnection, "read_response", _fail)
+    monkeypatch.setattr(conn, "disconnect", _disc)
+
+    from redis import asyncio as aioredis
+    with pytest.raises(aioredis.ConnectionError, match="demotion"):
+        await conn.read_response()
+
+    assert rejected == [("10.0.0.1", 16380)]
+    assert disconnected == [True]

@@ -164,4 +164,5 @@ def test_configured_endpoint_serves_metrics_with_non_default_path(monkeypatch):
     assert "location" not in r.headers
     assert r.headers["content-type"].startswith("text/plain")
     assert "# HELP" in r.text or "# TYPE" in r.text
+    assert r.text.count("# TYPE crawl4ai_previews_total counter\n") == 1
     assert client.get("/metrics", headers=_bearer(tok)).status_code == 404

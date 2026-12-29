@@ -4,7 +4,7 @@ import logging
 import sys
 import time
 from base64 import b64encode
-from contextlib import aclosing, asynccontextmanager, suppress
+from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
 from datetime import datetime
 from functools import partial
 from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, cast
@@ -24,6 +24,7 @@ from fastapi.background import BackgroundTasks
 from fastapi.responses import JSONResponse
 from hook_registry import HookValidationError, build_declarative_hooks
 from llm_broker import LLMProviderNotAllowed
+from prometheus_client import Counter
 from redis import asyncio as aioredis
 from redis.exceptions import RedisError
 from redis_config import run_lua_script
@@ -71,6 +72,7 @@ from crawl4ai.content_filter_strategy import (
 )
 from crawl4ai.content_scraping_strategy import LXMLWebScrapingStrategy
 from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
+from crawl4ai.picture_stream import active_preview
 from crawl4ai.table_extraction import NoTableExtraction
 from crawl4ai.models import CrawlResult, CrawlResultContainer
 from crawl4ai.prompts import PROMPT_FILTER_CONTENT
@@ -82,6 +84,11 @@ from crawl4ai.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Server app instances share this module and its process-wide collector.
+if "PREVIEWS" not in globals():
+    PREVIEWS = Counter("crawl4ai_previews_total", "Early picture outcome", ["reason"])
+
 LLM_PERMIT_KEY = "crawl4ai:llm:permit:v1"
 # redis-py resends a command whose reply was lost, so acquisition must be
 # idempotent per token: a replayed SET NX would find our own permit and report
@@ -1625,8 +1632,14 @@ async def stream_results(
     # closes the generator early (client gone while parked on a write) must
     # not be recorded as a success.
     terminal_error: Optional[str] = "Stream closed before completion"
+    preview = active_preview.get()
     try:
+        if preview is not None:
+            yield b""  # Flush lazy ASGI headers before a droppable body write.
         async for result in results_gen:
+            if preview is not None:
+                # Previews require one URL. Release the crawl before its result can block on the reader.
+                await results_gen.aclose()
             try:
                 server_memory_mb = _get_memory_mb()
                 crash_telemetry = getattr(result, "renderer_crash_telemetry", None)
@@ -1647,6 +1660,8 @@ async def stream_results(
                 if screenshot_only_payload:
                     _strip_screenshot_only_payload(result_dict)
                 result_dict = _project_crawl_result(result_dict, result_fields)
+                if preview is not None and (preview.reason == 'replaced' or (preview.reason == 'sent' and not result.success)):
+                    result_dict['preview_void'] = True
                 result_dict['server_memory_mb'] = server_memory_mb
                 if "fit_html" in result_dict and not (result_dict["fit_html"] is None or isinstance(result_dict["fit_html"], str)):
                     result_dict["fit_html"] = None
@@ -1690,12 +1705,13 @@ async def stream_results(
         if request_id is not None:
             try:
                 from monitor import get_monitor
-                await get_monitor().track_request_end(
-                    request_id,
-                    success=any_url_succeeded and terminal_error is None,
-                    error=terminal_error or (None if any_url_succeeded else first_error or "Crawl failed"),
-                    status_code=200,
-                )
+                async with asyncio.timeout(1) if preview is not None else nullcontext():
+                    await get_monitor().track_request_end(
+                        request_id,
+                        success=any_url_succeeded and terminal_error is None,
+                        error=terminal_error or (None if any_url_succeeded else first_error or "Crawl failed"),
+                        status_code=200,
+                    )
             except BaseException:
                 pass  # Monitor not critical; never shadow the disposal below.
         try:
@@ -2028,6 +2044,11 @@ async def handle_crawl_request(
         await _close_aborted_request(request_id, sys.exc_info()[1])
         await _dispose_crawler(crawler)
 
+def stream_deadline(config: dict) -> float | None:
+    seconds = wall_clock_seconds(config)
+    return asyncio.get_running_loop().time() + seconds if seconds > 0 else None
+
+
 async def handle_stream_crawl_request(
     urls: List[str],
     browser_config: dict,
@@ -2036,16 +2057,12 @@ async def handle_stream_crawl_request(
     hooks_config: Optional[dict] = None,
     crawler_configs: Optional[List[dict]] = None,
     redis=None,
+    *, preview_deadline_at: float | None = None,
 ) -> Tuple[Optional[AsyncWebCrawler], AsyncGenerator, Optional[Dict], str]:
     """Handle streaming crawl requests with optional hooks."""
     hooks_info = None
 
-    deadline_seconds = wall_clock_seconds(config)
-    deadline_at = (
-        asyncio.get_running_loop().time() + deadline_seconds
-        if deadline_seconds > 0
-        else None
-    )
+    deadline_at = stream_deadline(config) if preview_deadline_at is None else preview_deadline_at
     # The entry stays active until stream_results closes it (issue #78); only
     # a setup failure below closes it here.
     request_id = await _track_request_start("/crawl/stream", urls, browser_config)
@@ -2053,7 +2070,7 @@ async def handle_stream_crawl_request(
         # SSRF guard: validate every seed URL's destination before fetching,
         # mirroring handle_crawl_request. The streaming path previously skipped
         # this, leaving /crawl/stream (and /crawl with stream=true) unguarded.
-        urls = await _normalize_and_validate_seeds(urls)
+        urls = await _await_before_deadline(_normalize_and_validate_seeds(urls), preview_deadline_at)
         loaded_browser_config = BrowserConfig.load(
             with_server_browser_defaults(browser_config, config),
             provenance=Provenance.UNTRUSTED,
