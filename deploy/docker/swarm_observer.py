@@ -128,11 +128,7 @@ class CoverageSnapshot:
         if self.desired_task_count <= 0 or self.census_ok != 1 or self.overlay_collision_count > 0:
             return 0
         if self.updating:
-            return int(
-                self.authoritative_task_count >= self.desired_task_count
-                and self.direct_healthy_count >= self.desired_task_count
-                and self.public_covered_count >= self.desired_task_count
-            )
+            return 0
         return int(
             self.authoritative_task_count == self.desired_task_count
             == self.direct_healthy_count

@@ -41,3 +41,17 @@ def test_metrics_endpoint_fails_closed_when_the_sampler_is_stale(monkeypatch, tm
 
     with pytest.raises(TimeoutError, match="stale"):
         observer_server.MetricsFile(path, 60).read()
+
+
+def test_coverage_incomplete_while_updating():
+    from swarm_observer import CoverageSnapshot
+    snap = CoverageSnapshot(
+        desired_task_count=6,
+        authoritative_task_count=7,
+        direct_healthy_count=7,
+        public_covered_count=7,
+        overlay_collision_count=0,
+        census_ok=1,
+        updating=True,
+    )
+    assert snap.complete == 0
