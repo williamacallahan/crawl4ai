@@ -63,6 +63,12 @@ class ResultTooLarge(ValueError):
         self.compressed_bytes = compressed_bytes
         super().__init__(f"result {dimension} {actual} exceeds limit {limit}")
 
+    def log_fields(self) -> str:
+        return (
+            f"serialized_bytes={self.serialized_bytes} compressed_bytes={self.compressed_bytes} "
+            f"limit_dimension={self.dimension} limit_bytes={self.limit}"
+        )
+
 
 def encode_task_result(
     result: Any,

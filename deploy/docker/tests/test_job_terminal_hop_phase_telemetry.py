@@ -254,6 +254,10 @@ def test_job_queue_result_too_large_overrides_reason_and_emits_redis_telemetry(
     assert fields["reason"] == "result_too_large"
     assert fields["hop"] == "redis"
     assert fields["phase"] == "result_store"
+    rejected = [r.getMessage() for r in caplog.records if "event=job_result_rejected" in r.getMessage()]
+    assert len(rejected) == 1
+    assert _field_map(rejected[0])["task_id"] == fields["task_id"]
+    fields = _field_map(rejected[0])
     assert fields["page_count"] == "2"
     assert fields["serialized_bytes"] == str(len(serialized))
     assert fields["compressed_bytes"] == str(len(zlib.compress(serialized, level=6)))
