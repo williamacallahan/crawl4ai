@@ -67,7 +67,7 @@ jobs:
           chmod 0666 "$RUNNER_TEMP/valkey-sentinel/sentinel.conf"
           docker run -d --name ci-valkey-a --network host \
             docker.io/valkey/valkey:9.2.2-alpine \
-            valkey-server --port 16380 --bind 127.0.0.1 --save "" --appendonly no
+            valkey-server --port 16380 --bind 127.0.0.1 --repl-diskless-sync-delay 0 --save "" --appendonly no
           docker run -d --name ci-valkey-b --network host \
             docker.io/valkey/valkey:9.2.2-alpine \
             valkey-server --port 16381 --bind 127.0.0.1 --replicaof 127.0.0.1 16380 --save "" --appendonly no
@@ -78,7 +78,7 @@ jobs:
           for _ in $(seq 30); do
             if docker exec ci-valkey-a valkey-cli -h 127.0.0.1 -p 16380 ping 2>/dev/null | grep -q PONG \
               && docker exec ci-valkey-b valkey-cli -h 127.0.0.1 -p 16381 ping 2>/dev/null | grep -q PONG \
-              && docker exec ci-valkey-a valkey-cli -h 127.0.0.1 -p 16380 info replication 2>/dev/null | grep -q 'connected_slaves:1' \
+              && docker exec ci-valkey-a valkey-cli -h 127.0.0.1 -p 16380 info replication 2>/dev/null | grep -q 'state=online' \
               && docker exec ci-valkey-sentinel valkey-cli -h 127.0.0.1 -p 26380 sentinel ckquorum crawl4ai-ci 2>/dev/null | grep -q '^OK' \
               && docker exec ci-valkey-sentinel valkey-cli -h 127.0.0.1 -p 26380 sentinel master crawl4ai-ci 2>/dev/null | grep -A1 '^num-slaves$' | tail -n1 | grep -qx '1'; then
               echo "VALKEY_SENTINEL_TEST_ENDPOINTS=127.0.0.1:26380" >> "$GITHUB_ENV"

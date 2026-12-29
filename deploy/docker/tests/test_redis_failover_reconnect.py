@@ -312,7 +312,7 @@ async def test_live_sentinel_failover_unblocks_xreadgroup_without_error(
 
         old_ctrl = aioredis.Redis(host=old_master[0], port=old_master[1], decode_responses=True)
         read_task = asyncio.create_task(
-            client.xreadgroup(group, consumer, {stream: ">"}, count=1, block=10000)
+            client.xreadgroup(group, consumer, {stream: ">"}, count=1, block=20000)
         )
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
@@ -341,6 +341,10 @@ async def test_live_sentinel_failover_unblocks_xreadgroup_without_error(
                 await probe.aclose()
             await asyncio.sleep(0.1)
         assert new_master is not None and new_ctrl is not None, "Sentinel did not promote a new master"
+
+        # Sentinel delays REPLICAOF to the old primary until its next 10s INFO tick;
+        # demote immediately so Valkey emits its real -UNBLOCKED reply to the blocked socket.
+        await old_ctrl.replicaof(new_master[0], new_master[1])
 
         entry_id = await new_ctrl.xadd(stream, {"task_id": task_id})
         result = await asyncio.wait_for(read_task, timeout=15.0)
