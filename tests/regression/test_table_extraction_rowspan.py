@@ -120,7 +120,8 @@ def test_rowspan_stops_at_thead_boundary_between_direct_rows():
     )
     _, data = _extract(table)
 
-    assert data["rows"] == [["A", "B"], ["C", "D"]]
+    assert data["headers"] == ["Column 1", "Column 2"]
+    assert data["rows"] == [["A", "B"], ["Left", "Right"], ["C", "D"]]
 
 
 def test_rowspan_zero_extends_through_only_the_current_row_group():
@@ -304,3 +305,17 @@ def test_long_numeric_span_is_bounded_before_integer_conversion():
         table_score_threshold=0,
     )
     assert data["rows"] == [["A"] * 1000]
+
+
+def test_structured_projection_bounds_repeated_values_across_tables():
+    strategy = DefaultTableExtraction(table_score_threshold=0)
+    text = "x" * 400
+    table = (f'<table><tr><td colspan="1000" rowspan="0">{text}</td></tr>'
+             + "<tr></tr>" * 49 + "</table>")
+    smaller = f'<table><tr><td colspan="1000">{text[:70]}</td></tr></table>'
+    root = html.fromstring('<div>' + table + smaller * 16 + '</div>')
+    large, *others = strategy.extract_tables(root)
+    assert large["rows"] == [[text]] + [[]] * 49
+    assert others[0]["rows"] == [[text[:70]] * 1000]
+    assert others[-1]["rows"] == [[text[:70]]]
+    assert len(others) == 16

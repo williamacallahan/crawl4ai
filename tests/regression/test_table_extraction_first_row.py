@@ -217,3 +217,20 @@ def test_no_thead_all_td_first_row_with_nested_table_still_rejected():
     assert data["metadata"]["has_headers"] is False
     assert data["headers"] == ["Column 1", "Column 2"]
     assert data["rows"] == [["Outer A", "Outer B"], ["r2a", "r2b"]]
+
+
+def test_all_th_observation_never_replaces_flat_column_headings():
+    _, result = _extract(
+        '<table><tr><th>Region</th><th>Sales</th></tr>'
+        '<tr><th>East</th><th>130</th></tr><tr><td>West</td><td>220</td></tr></table>'
+    )
+    assert result["headers"] == ["Region", "Sales"]
+    assert result["rows"] == [["West", "220"]]
+
+
+def test_wide_outlier_does_not_pad_every_flat_row():
+    wide = '<tr>' + '<td>x</td>' * 1024 + '</tr>'
+    short = '<tr><td>1</td><td>2</td></tr>'
+    _, result = _extract('<table><thead><tr><th>A</th><th>B</th></tr></thead>' + wide + short * 1024 + '</table>')
+    assert result["rows"][0] == ["x"] * 1024
+    assert result["rows"][1:] == [["1", "2"]] * 1024

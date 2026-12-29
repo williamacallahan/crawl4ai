@@ -303,16 +303,8 @@ def test_multirow_thead_nested_subtable_does_not_contaminate_headers():
 # ---------------------------------------------------------------------------
 # Body preservation when the top <thead> row is wider than the leaf row.
 #
-# The leaf-row header policy adopted by 3f47843 builds ``headers`` from the
-# last resolved (leaf) <thead> row. For a table whose top <thead> row is
-# wider than the leaf row (a top-row <th rowspan="1"> over a column the
-# leaf leaves uncovered), the leaf ``headers`` is narrower than the
-# header-grid width the top row established. The body-alignment
-# heuristic ``max_columns = len(headers)`` then truncated each body row
-# to the leaf width, silently dropping trailing body cells. The fix
-# tracks the resolved header-grid width and pads leaf ``headers`` to it
-# (with "" for columns the leaf leaves uncovered) so ``max_columns``
-# reflects the full header grid and body cells survive.
+# An uncovered column keeps its deepest nonempty label, not an empty
+# placeholder or the label from the preceding column.
 # ---------------------------------------------------------------------------
 
 def test_multirow_thead_body_not_truncated_when_leaf_is_narrower_than_top_row():
@@ -335,10 +327,7 @@ def test_multirow_thead_body_not_truncated_when_leaf_is_narrower_than_top_row():
     # Body cells are NOT truncated to the leaf-header width (the bug).
     assert data["rows"] == [["Alice", "90", "85"]]
     assert data["metadata"]["column_count"] == 3
-    # Leaf headers are padded to the header-grid width so the trailing
-    # uncovered column carries an empty label rather than collapsing the
-    # grid and dropping body data.
-    assert data["headers"] == ["Name", "Extra", ""]
+    assert data["headers"] == ["Name", "Extra", "Science"]
 
 
 def test_multirow_thead_wider_top_row_end_to_end_via_extract_tables():
@@ -360,3 +349,31 @@ def test_multirow_thead_wider_top_row_end_to_end_via_extract_tables():
     assert data["rows"] == [["Alice", "90", "85"]]
     assert data["metadata"]["column_count"] == 3
     assert data["metadata"]["has_caption"] is True
+
+
+def test_mixed_header_occupancy_and_wider_body_do_not_truncate_values():
+    markup = (
+        '<table><thead><tr><td rowspan="2">Stub</td><th>Period</th>'
+        '<th rowspan="2">Profit</th></tr><tr><th>Revenue</th></tr></thead>'
+        '<tbody><tr><th>EMEA</th><td>200</td><td>30</td><td>Verified</td></tr></tbody></table>'
+    )
+    _, data = _extract(markup)
+    assert data["headers"] == ["Stub", "Revenue", "Profit", ""]
+    assert data["rows"] == [["EMEA", "200", "30", "Verified"]]
+
+
+def test_explicit_header_cells_do_not_consume_the_body_grid_budget():
+    headings = '<th>Heading</th>' * 50
+    row = '<tr>' + '<td>Value</td>' * 50 + '</tr>'
+    _, data = _extract(f'<table><thead><tr>{headings}</tr></thead><tbody>{row * 1000}</tbody></table>')
+    assert data["metadata"]["row_count"] == 1000
+    assert data["rows"][-1] == ["Value"] * 50
+
+
+def test_empty_controls_keep_each_columns_deepest_nonempty_label():
+    _, result = _extract(
+        '<table><thead><tr><th>Sales</th><th>Cost</th></tr><tr><td></td><td>Expenses</td></tr></thead>'
+        '<tbody><tr><td rowspan="2">100</td><td>12</td></tr><tr><td>34</td></tr></tbody></table>'
+    )
+    assert result["headers"] == ["Sales", "Expenses"]
+    assert result["rows"] == [["100", "12"], ["100", "34"]]

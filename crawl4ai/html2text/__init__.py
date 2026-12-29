@@ -29,6 +29,16 @@ from .utils import (
 
 __version__ = (2024, 2, 26)
 
+# A literal '<' prefix lets ordinary pages skip the DOM pass cheaply. Tokenize
+# quoted attribute values so a '>' inside one does not hide a later span.
+_TABLE_SPAN = re.compile(
+    r"""<[tT][dDhH](?=[ \t\n\r\f])(?:[^ \t\n\r\f<>"']++|[ \t\n\r\f]++|"[^"]*+"|'[^']*+')*?"""
+    r"\s++(?i:colspan|rowspan)\s*+=\s*+"
+    r"""(?!(?:"\s*\+?0*1\s*"|'\s*\+?0*1\s*'|\+?0*1(?=[\s/>])))"""
+    r"|</[tT][dDhH]\s*>\s*+[^\s<]",
+    re.ASCII,
+)
+
 
 # TODO:
 # Support decoded entities with UNIFIABLE.
@@ -153,6 +163,12 @@ class HTML2Text(html.parser.HTMLParser):
             setattr(self, key, value)
 
     def handle(self, data: str) -> str:
+        if not (self.ignore_tables or self.bypass_tables or self.pad_tables) and _TABLE_SPAN.search(data):
+            from ._table import normalize_spanning_tables
+
+            data = normalize_spanning_tables(
+                data, _TABLE_SPAN, getattr(self, "preserve_tags", ()), self.baseurl
+            )
         self.start = True
         self.feed(data)
         self.feed("")
@@ -742,27 +758,22 @@ class HTML2Text(html.parser.HTMLParser):
                         if self.pad_tables:
                             self.o("<" + config.TABLE_MARKER_FOR_PAD + ">")
                             self.o("  \n")
-                        else:
-                            # Ensure table starts on its own line (GFM requirement)
+                        elif self.in_table_cell or self.list:
                             self.soft_br()
-                    else:
-                        if self.pad_tables:
-                            # add break in case the table is empty or its 1 row table
-                            self.soft_br()
-                            self.o("</" + config.TABLE_MARKER_FOR_PAD + ">")
-                            self.o("  \n")
+                    elif self.pad_tables:
+                        self.soft_br()
+                        self.o("</" + config.TABLE_MARKER_FOR_PAD + ">")
+                        self.o("  \n")
+                    if not self.pad_tables and not self.in_table_cell and not self.list:
+                        # GFM can absorb adjacent tables and prose into the first
+                        # table, even with single_line_break enabled.
+                        self.p_p = 2
+                        self.br_toggle = ""
                 if tag in ["td", "th"] and start:
-                    if self.pad_tables:
-                        # pad_tables mode: keep upstream inter-cell delimiter only
-                        # (pad post-processor adds leading/trailing pipes and alignment)
-                        if self.split_next_td:
-                            self.o("| ")
-                    else:
-                        # GFM mode: leading pipe on first cell, spaced pipes between cells
-                        if self.split_next_td:
-                            self.o(" | ")
-                        else:
-                            self.o("| ")
+                    if self.split_next_td:
+                        self.o("| " if self.pad_tables else " | ", table_content=False)
+                    elif not self.pad_tables:
+                        self.o("| ", table_content=False)
                     self.split_next_td = True
 
                 if tag == "tr" and start:
@@ -770,7 +781,7 @@ class HTML2Text(html.parser.HTMLParser):
                 if tag == "tr" and not start:
                     if not self.pad_tables:
                         # Add trailing pipe for GFM compliance
-                        self.o(" |")
+                        self.o(" |", table_content=False)
                     self.split_next_td = False
                     self.soft_br()
                 if tag == "tr" and not start and self.table_start:
@@ -779,7 +790,7 @@ class HTML2Text(html.parser.HTMLParser):
                         self.o("|".join(["---"] * self.td_count))
                     else:
                         # GFM: separator with leading/trailing pipes
-                        self.o("| " + " | ".join(["---"] * self.td_count) + " |")
+                        self.o("| " + " | ".join(["---"] * self.td_count) + " |", table_content=False)
                     self.soft_br()
                     self.table_start = False
                 if tag in ["td", "th"] and start:
@@ -813,7 +824,7 @@ class HTML2Text(html.parser.HTMLParser):
 
     def p(self) -> None:
         "Set pretty print to 1 or 2 lines"
-        self.p_p = 1 if self.single_line_break else 2
+        self.p_p = max(self.p_p, 1 if self.single_line_break else 2)
 
     def soft_br(self) -> None:
         "Soft breaks"
@@ -821,11 +832,10 @@ class HTML2Text(html.parser.HTMLParser):
         self.br_toggle = "  "
 
     def o(
-        self, data: str, puredata: bool = False, force: Union[bool, str] = False
+        self, data: str, puredata: bool = False, force: Union[bool, str] = False,
+        *, table_content: bool = True,
     ) -> None:
-        """
-        Deal with indentation and whitespace
-        """
+        """Deal with indentation and whitespace."""
         if self.abbr_data is not None:
             self.abbr_data += data
 
@@ -929,6 +939,10 @@ class HTML2Text(html.parser.HTMLParser):
                     self.out("  *[" + abbr + "]: " + definition + "\n")
 
             self.p_p = 0
+            if self.in_table_cell and not self.pad_tables and table_content:
+                # GFM removes exactly one backslash before each content pipe,
+                # including those in inline code, before parsing inline markup.
+                data = data.replace("|", r"\|")
             self.out(data)
             self.outcount += 1
 
@@ -970,9 +984,13 @@ class HTML2Text(html.parser.HTMLParser):
                 self.maybe_automatic_link = None
                 self.empty_link = False
 
+        if self.in_table_cell and not self.pad_tables and not self.code and not self.pre:
+            # Unlike code, plain text goes through a second, inline escape pass.
+            data = data.replace("\\", "\\\\")
         if not self.code and not self.pre and not entity_char:
             data = escape_md_section(
                 data,
+                escape_backslash=self.pad_tables or not self.in_table_cell,
                 snob=self.escape_snob,
                 escape_dot=self.escape_dot,
                 escape_plus=self.escape_plus,
@@ -1175,7 +1193,7 @@ class CustomHTML2Text(HTML2Text):
                     self.preserved_content.append(f"</{tag}>")
                     # Output the preserved HTML block with proper spacing
                     preserved_html = "".join(self.preserved_content)
-                    self.o("\n" + preserved_html + "\n")
+                    self.o("\n" + preserved_html + "\n", table_content=False)
                     self.current_preserved_tag = None
                 return
 

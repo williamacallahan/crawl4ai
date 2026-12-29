@@ -109,6 +109,9 @@ class DefaultMarkdownGenerator(MarkdownGenerationStrategy):
         for match in LINK_PATTERN.finditer(markdown):
             parts.append(markdown[last_end : match.start()])
             text, url, title = match.groups()
+            if r"\|" in url:
+                # References are outside the table; undo the GFM delimiter escape.
+                url = re.sub(r"(?<!\\)\\\|", "|", url)
 
             # Use cached URL if available, otherwise compute and cache
             if base_url and not url.startswith(("http://", "https://", "mailto:")):

@@ -10,6 +10,9 @@ from typing import Dict, List, Optional, Any, Union, Tuple
 from lxml import etree
 import re
 import json
+from .html2text._table import (
+    TableBudget, TableGridError, has_span, heading_count, table_grid, table_rows,
+)
 from .types import LLMConfig, create_llm_config
 from .utils import perform_completion_with_backoff, sanitize_html
 import os
@@ -94,17 +97,6 @@ class DefaultTableExtraction(TableExtractionStrategy):
         self.min_cols = kwargs.get("min_cols", min_cols)
 
     @staticmethod
-    def _cell_span(cell: etree.Element, attribute: str) -> int:
-        """Parse an HTML span without allocating beyond browser span limits."""
-        match = re.match(r"[ \t\n\r\f]*\+?([0-9]+)", cell.get(attribute, "1"))
-        if match is None:
-            return 1
-        digits = match.group(1).lstrip("0") or "0"
-        limit = 1000 if attribute == "colspan" else 65534
-        value = limit if len(digits) > 5 else min(int(digits), limit)
-        return max(1, value) if attribute == "colspan" else value
-
-    @staticmethod
     def _cell_text(cell: etree.Element, table_depth: int) -> str:
         """Return text owned by the table currently being extracted."""
         return "".join(
@@ -127,22 +119,6 @@ class DefaultTableExtraction(TableExtractionStrategy):
             text_cache[cell] = cached
         return cached
 
-    @staticmethod
-    def _build_group_remaining(rows: List[etree.Element]) -> Dict[etree.Element, int]:
-        """Map each row to its remaining row count within its contiguous row group."""
-        remaining: Dict[etree.Element, int] = {}
-        current_group = None
-        count = 0
-        for row in reversed(rows):
-            row_group = row.getparent()
-            if row_group is current_group:
-                count += 1
-            else:
-                current_group = row_group
-                count = 1
-            remaining[row] = count
-        return remaining
-    
     def extract_tables(self, element: etree.Element, **kwargs) -> List[Dict[str, Any]]:
         """
         Extract all data tables from the HTML element.
@@ -161,13 +137,14 @@ class DefaultTableExtraction(TableExtractionStrategy):
         
         # Find all table elements
         tables = element.xpath(".//table")
-        
+        budget = TableBudget()
+
         for table in tables:
             text_cache: Dict[etree.Element, str] = {}
             # Check if this is a data table (not a layout table)
             if self._is_data_table(table, score_threshold, text_cache):
                 try:
-                    table_data = self._extract_table_data(table, text_cache)
+                    table_data = self._extract_table_data(table, text_cache, budget)
                     
                     # Apply minimum size filters if specified
                     if self.min_rows > 0 and len(table_data.get("rows", [])) < self.min_rows:
@@ -297,12 +274,13 @@ class DefaultTableExtraction(TableExtractionStrategy):
                 - summary: Table summary attribute if present
                 - metadata: Additional metadata about the table
         """
-        return self._extract_table_data(table, None)
+        return self._extract_table_data(table, {}, TableBudget())
 
     def _extract_table_data(
         self,
         table: etree.Element,
-        text_cache: Optional[Dict[etree.Element, str]],
+        text_cache: Dict[etree.Element, str],
+        budget: TableBudget,
     ) -> Dict[str, Any]:
         # Extract caption and summary
         caption = table.xpath("./caption/text()")
@@ -310,181 +288,79 @@ class DefaultTableExtraction(TableExtractionStrategy):
         summary = table.get("summary", "").strip()
         table_depth = len(table.xpath("ancestor::table")) + 1
         
-        # Extract headers. When a <thead> is present, resolve ALL of its <tr>
-        # rows through the same colspan/rowspan grid expansion used for the
-        # body (the WHATWG "forming a table" algorithm), then take the leaf
-        # (deepest resolved) row as ``headers``. Reading only the first <thead>
-        # row drops rows 2..N of a multi-row <thead> entirely — they contribute
-        # neither to headers nor to rows — silently losing hierarchical column
-        # headers (hierarchical headers, pivot tables, financial filings) and
-        # surfacing duplicate/degenerate labels from the top row only.
+        ordered_rows = table_rows(table)
+        cells = [list(row.iterchildren("td", "th")) for row in ordered_rows]
+
+        def text(cell):
+            return self._cached_cell_text(cell, table_depth, text_cache) if cell is not None else ""
+
+        spanned = any(has_span(c) for row in cells for c in row)
         headers = []
-        thead_rows = table.xpath("./thead/tr")
-        if thead_rows:
-            thead_remaining = self._build_group_remaining(thead_rows)
-            pending = {}  # col_index -> (value, rows_remaining)
-            current_group = None
-            header_row_data = []
-            # Widest resolved <thead> row. The leaf row can be narrower than an
-            # earlier (e.g. top) <thead> row when a top-row <th rowspan="1">
-            # covers a column the leaf leaves uncovered. Keys off
-            # ``len(headers)`` for body alignment would then drop trailing
-            # body cells; track the full header-grid width and pad the leaf
-            # headers so ``max_columns`` reflects the grid, not the leaf.
-            header_grid_width = 0
-            for row in thead_rows:
-                row_group = row.getparent()
-                if row_group is not current_group:
-                    pending.clear()
-                    current_group = row_group
-                col = 0
-                row_data = []
-
-                def append_pending():
-                    nonlocal col
-                    value, remaining = pending[col]
-                    row_data.append(value)
-                    if remaining == 1:
-                        pending.pop(col)
-                    else:
-                        pending[col] = (value, remaining - 1)
-                    col += 1
-
-                for cell in row.xpath("./th"):
-                    while col in pending:
-                        append_pending()
-                    text = self._cached_cell_text(cell, table_depth, text_cache)
-                    colspan = self._cell_span(cell, "colspan")
-                    rowspan = self._cell_span(cell, "rowspan")
-                    if rowspan == 0:
-                        rowspan = thead_remaining[row]
-                    for _ in range(colspan):
-                        row_data.append(text)
-                        if rowspan > 1:
-                            pending[col] = (text, rowspan - 1)
-                        col += 1
-                # Fill trailing columns still occupied by an earlier rowspan
-                # (a blank continuation row consumes its pending spans). This
-                # mirrors the body row loop and keeps the leaf row a complete
-                # snapshot of the resolved header grid.
-                last_pending_col = max(
-                    (index for index in pending if index >= col), default=-1
-                )
-                while col <= last_pending_col:
-                    if col in pending:
-                        append_pending()
-                    else:
-                        row_data.append("")
-                        col += 1
-                if row_data:
-                    header_grid_width = max(header_grid_width, len(row_data))
-                    header_row_data = row_data
-            headers = list(header_row_data) + [""] * (
-                header_grid_width - len(header_row_data)
-            )
+        plain = False
+        if spanned:
+            count = heading_count(table, ordered_rows)
+            try:
+                grid, width = table_grid(ordered_rows)
+                # Reserve escaped values, including every carried copy and empty slot.
+                sizes = {c: len(json.dumps(text(c))) - 2 for row in cells for c in row}
+                size = sum(sizes[s.cell] for row in grid for s in row if s)
+                size += (4 * width + 2) * (len(grid) + 1)
+                if not count:
+                    size += width * len(f"Column {width}")
+                budget.reserve(size)
+            except TableGridError:
+                count = 0
+                plain = True
+                max_columns = max(map(len, cells), default=0)
+            else:
+                max_columns = width
+                if count:
+                    headers = [""] * width
+                    for row in grid[:count]:
+                        for col, slot in enumerate(row):
+                            if slot and (label := text(slot.cell)):
+                                headers[col] = label
+                head_cells = {cell for row in cells[:count] for cell in row}
+                cells = [[s.cell if s and s.cell not in head_cells else None for s in row] for row in grid[count:]]
+            has_headers = bool(count)
         else:
-            # Only adopt the first row as headers when it is all <th>; a row
-            # mixing <th> (row label) with <td> data must stay data, otherwise
-            # the short th-derived header list truncates every data row.
-            # <tfoot> rows are excluded: a footer is never a column header,
-            # and the HTML table model places it last, so a <tfoot> preceding
-            # <tbody> in source must not become first_row[0] here.
-            first_row = table.xpath("./tr | ./tbody/tr")
-            if first_row and not first_row[0].xpath("./td"):
-                for cell in first_row[0].xpath("./th"):
-                    text = self._cached_cell_text(cell, table_depth, text_cache)
-                    colspan = self._cell_span(cell, "colspan")
-                    headers.extend([text] * colspan)
-        
-        # Extract rows honoring both colspan and rowspan (HTML table model).
-        # A cell with rowspan="N" is duplicated down into the N-1 continuation
-        # rows it occupies within its row group.
-        # The HTML table model places <tfoot> rows LAST, regardless of source
-        # position (WHATWG "table.rows" getter: thead rows, then body rows
-        # in tree order, then tfoot rows in tree order). lxml preserves the
-        # source position of <tfoot>, so a single document-order XPath union
-        # over all row groups would emit a <tfoot> placed before <tbody>
-        # (valid HTML4/HTML5) at the top of the body. Iterating the non-footer
-        # row groups (<thead>, bare <tr> children, <tbody>) in document order
-        # -- the same union the rowspan carry-down relies on for its group
-        # -transition (current_group / pending.clear()) semantics -- then
-        # appending <tfoot> rows, keeps footer rows at the end while
-        # preserving every existing group-boundary behaviour.
-        rows = []
-        pending = {}  # col_index -> (value, rows_remaining)
-        current_group = None
-        ordered_rows = list(table.xpath("./tr | ./thead/tr | ./tbody/tr"))
-        ordered_rows += list(table.xpath("./tfoot/tr"))
-        ordered_remaining = self._build_group_remaining(ordered_rows)
-        for row in ordered_rows:
-            row_group = row.getparent()
-            if row_group is not current_group:
-                pending.clear()
-                current_group = row_group
-            if row_group.tag == "thead":
-                continue
-            row_data = []
-            col = 0
+            # Flat tables retain the original projection: the last th row of
+            # thead, or only the first all-th body row, supplies the headings.
+            heads = [row for row, tr in zip(cells, ordered_rows) if tr.getparent().tag == "thead"]
+            if heads:
+                cells = [row for row, tr in zip(cells, ordered_rows) if tr.getparent().tag != "thead"]
+            elif cells:
+                if ordered_rows[0].getparent().tag != "tfoot" and all(c.tag == "th" for c in cells[0]):
+                    headers = [text(c) for c in cells[0]]
+                cells = [[c for c in row if c.tag == "td"] for row in cells]
+            width = 0
+            for row in heads:
+                labels = [text(c) for c in row if c.tag == "th"]
+                if labels:
+                    headers = labels
+                    width = max(width, len(labels))
+            headers.extend([""] * (width - len(headers)))
+            has_headers = bool(heads or headers)
+            cells = [row for row in cells if row]
+            widest = max(map(len, cells), default=0)
+            max_columns = len(headers) or widest
+            padding = max(max_columns, widest) * len(cells) - sum(map(len, cells))
+            if padding:
+                try:
+                    budget.reserve(4 * padding)
+                except TableGridError:
+                    plain = True
+                    max_columns = max(max_columns, widest)
 
-            def append_pending():
-                nonlocal col
-                value, remaining = pending[col]
-                row_data.append(value)
-                if remaining == 1:
-                    pending.pop(col)
-                else:
-                    pending[col] = (value, remaining - 1)
-                col += 1
-
-            # When a <thead> is present, headers come from <thead>; any <th> in
-            # <tbody> is a row-header label and must occupy a grid column (HTML
-            # table model). With no <thead>, the first row may have been adopted
-            # as headers, so keep ./td only to avoid re-emitting it as data.
-            cell_selector = "./td|./th" if thead_rows else "./td"
-            for cell in row.xpath(cell_selector):
-                # Fill columns still occupied by an earlier rowspan before
-                # consuming this row's own cell.
-                while col in pending:
-                    append_pending()
-                text = self._cached_cell_text(cell, table_depth, text_cache)
-                colspan = self._cell_span(cell, "colspan")
-                rowspan = self._cell_span(cell, "rowspan")
-                if rowspan == 0:
-                    rowspan = ordered_remaining[row]
-                for _ in range(colspan):
-                    row_data.append(text)
-                    if rowspan > 1:
-                        pending[col] = (text, rowspan - 1)
-                    col += 1
-            # A blank continuation row still consumes a pending span. Fill
-            # holes before a later pending column, but never consume a span
-            # created by the current row.
-            last_pending_col = max(
-                (index for index in pending if index >= col), default=-1
-            )
-            while col <= last_pending_col:
-                if col in pending:
-                    append_pending()
-                else:
-                    row_data.append("")
-                    col += 1
-            if row_data:
-                rows.append(row_data)
-        
-        # Align rows with headers
-        max_columns = len(headers) if headers else (
-            max(len(row) for row in rows) if rows else 0
-        )
-        aligned_rows = []
-        for row in rows:
-            aligned = row[:max_columns] + [''] * (max_columns - len(row))
-            aligned_rows.append(aligned)
-        
-        # Generate default headers if none found
-        has_headers = bool(thead_rows) or bool(headers)
-        if not headers and max_columns > 0:
+        if not headers:
             headers = [f"Column {i+1}" for i in range(max_columns)]
-        
+        aligned_rows = []
+        for row in cells:
+            values = [text(c) for c in row[:max_columns]]
+            if not plain:
+                values.extend([""] * (max_columns - len(values)))
+            aligned_rows.append(values)
+
         # Build metadata
         metadata = {
             "row_count": len(aligned_rows),
