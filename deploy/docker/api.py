@@ -2104,6 +2104,9 @@ async def stream_results(
         if preview is not None:
             yield b""  # Flush lazy ASGI headers before a droppable body write.
         async for result in results_gen:
+            if preview is not None:
+                # Previews require one URL. Release the crawl before its result can block on the reader.
+                await results_gen.aclose()
             try:
                 server_memory_mb = _get_memory_mb()
                 crash_telemetry = getattr(result, "renderer_crash_telemetry", None)

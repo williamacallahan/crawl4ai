@@ -2,6 +2,7 @@
 
 import asyncio
 from base64 import b64decode
+from dataclasses import replace
 from io import BytesIO
 import json
 
@@ -93,7 +94,7 @@ async def site(monkeypatch, server_module, page_budget):
 
 async def stream(app, url, *, preview=True, config=None, stall=False, fields=None,
                  preview_seen=None, disconnect_after=None, response_headers=None,
-                 browser_config=None, spec_version='2.3', on_end=None):
+                 browser_config=None, spec_version='2.3', on_end=None, before_result_write=None):
     body = {'urls': [url], 'crawler_config': config or {}, 'result_fields': fields,
             'browser_config': browser_config or {}}
     if preview:
@@ -118,6 +119,8 @@ async def stream(app, url, *, preview=True, config=None, stall=False, fields=Non
         elif chunk := message.get('body'):
             record = json.loads(chunk)
             kind = record.get('type', record.get('status', 'result'))
+            if kind == 'result' and before_result_write is not None:
+                await before_result_write()
             if stall == 'slow' and not chunks:
                 await asyncio.sleep(5.2)
             elif stall == 'drain' and kind == 'result':
@@ -262,6 +265,39 @@ async def test_pipelined_ordinary_result_cannot_inherit_preview(server_module, s
         assert ordinary is not None
     result, end = map(json.loads, ordinary.result())
     assert result['status_code'] == 403 and 'preview_void' not in result
+    assert end == {'status': 'completed'}
+
+
+async def test_stalled_preview_result_does_not_block_another_crawl(server_module, site, monkeypatch, page_budget):
+    monkeypatch.setattr(crawler_pool, 'ADMISSION', replace(crawler_pool.ADMISSION, admission_wait_seconds=.5))
+    monkeypatch.setattr(crawler_pool, 'ADMISSION_SEM', asyncio.BoundedSemaphore(1))
+    monkeypatch.setattr(crawler_pool, 'MAX_BROWSER_INSTANCES', 1)
+    writing, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause_result():
+        writing.set()
+        await resume.wait()
+
+    # Occupy the other replica slot. The next crawl also needs a different
+    # browser config, so it can only replace an idle browser in the one-entry pool.
+    with await page_budget.acquire(0):
+        async with asyncio.TaskGroup() as requests:
+            stalled = requests.create_task(stream(server_module.app, site[0] + '/normal',
+                                                   before_result_write=pause_result))
+            try:
+                async with asyncio.timeout(10):
+                    await writing.wait()
+                    second = await stream(server_module.app, site[0] + '/other', preview=False,
+                                          browser_config={'viewport_width': 1500})
+                records = list(map(json.loads, second))
+                assert len(records) == 2 and records[0]['success'], records
+                assert records[0]['url'] == site[0] + '/other'
+                assert records[1] == {'status': 'completed'}
+                assert not stalled.done()
+            finally:
+                resume.set()
+    picture, result, end = map(json.loads, stalled.result())
+    assert picture['type'] == 'preview' and result['success'] and 'preview_void' not in result
     assert end == {'status': 'completed'}
 
 
