@@ -26,6 +26,7 @@ from typing import Dict, List, Optional
 from api import (
     CrawlResponse,
     MarkdownFailure,
+    PREVIEWS,
     _raise_for_crawl_failure,
     handle_crawl_request,
     handle_llm_qa,
@@ -68,7 +69,6 @@ from security_headers import UI_PREFIXES, SecurityHeadersMiddleware
 from job import init_job_router
 from mcp_bridge import attach_mcp, mcp_tool
 from monitor_routes import router as monitor_router
-from prometheus_client import Counter
 from prometheus_fastapi_instrumentator import Instrumentator
 from rank_bm25 import BM25Okapi
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -1583,9 +1583,6 @@ async def crawl_stream(
         crawl_request=crawl_request,
         preview=requested and config['crawler'].get('previews_enabled', False),
     )
-
-
-PREVIEWS = Counter("crawl4ai_previews_total", "Early picture outcome", ["reason"])
 
 
 class CrawlStream(StreamingResponse):

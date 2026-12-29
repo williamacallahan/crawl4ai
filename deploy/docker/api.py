@@ -33,6 +33,7 @@ from fastapi.background import BackgroundTasks
 from fastapi.responses import JSONResponse
 from hook_registry import HookValidationError, build_declarative_hooks
 from llm_broker import LLMProviderNotAllowed
+from prometheus_client import Counter
 from redis import asyncio as aioredis
 from redis.exceptions import RedisError
 from redis_config import run_lua_script
@@ -105,6 +106,11 @@ from crawl4ai.utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Server app instances share this module and its process-wide collector.
+if "PREVIEWS" not in globals():
+    PREVIEWS = Counter("crawl4ai_previews_total", "Early picture outcome", ["reason"])
+
 LLM_PERMIT_KEY = "crawl4ai:llm:permit:v1"
 # redis-py resends a command whose reply was lost, so acquisition must be
 # idempotent per token: a replayed SET NX would find our own permit and report
