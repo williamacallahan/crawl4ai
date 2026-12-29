@@ -465,9 +465,14 @@ class ManagedBrowser:
             ])
         # --no-sandbox is an operator policy, supplied explicitly through
         # BrowserConfig.extra_args when the runtime cannot use Chromium's sandbox.
-        # Keep software WebGL available when hardware acceleration is off.
+        # GPU flags disable WebGL which anti-bot sensors detect as headless.
+        # Keep WebGL working (via SwiftShader) when stealth mode is active.
         if not config.enable_stealth:
-            flags.extend(["--disable-gpu", "--disable-gpu-compositing"])
+            flags.extend([
+                "--disable-gpu",
+                "--disable-gpu-compositing",
+                "--disable-software-rasterizer",
+            ])
         if config.memory_saving_mode:
             flags.extend([
                 "--aggressive-cache-discard",
@@ -481,6 +486,7 @@ class ManagedBrowser:
                 "--disable-remote-fonts",
                 "--disable-images",
                 "--disable-javascript",
+                "--disable-software-rasterizer",
                 "--disable-dev-shm-usage",
             ])
         # proxy support — only pass server URL, never credentials.
@@ -1798,6 +1804,7 @@ class BrowserManager:
         args = [
             "--disable-gpu",
             "--disable-gpu-compositing",
+            "--disable-software-rasterizer",
             "--disable-dev-shm-usage",
             "--no-first-run",
             "--no-default-browser-check",
@@ -1839,6 +1846,7 @@ class BrowserManager:
                     "--disable-remote-fonts",
                     "--disable-images",
                     "--disable-javascript",
+                    "--disable-software-rasterizer",
                     "--disable-dev-shm-usage",
                 ]
             )

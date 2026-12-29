@@ -30,18 +30,21 @@ async def test_preview_waits_for_heading_and_ancestor_opacity():
         }""")
         assert await page.evaluate(qualifies) == 'heading_fade'
         await page.evaluate("document.querySelector('h1 span').style.opacity = 1")
-        assert await page.evaluate(qualifies) == 'eligible'
+        verdict = await page.evaluate(qualifies)
+        assert isinstance(verdict, list) and verdict[0] == 'eligible' and len(verdict) == 5
+        _, left, top, right, bottom = verdict
+        assert 0 <= left < right <= 1 and 0 <= top < bottom <= 1
         await page.set_content('<h1 style="margin:0">Heading halfway through an opening animation</h1>'
                                '<div style="position:fixed;inset:0 auto 0 0;width:150px;background:black"></div>')
-        assert await page.evaluate(qualifies) != 'eligible'
+        assert isinstance(await page.evaluate(qualifies), str)
         await page.set_content('<h1 style="margin-top:300px">Clear heading behind an opening animation</h1>'
                                '<div style="position:fixed;inset:0;z-index:10;clip-path:inset(0 0 85% 0);background:black"></div>')
-        assert await page.evaluate(qualifies) != 'eligible'
+        assert isinstance(await page.evaluate(qualifies), str)
         for style in ['color:transparent', 'position:absolute;top:1000px', '-webkit-text-fill-color:transparent']:
             await page.set_content(f'<body><p style="{style}">Long but not painted</p></body>')
-            assert await page.evaluate(qualifies) != 'eligible'
+            assert isinstance(await page.evaluate(qualifies), str)
         await page.set_content('<body>' + '<i></i>' * 5000 + '<p>Beyond the sample</p></body>')
-        assert await page.evaluate(qualifies) != 'eligible'
+        assert isinstance(await page.evaluate(qualifies), str)
 
 
 @pytest.mark.browser
@@ -87,7 +90,7 @@ async def test_preview_distinguishes_splashes_from_backgrounds():
         for name, html in {**covered, **painted}.items():
             await page.evaluate('html => document.body.innerHTML = html', html)
             verdict = await evaluate(session, world, check)
-            if (verdict == 'eligible') != (name in painted):
+            if (isinstance(verdict, list) and verdict[0] == 'eligible') != (name in painted):
                 failures[name] = verdict
         assert not failures
         await page.evaluate('''() => {

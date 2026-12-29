@@ -113,8 +113,8 @@ class CancelOnDisconnectMiddleware:
     page-budget slot until the crawl ends or hits limits.wall_clock_s. This
     waits on ``receive()`` exactly as Starlette's StreamingResponse does
     (listen_for_disconnect), once the body is consumed so it never takes body
-    bytes from the handler. The crawl stream delegates disconnects here too:
-    ASGI 2.4 otherwise checks only on a write, long after the client has left.
+    bytes from the handler. A started response is left to finish: a stream
+    handles its own disconnect, and nothing remains to free.
     """
 
     def __init__(self, app, paths: frozenset[str]):
@@ -147,7 +147,7 @@ class CancelOnDisconnectMiddleware:
             await body_consumed.wait()
             while (await receive())["type"] != "http.disconnect":
                 pass
-            if not response_started or scope["path"] == "/crawl/stream":
+            if not response_started:
                 disconnected = True
                 handler.cancel()
 

@@ -63,6 +63,9 @@ class TableExtractionStrategy(ABC):
                 log_method(message=message, tag=tag, **kwargs)
 
 
+MAX_EXPANDED_TABLE_CELLS = 50_000
+
+
 class DefaultTableExtraction(TableExtractionStrategy):
     """
     Default table extraction strategy that implements the current Crawl4AI table extraction logic.
@@ -110,6 +113,38 @@ class DefaultTableExtraction(TableExtractionStrategy):
         return "".join(
             cell.xpath(f".//text()[count(ancestor::table) = {table_depth}]")
         ).strip()
+
+    @classmethod
+    def _cached_cell_text(
+        cls,
+        cell: etree.Element,
+        table_depth: int,
+        text_cache: Optional[Dict[etree.Element, str]],
+    ) -> str:
+        """Return table-owned cell text, reusing a per-table cache when provided."""
+        if text_cache is None:
+            return cls._cell_text(cell, table_depth)
+        cached = text_cache.get(cell)
+        if cached is None:
+            cached = cls._cell_text(cell, table_depth)
+            text_cache[cell] = cached
+        return cached
+
+    @staticmethod
+    def _build_group_remaining(rows: List[etree.Element]) -> Dict[etree.Element, int]:
+        """Map each row to its remaining row count within its contiguous row group."""
+        remaining: Dict[etree.Element, int] = {}
+        current_group = None
+        count = 0
+        for row in reversed(rows):
+            row_group = row.getparent()
+            if row_group is current_group:
+                count += 1
+            else:
+                current_group = row_group
+                count = 1
+            remaining[row] = count
+        return remaining
     
     def extract_tables(self, element: etree.Element, **kwargs) -> List[Dict[str, Any]]:
         """
@@ -131,10 +166,15 @@ class DefaultTableExtraction(TableExtractionStrategy):
         tables = element.xpath(".//table")
         
         for table in tables:
+            text_cache: Dict[etree.Element, str] = {}
             # Check if this is a data table (not a layout table)
-            if self.is_data_table(table, table_score_threshold=score_threshold):
+            if self._is_data_table(table, score_threshold, text_cache):
                 try:
-                    table_data = self.extract_table_data(table)
+                    table_data = self._extract_table_data(
+                        table,
+                        text_cache,
+                        max_cells=int(kwargs.get("max_cells", MAX_EXPANDED_TABLE_CELLS)),
+                    )
                     
                     # Apply minimum size filters if specified
                     if self.min_rows > 0 and len(table_data.get("rows", [])) < self.min_rows:
@@ -164,6 +204,15 @@ class DefaultTableExtraction(TableExtractionStrategy):
         Returns:
             True if the table scores above the threshold, False otherwise
         """
+        threshold = kwargs.get("table_score_threshold", self.table_score_threshold)
+        return self._is_data_table(table, threshold, None)
+
+    def _is_data_table(
+        self,
+        table: etree.Element,
+        threshold: int,
+        text_cache: Optional[Dict[etree.Element, str]],
+    ) -> bool:
         score = 0
         
         # Only score rows and cells owned by this table. Descendants of a nested
@@ -199,7 +248,8 @@ class DefaultTableExtraction(TableExtractionStrategy):
         if not rows:
             return False
         
-        col_counts = [len(row.xpath("./td|./th")) for row in rows]
+        row_cells = [row.xpath("./td|./th") for row in rows]
+        col_counts = [len(cells) for cells in row_cells]
         if col_counts:
             avg_cols = sum(col_counts) / len(col_counts)
             variance = sum((c - avg_cols)**2 for c in col_counts) / len(col_counts)
@@ -214,9 +264,9 @@ class DefaultTableExtraction(TableExtractionStrategy):
         
         # Text density
         total_text = sum(
-            len(self._cell_text(cell, table_depth))
-            for row in rows 
-            for cell in row.xpath("./td|./th")
+            len(self._cached_cell_text(cell, table_depth, text_cache))
+            for cells in row_cells
+            for cell in cells
         )
         total_tags = len(table.xpath(
             f".//*[count(ancestor::table) = {table_depth}]"
@@ -237,16 +287,15 @@ class DefaultTableExtraction(TableExtractionStrategy):
             if avg_cols >= 2:
                 score += 2
         
-        threshold = kwargs.get("table_score_threshold", self.table_score_threshold)
         return score >= threshold
     
-    def extract_table_data(self, table: etree.Element) -> Dict[str, Any]:
+    def extract_table_data(self, table: etree.Element, **kwargs) -> Dict[str, Any]:
         """
         Extract structured data from a table element.
-        
+
         Args:
             table: The table element to extract data from
-            
+
         Returns:
             Dictionary containing:
                 - headers: List of column headers
@@ -255,6 +304,19 @@ class DefaultTableExtraction(TableExtractionStrategy):
                 - summary: Table summary attribute if present
                 - metadata: Additional metadata about the table
         """
+        return self._extract_table_data(
+            table,
+            None,
+            max_cells=int(kwargs.get("max_cells", MAX_EXPANDED_TABLE_CELLS)),
+        )
+
+    def _extract_table_data(
+        self,
+        table: etree.Element,
+        text_cache: Optional[Dict[etree.Element, str]],
+        *,
+        max_cells: int = MAX_EXPANDED_TABLE_CELLS,
+    ) -> Dict[str, Any]:
         # Extract caption and summary
         caption = table.xpath("./caption/text()")
         caption = caption[0].strip() if caption else ""
@@ -270,8 +332,10 @@ class DefaultTableExtraction(TableExtractionStrategy):
         # headers (hierarchical headers, pivot tables, financial filings) and
         # surfacing duplicate/degenerate labels from the top row only.
         headers = []
+        header_grid: List[List[str]] = []
         thead_rows = table.xpath("./thead/tr")
         if thead_rows:
+            thead_remaining = self._build_group_remaining(thead_rows)
             pending = {}  # col_index -> (value, rows_remaining)
             current_group = None
             header_row_data = []
@@ -303,11 +367,11 @@ class DefaultTableExtraction(TableExtractionStrategy):
                 for cell in row.xpath("./th"):
                     while col in pending:
                         append_pending()
-                    text = self._cell_text(cell, table_depth)
+                    text = self._cached_cell_text(cell, table_depth, text_cache)
                     colspan = self._cell_span(cell, "colspan")
                     rowspan = self._cell_span(cell, "rowspan")
                     if rowspan == 0:
-                        rowspan = len(row.xpath("following-sibling::tr")) + 1
+                        rowspan = thead_remaining[row]
                     for _ in range(colspan):
                         row_data.append(text)
                         if rowspan > 1:
@@ -329,6 +393,7 @@ class DefaultTableExtraction(TableExtractionStrategy):
                 if row_data:
                     header_grid_width = max(header_grid_width, len(row_data))
                     header_row_data = row_data
+                    header_grid.append(row_data)
             headers = list(header_row_data) + [""] * (
                 header_grid_width - len(header_row_data)
             )
@@ -342,9 +407,11 @@ class DefaultTableExtraction(TableExtractionStrategy):
             first_row = table.xpath("./tr | ./tbody/tr")
             if first_row and not first_row[0].xpath("./td"):
                 for cell in first_row[0].xpath("./th"):
-                    text = self._cell_text(cell, table_depth)
+                    text = self._cached_cell_text(cell, table_depth, text_cache)
                     colspan = self._cell_span(cell, "colspan")
                     headers.extend([text] * colspan)
+                if headers:
+                    header_grid.append(list(headers))
         
         # Extract rows honoring both colspan and rowspan (HTML table model).
         # A cell with rowspan="N" is duplicated down into the N-1 continuation
@@ -361,14 +428,19 @@ class DefaultTableExtraction(TableExtractionStrategy):
         # appending <tfoot> rows, keeps footer rows at the end while
         # preserving every existing group-boundary behaviour.
         rows = []
+        row_headers: List[str] = []
+        has_row_headers = False
         pending = {}  # col_index -> (value, rows_remaining)
+        row_header_pending: Dict[int, Tuple[str, int]] = {}
         current_group = None
         ordered_rows = list(table.xpath("./tr | ./thead/tr | ./tbody/tr"))
         ordered_rows += list(table.xpath("./tfoot/tr"))
+        ordered_remaining = self._build_group_remaining(ordered_rows)
         for row in ordered_rows:
             row_group = row.getparent()
             if row_group is not current_group:
                 pending.clear()
+                row_header_pending.clear()
                 current_group = row_group
             if row_group.tag == "thead":
                 continue
@@ -387,19 +459,19 @@ class DefaultTableExtraction(TableExtractionStrategy):
 
             # When a <thead> is present, headers come from <thead>; any <th> in
             # <tbody> is a row-header label and must occupy a grid column (HTML
-            # table model). With no <thead>, the first row may have been adopted
-            # as headers, so keep ./td only to avoid re-emitting it as data.
+            # table model). With no <thead>, keep ./td in rows to avoid breaking
+            # headerless callers and record body <th> labels in row_headers.
             cell_selector = "./td|./th" if thead_rows else "./td"
             for cell in row.xpath(cell_selector):
                 # Fill columns still occupied by an earlier rowspan before
                 # consuming this row's own cell.
                 while col in pending:
                     append_pending()
-                text = self._cell_text(cell, table_depth)
+                text = self._cached_cell_text(cell, table_depth, text_cache)
                 colspan = self._cell_span(cell, "colspan")
                 rowspan = self._cell_span(cell, "rowspan")
                 if rowspan == 0:
-                    rowspan = len(row.xpath("following-sibling::tr")) + 1
+                    rowspan = ordered_remaining[row]
                 for _ in range(colspan):
                     row_data.append(text)
                     if rowspan > 1:
@@ -419,29 +491,96 @@ class DefaultTableExtraction(TableExtractionStrategy):
                     col += 1
             if row_data:
                 rows.append(row_data)
-        
-        # Align rows with headers
-        max_columns = len(headers) if headers else (
-            max(len(row) for row in rows) if rows else 0
-        )
-        aligned_rows = []
-        for row in rows:
-            aligned = row[:max_columns] + [''] * (max_columns - len(row))
-            aligned_rows.append(aligned)
-        
-        # Generate default headers if none found
+                if not thead_rows:
+                    labels: List[str] = []
+                    th_col = 0
+
+                    def consume_pending_row_header():
+                        nonlocal th_col
+                        label, remaining = row_header_pending[th_col]
+                        if label:
+                            labels.append(label)
+                        if remaining == 1:
+                            row_header_pending.pop(th_col)
+                        else:
+                            row_header_pending[th_col] = (label, remaining - 1)
+                        th_col += 1
+
+                    for th in row.xpath("./th"):
+                        while th_col in row_header_pending:
+                            consume_pending_row_header()
+                        text = self._cached_cell_text(th, table_depth, text_cache)
+                        colspan = self._cell_span(th, "colspan")
+                        rowspan = self._cell_span(th, "rowspan")
+                        if rowspan == 0:
+                            rowspan = ordered_remaining[row]
+                        if text:
+                            labels.append(text)
+                        for _ in range(colspan):
+                            if rowspan > 1:
+                                row_header_pending[th_col] = (text, rowspan - 1)
+                            th_col += 1
+                    last_th_pending = max(
+                        (index for index in row_header_pending if index >= th_col),
+                        default=-1,
+                    )
+                    while th_col <= last_th_pending:
+                        if th_col in row_header_pending:
+                            consume_pending_row_header()
+                        else:
+                            th_col += 1
+                    joined_label = " > ".join(label for label in labels if label)
+                    if joined_label:
+                        has_row_headers = True
+                    row_headers.append(joined_label)
+
+        # Never truncate body cells when a body row is wider than the headers;
+        # skip rectangular padding when expanded cells exceed the cell budget.
+        max_row_width = max((len(row) for row in rows), default=0)
+        max_columns = max(len(headers), max_row_width)
+        padding_skipped = max_cells > 0 and (len(rows) * max_columns) > max_cells
+        if padding_skipped:
+            aligned_rows = rows
+        else:
+            aligned_rows = [
+                row + [""] * (max_columns - len(row))
+                for row in rows
+            ]
+
+        # Generate default headers if none found; pad existing headers without truncating body rows.
         has_headers = bool(thead_rows) or bool(headers)
-        if not headers and max_columns > 0:
+        if not headers and max_columns > 0 and not padding_skipped:
             headers = [f"Column {i+1}" for i in range(max_columns)]
-        
+        elif headers and len(headers) < max_columns and not padding_skipped:
+            headers.extend([""] * (max_columns - len(headers)))
+
+        # Build backward-compatible hierarchical header paths for multi-row <thead>.
+        header_paths: Optional[List[str]] = None
+        if len(header_grid) > 1 and not padding_skipped:
+            header_paths = []
+            for col_idx in range(max_columns):
+                parts: List[str] = []
+                for grid_row in header_grid:
+                    label = grid_row[col_idx] if col_idx < len(grid_row) else ""
+                    if label and (not parts or parts[-1] != label):
+                        parts.append(label)
+                header_paths.append(" > ".join(parts))
+
         # Build metadata
         metadata = {
             "row_count": len(aligned_rows),
             "column_count": max_columns,
             "has_headers": has_headers,
+            "header_row_count": len(header_grid),
             "has_caption": bool(caption),
             "has_summary": bool(summary)
         }
+        if padding_skipped:
+            metadata["padding_skipped_cell_budget"] = True
+            metadata["cell_budget"] = max_cells
+            metadata["max_row_width"] = max_row_width
+        if has_row_headers:
+            metadata["has_row_headers"] = True
         
         # Add table attributes that might be useful
         if table.get("id"):
@@ -449,13 +588,18 @@ class DefaultTableExtraction(TableExtractionStrategy):
         if table.get("class"):
             metadata["class"] = table.get("class")
         
-        return {
+        result = {
             "headers": headers,
             "rows": aligned_rows,
             "caption": caption,
             "summary": summary,
             "metadata": metadata
         }
+        if header_paths is not None:
+            result["header_paths"] = header_paths
+        if has_row_headers:
+            result["row_headers"] = row_headers
+        return result
 
 
 class NoTableExtraction(TableExtractionStrategy):

@@ -322,12 +322,10 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
         )
         current = element
         while current is not None:
-            if (
-                current.text
-                and len(current.text_content().split())
-                >= image_description_min_word_threshold
-            ):
-                return current.text_content().strip()
+            if current.text:
+                candidate_text = current.text_content()
+                if len(candidate_text.split()) >= image_description_min_word_threshold:
+                    return candidate_text.strip()
             current = current.getparent()
         return None
 
@@ -595,31 +593,36 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
             "th",
         }
 
-        for el in reversed(list(root.iterdescendants())):
+        # Check root and its ancestors once instead of walking ancestors per node.
+        ancestor = root.getparent()
+        while ancestor is not None:
+            if ancestor.tag in ("pre", "code"):
+                return root
+            ancestor = ancestor.getparent()
+        if root.tag in ("pre", "code"):
+            return root
+
+        # Single top-down DFS skipping descendants of <pre>/<code> so whitespace
+        # spans inside code blocks stay untouched while empty <pre>/<code> tags
+        # outside code blocks remain eligible for removal.
+        stack = list(reversed(root))
+        candidates = []
+        while stack:
+            el = stack.pop()
             if not isinstance(el, lhtml.HtmlElement):
                 continue
+            candidates.append(el)
+            if el.tag not in ("pre", "code") and len(el):
+                stack.extend(reversed(el))
 
-            if el.tag in bypass_tags:
+        for el in reversed(candidates):
+            if el.tag in bypass_tags or len(el):
                 continue
 
-            # Skip elements inside <pre> or <code> tags where whitespace is significant
-            # This preserves whitespace-only spans (e.g., <span class="w"> </span>) in code blocks
-            is_in_code_block = False
-            ancestor = el.getparent()
-            while ancestor is not None:
-                if ancestor.tag in ("pre", "code"):
-                    is_in_code_block = True
-                    break
-                ancestor = ancestor.getparent()
-
-            if is_in_code_block:
-                continue
-
-            text_content = (el.text_content() or "").strip()
-            if (
-                len(text_content.split()) < word_count_threshold
-                and not el.getchildren()
-            ):
+            # Leaf element: text_content() equals (el.text or "") with no subtree walk.
+            raw_text = el.text or ""
+            text_content = raw_text.strip()
+            if len(text_content.split()) < word_count_threshold:
                 parent = el.getparent()
                 if parent is not None:
                     # Preserve .tail text before removing the element
@@ -627,7 +630,7 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
                     prev = el.getprevious()
                     has_before = prev is not None or bool((parent.text or "").strip())
                     has_after = bool((tail or "").strip()) or el.getnext() is not None
-                    if el.text and not text_content and has_before and has_after:
+                    if raw_text and not text_content and has_before and has_after:
                         # Keep a separator between words a whitespace-only element
                         # split; at an edge it would land inside "[ link]" or "##  ".
                         tail = " " + (tail or "")

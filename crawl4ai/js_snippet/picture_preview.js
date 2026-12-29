@@ -1,6 +1,7 @@
 visibility => () => {
     // The CDP isolated world owns this clock, even when the page replaces performance.now.
     const now = Performance.prototype.now.bind(performance);
+    document.body?.getBoundingClientRect();  // Layout the page already owes is not this check's cost.
     const deadline = now() + 25;
     const expired = () => now() >= deadline;
     if (!document.body || !performance.getEntriesByName('first-contentful-paint').length) return 'no_frame';
@@ -18,11 +19,12 @@ visibility => () => {
         const node = overlays.nextNode();
         if (!node) break;
         if (i >= 20000 || expired()) return 'limit';
-        if (getComputedStyle(node).pointerEvents === 'none') covers.push({node, box: node.getBoundingClientRect()});
+        const box = node.getBoundingClientRect();
+        if (inView(box) && getComputedStyle(node).pointerEvents === 'none') covers.push({node, box});
     }
     const walk = document.createTreeWalker(document.body, NodeFilter.SHOW_ALL);
     const range = document.createRange();
-    let letters = 0, heading = null, examined = 0;
+    let letters = 0, heading = null, examined = 0, ink = null;
     for (let i = 0; i < 1536; i++) {
         if (expired()) return 'limit';
         const node = walk.nextNode();
@@ -53,11 +55,14 @@ visibility => () => {
             }
             const left = Math.max(0, rect.left), right = Math.min(width, rect.right);
             const y = (Math.max(0, rect.top) + Math.min(height, rect.bottom)) / 2;
-            const samples = heading ? Math.ceil((right - left) / 36) : 1;
+            const samples = heading ? Math.min(3, Math.ceil((right - left) / 36)) : 1;
             for (let i = 0; i < samples; i++) {
                 if (++examined > 192 || expired()) return 'limit';
                 const hit = document.elementFromPoint(left + (i + .5) * (right - left) / samples, y);
-                if (hit && (hit === el || heading?.contains(hit))) painted = true;
+                if (hit && (hit === el || heading?.contains(hit))) {
+                    painted = true;
+                    ink = [rect.left / innerWidth, rect.top / innerHeight, rect.right / innerWidth, rect.bottom / innerHeight];
+                }
                 else if (heading) return 'heading_covered';
             }
         }
@@ -65,7 +70,7 @@ visibility => () => {
     }
     if (letters < 8) return 'too_little_visible_text';
     // A full-window transition can uncover the title before it clears the page.
-    for (let x = 32; x < width; x += 96) {
+    for (let x = 32; x < width; x += 400) {
         if (expired()) return 'limit';
         let el = document.elementFromPoint(x, 8);
         for (let i = 0; el && i < 8; i++, el = el.parentElement) {
@@ -74,5 +79,5 @@ visibility => () => {
             if (r.width >= width && r.height >= height) return 'transition';
         }
     }
-    return expired() ? 'limit' : 'eligible';
+    return expired() ? 'limit' : ['eligible', ...ink];
 }

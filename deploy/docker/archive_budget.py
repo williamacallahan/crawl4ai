@@ -31,11 +31,43 @@ import base64
 import errno
 import math
 import os
+import socket
+from typing import Any
 from urllib.parse import urljoin, urlparse
 
+from aiohttp.abc import AbstractResolver
 from redis_config import run_lua_script
 
 from fastapi import HTTPException, status
+
+
+class PinnedResolver(AbstractResolver):
+    """Resolve one validated hostname to its pinned IP without a second DNS lookup."""
+
+    def __init__(self, host: str, port: int, ip: str) -> None:
+        self._host = host.rstrip(".").lower()
+        self._port = port
+        self._ip = ip
+        self._family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+
+    async def resolve(
+        self, host: str, port: int = 0, family: int = socket.AF_UNSPEC
+    ) -> list[dict[str, Any]]:
+        if host.rstrip(".").lower() != self._host:
+            raise OSError(f"Refusing unpinned host resolution: {host}")
+        return [
+            {
+                "hostname": host,
+                "host": self._ip,
+                "port": port or self._port,
+                "family": self._family,
+                "proto": socket.IPPROTO_TCP,
+                "flags": socket.AI_NUMERICHOST,
+            }
+        ]
+
+    async def close(self) -> None:
+        return None
 
 FETCH_USER_AGENT = "aVentureBot/1.0 (+https://aventure.vc) crawl4ai"
 FETCH_TIMEOUT_SECONDS = 60.0
@@ -186,21 +218,60 @@ def _is_text_content_type(content_type) -> bool:
     )
 
 
-async def _default_opener(url: str, max_body_bytes: int):
+async def _default_opener(
+    url: str,
+    max_body_bytes: int,
+    *,
+    timeout_seconds: float | None = None,
+    enforce_egress: bool = False,
+    overflow_status_code: int = status.HTTP_502_BAD_GATEWAY,
+):
     """One GET with redirect following off; returns (status, headers, body).
 
     The body is read in chunks and reading stops once it passes
     ``max_body_bytes`` (0 = unbounded), so an oversized page never buffers in
-    full — ``fetch`` still answers the cap violation itself.
+    full — ``fetch`` still answers the cap violation itself. When
+    ``enforce_egress`` is True, dials only the egress proxy or the pinned IP
+    resolved by ``egress_broker.resolve_and_pin_async``.
     """
     import aiohttp
 
-    timeout = aiohttp.ClientTimeout(total=FETCH_TIMEOUT_SECONDS)
+    total_timeout = FETCH_TIMEOUT_SECONDS if timeout_seconds is None else max(0.05, timeout_seconds)
+    timeout = aiohttp.ClientTimeout(connect=min(10.0, total_timeout), total=total_timeout)
+    connector = None
+    request_kwargs: dict[str, Any] = {}
+    if enforce_egress:
+        from egress_broker import ALLOW_INSECURE_TLS, get_egress_proxy, resolve_and_pin_async
+
+        ssl_opt = False if ALLOW_INSECURE_TLS else None
+        proxy_url = get_egress_proxy()
+        if proxy_url:
+            connector = aiohttp.TCPConnector(ssl=ssl_opt)
+            request_kwargs["proxy"] = proxy_url
+        else:
+            target = await resolve_and_pin_async(url)
+            connector = aiohttp.TCPConnector(
+                resolver=PinnedResolver(target.host, target.port, target.ip),
+                ssl=ssl_opt,
+            )
     try:
         async with aiohttp.ClientSession(
-            timeout=timeout, headers={"User-Agent": FETCH_USER_AGENT},
+            connector=connector,
+            timeout=timeout,
+            headers={"User-Agent": FETCH_USER_AGENT},
         ) as session:
-            async with session.get(url, allow_redirects=False) as response:
+            async with session.get(url, allow_redirects=False, **request_kwargs) as response:
+                content_length = response.headers.get("content-length")
+                if max_body_bytes > 0 and content_length:
+                    try:
+                        declared = int(content_length)
+                    except ValueError:
+                        declared = -1
+                    if declared > max_body_bytes:
+                        raise HTTPException(
+                            status_code=overflow_status_code,
+                            detail="archive body exceeds max_body_bytes",
+                        )
                 chunks: list[bytes] = []
                 size = 0
                 async for chunk in response.content.iter_chunked(FETCH_CHUNK_BYTES):
@@ -209,6 +280,8 @@ async def _default_opener(url: str, max_body_bytes: int):
                     if 0 < max_body_bytes < size:
                         break
                 return response.status, dict(response.headers), b"".join(chunks)
+    except HTTPException:
+        raise
     except aiohttp.ClientError as exc:
         if _is_connection_refused(exc):
             raise _ArchiveUpstreamRefused(str(exc)) from exc
@@ -224,20 +297,33 @@ async def _default_opener(url: str, max_body_bytes: int):
 
 
 async def fetch(
-    redis, config: dict, url: str, *, opener=None, include_headers=False, binary=False,
+    redis,
+    config: dict,
+    url: str,
+    *,
+    opener=None,
+    include_headers=False,
+    binary=False,
+    max_body_bytes: int | None = None,
+    max_redirect_hops: int | None = None,
+    overflow_status_code: int = status.HTTP_502_BAD_GATEWAY,
+    timeout_seconds: float | None = None,
+    enforce_egress: bool = False,
 ) -> dict:
     """Reserve a budget slot, GET an archive.org URL, and return its body.
 
     Redirects are followed manually — one reservation per hop, at most
-    ``archive.max_redirect_hops`` hops — and a Location that leaves the archive
-    hosts stops the fetch with 502. The body is capped at
-    ``limits.max_body_bytes`` (0 = unbounded) and must be text (text/*, JSON,
-    or XML); violations answer 502 and 415. With ``binary`` the media-type gate
-    is skipped and the exact bytes return base64-encoded as ``bodyBase64``
-    (no ``body``); the cap, redirect, and budget rules are unchanged and ``url``
-    stays the final archive URL after the redirect chain. Archive 429/503 and refused
-    connections pause the node budget and raise ArchiveBudgetSpent; any other
-    archive status keeps its body for the caller to report.
+    ``archive.max_redirect_hops`` (or caller-provided ``max_redirect_hops``)
+    hops — and a Location that leaves the archive hosts stops the fetch with
+    502. The body is capped at ``max_body_bytes`` (falling back to
+    ``limits.max_body_bytes``; 0 = unbounded) and must be text (text/*, JSON,
+    or XML); violations answer ``overflow_status_code`` (default 502) and 415.
+    With ``binary`` the media-type gate is skipped and the exact bytes return
+    base64-encoded as ``bodyBase64`` (no ``body``); the cap, redirect, and
+    budget rules are unchanged and ``url`` stays the final archive URL after
+    the redirect chain. Archive 429/503 and refused connections pause the node
+    budget and raise ArchiveBudgetSpent; any other archive status keeps its
+    body for the caller to report.
 
     ``opener`` is the transport seam (defaults to aiohttp): called as
     ``opener(url, max_body_bytes)`` it returns ``(status, headers, body_bytes)``
@@ -253,11 +339,29 @@ async def fetch(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="archive budget store is not configured",
         )
-    max_body = int(config["limits"]["max_body_bytes"])
+    max_body = (
+        int(config["limits"]["max_body_bytes"])
+        if max_body_bytes is None
+        else int(max_body_bytes)
+    )
+    allowed_hops = (
+        int(config["archive"]["max_redirect_hops"])
+        if max_redirect_hops is None
+        else int(max_redirect_hops)
+    )
+    if allowed_hops <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="archive redirect exceeded max_redirect_hops",
+        )
     open_url = opener or _default_opener
     current = str(url)
     initial_status = None
-    for _hop in range(int(config["archive"]["max_redirect_hops"])):
+    for _hop in range(allowed_hops):
+        if enforce_egress:
+            from utils import validate_url_destination
+
+            await asyncio.to_thread(validate_url_destination, current)
         wait = await reserve(redis, config)
         if wait > 0:
             await asyncio.sleep(wait)
@@ -268,7 +372,20 @@ async def fetch(
         if pause_ms > 0:
             raise ArchiveBudgetSpent(pause_ms / 1000.0, node_name)
         try:
-            status_code, headers, body = await open_url(current, max_body)
+            if opener is None and (
+                enforce_egress
+                or timeout_seconds is not None
+                or overflow_status_code != status.HTTP_502_BAD_GATEWAY
+            ):
+                status_code, headers, body = await open_url(
+                    current,
+                    max_body,
+                    timeout_seconds=timeout_seconds,
+                    enforce_egress=enforce_egress,
+                    overflow_status_code=overflow_status_code,
+                )
+            else:
+                status_code, headers, body = await open_url(current, max_body)
         except _ArchiveUpstreamRefused:
             retry_after = await pause(redis, config)
             raise ArchiveBudgetSpent(retry_after, node())
@@ -295,7 +412,7 @@ async def fetch(
         )
     if 0 < max_body < len(body):
         raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
+            status_code=overflow_status_code,
             detail="archive body exceeds max_body_bytes",
         )
     content_type = _header(headers, "content-type") or ""

@@ -181,4 +181,6 @@ def test_shipped_browser_args_cap_raster_threads_for_default_and_visual_configs(
         assert "--num-raster-threads=2" in launch_args
         assert "--aggressive-cache-discard" in launch_args
         assert "--js-flags=--max-old-space-size=1280" in launch_args
-        assert "--disable-software-rasterizer" not in launch_args
+
+    assert "--disable-software-rasterizer" in default_cfg.extra_args
+    assert "--disable-software-rasterizer" not in visual_cfg.extra_args

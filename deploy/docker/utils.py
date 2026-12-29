@@ -203,6 +203,7 @@ DEFAULT_CONFIG = {
                 "--no-sandbox",
                 "--disable-dev-shm-usage",
                 "--disable-gpu",
+                "--disable-software-rasterizer",
                 "--allow-insecure-localhost",
                 "--ignore-certificate-errors",
             ],
