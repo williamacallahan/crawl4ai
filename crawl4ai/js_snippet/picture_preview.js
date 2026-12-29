@@ -1,11 +1,14 @@
-visibility => () => {
+visibility => (budgetMs = 25) => {
+    // The crop is in compositor pixels; layout and hit testing use CSS pixels.
+    const width = 1280 / devicePixelRatio, height = 900 / devicePixelRatio;
+    if (innerWidth < width || innerHeight < height) return 'viewport_too_small';
+    if (scrollY > 0) return 'scrolled';
+    if (!document.body || !performance.getEntriesByName('first-contentful-paint').length) return 'no_frame';
     // The CDP isolated world owns this clock, even when the page replaces performance.now.
     const now = Performance.prototype.now.bind(performance);
-    document.body?.getBoundingClientRect();  // Layout the page already owes is not this check's cost.
-    const deadline = now() + 25;
+    document.body.getBoundingClientRect();  // Layout the page already owes is not this check's cost.
+    const deadline = now() + budgetMs;
     const expired = () => now() >= deadline;
-    if (!document.body || !performance.getEntriesByName('first-contentful-paint').length) return 'no_frame';
-    const width = Math.min(1280, innerWidth), height = Math.min(900, innerHeight);
     const inView = r => r.width > 0 && r.height > 0 && r.right > 0 && r.bottom > 0 &&
         r.left < width && r.top < height;
     const wall = ':not(html,body):is(dialog[open], [role=dialog], [aria-modal=true], [id*=consent i], [class*=consent i], [id*=cookie i], [class*=cookie i])';

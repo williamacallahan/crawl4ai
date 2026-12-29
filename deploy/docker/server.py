@@ -1567,6 +1567,10 @@ async def crawl_stream(
     crawl_request: StreamCrawlRequest,
     _td: Dict = Depends(token_dep),
 ):
+    """Stream a crawl, optionally with one early picture from the top of the page.
+
+    The optional picture requires a viewport of at least 1280 × 900 device pixels.
+    """
     if not crawl_request.urls:
         raise HTTPException(400, "At least one URL required")
     if crawl_request.hooks and (crawl_request.hooks.hooks or crawl_request.hooks.code) and not HOOKS_ENABLED:
@@ -1598,8 +1602,8 @@ class CrawlStream(StreamingResponse):
         async def deliver(message):
             if disconnect.done():
                 return
-            write_limit = asyncio.get_running_loop().time() + 5
-            async with asyncio.timeout_at(min(self.deadline_at or write_limit, write_limit)):
+            # ASGI reports completion of the entire write, not its progress.
+            async with asyncio.timeout_at(self.deadline_at):
                 await send(message)
 
         async def run():
@@ -1629,6 +1633,8 @@ class CrawlStream(StreamingResponse):
 
 
 async def stream_process(crawl_request: CrawlRequestWithHooks, *, preview: bool = False):
+    # Uvicorn can schedule a pipelined request from the preceding stream's final send.
+    active_preview.set(None)
     # Prepare hooks config if provided.
     hooks_config = None
     if crawl_request.hooks and crawl_request.hooks.hooks:

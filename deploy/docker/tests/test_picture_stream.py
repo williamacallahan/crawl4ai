@@ -14,6 +14,7 @@ from prometheus_client import REGISTRY
 from auth import create_access_token
 import crawler_pool
 import utils
+from crawl4ai import picture_stream
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.browser]
 PAGE = '<main><h1>Field notes from the coast</h1><p>Observations from a long winter.</p></main>'
@@ -23,6 +24,11 @@ PAGE = '<main><h1>Field notes from the coast</h1><p>Observations from a long win
 async def site(monkeypatch, server_module, page_budget):
     monkeypatch.setattr(utils, 'ALLOW_INTERNAL_URLS', True)
     monkeypatch.setattr(server_module, 'redis', None)
+    # These tests assert transport and geometry, not the renderer's CPU time on shared CI.
+    load_preview = picture_stream.picture_script
+    monkeypatch.setattr(picture_stream, 'picture_script', lambda name: f'() => ({load_preview(name)})(250)')
+    monkeypatch.setattr(picture_stream, '_OBSERVATION_ATTEMPTS', 36)
+    monkeypatch.setattr(picture_stream, '_BUDGET_MISSES', 4)
     arrivals = asyncio.Event()
     preview_seen = asyncio.Event()
 
@@ -39,8 +45,9 @@ async def site(monkeypatch, server_module, page_budget):
             return web.Response(body=pdf.getvalue(), content_type='application/pdf')
         if request.path == '/failed':
             return web.Response(status=403, text='Access denied', content_type='text/html')
-        if request.path == '/oversize':
-            return web.Response(text=PAGE + '<!--' + 'x' * (8 * 1024 * 1024) + '-->', content_type='text/html')
+        if request.path in ('/large', '/oversize'):
+            size = 8 if request.path == '/oversize' else 4
+            return web.Response(text=PAGE + '<!--' + 'x' * (size * 1024 * 1024) + '-->', content_type='text/html')
         pages = {
             '/blank': '<main></main>',
             '/late': PAGE + '<script>setTimeout(()=>document.body.style.background="green",2200)</script>',
@@ -51,7 +58,18 @@ async def site(monkeypatch, server_module, page_budget):
             '/mask': '<main style="mask-image:linear-gradient(transparent,transparent)">' + PAGE + '</main>',
             '/clip': '<main style="clip-path:inset(100%)">' + PAGE + '</main>',
             '/replace': PAGE + '<script>fetch("/next").then(() => location.replace("/landing"))</script>',
+            '/reopen': PAGE + '''<script>fetch('/next').then(() => {
+                document.open();
+                document.write(`<!doctype html><main>
+                    <h1 id="landed">The new document is ready.</h1>
+                    <p>The field team returned to the coast in June to record changes in the salt marsh.</p>
+                    <p>They found new beds of cordgrass and fewer patches of standing water.</p>
+                </main>`);
+                document.close();
+            })</script>''',
             '/landing': PAGE + '<p id="landed">The new document is ready.</p>',
+            '/scrolled': '<div style="height:1000px"></div>' + PAGE + '<div style="height:1000px"></div>'
+                '<script>scrollTo(0, 1000)</script>',
             '/consent': PAGE + '<dialog open style="position:fixed;inset:0;width:100%;height:100%;margin:0">'
                 '<button onclick="this.remove()">Accept cookies</button></dialog>',
             '/override': '<script>window.getComputedStyle=()=>({opacity:1});'
@@ -74,8 +92,10 @@ async def site(monkeypatch, server_module, page_budget):
 
 
 async def stream(app, url, *, preview=True, config=None, stall=False, fields=None,
-                 preview_seen=None, disconnect_after=None, response_headers=None):
-    body = {'urls': [url], 'crawler_config': config or {}, 'result_fields': fields}
+                 preview_seen=None, disconnect_after=None, response_headers=None,
+                 browser_config=None, spec_version='2.3', on_end=None):
+    body = {'urls': [url], 'crawler_config': config or {}, 'result_fields': fields,
+            'browser_config': browser_config or {}}
     if preview:
         body['picture_stream'] = {}
     pending = True
@@ -96,20 +116,34 @@ async def stream(app, url, *, preview=True, config=None, stall=False, fields=Non
             if response_headers is not None:
                 response_headers.update(message['headers'])
         elif chunk := message.get('body'):
+            record = json.loads(chunk)
+            kind = record.get('type', record.get('status', 'result'))
             if stall == 'slow' and not chunks:
                 await asyncio.sleep(5.2)
-            elif stall == 'error' and json.loads(chunk).get('type') == 'preview':
+            elif stall == 'drain' and kind == 'result':
+                # Model one large ASGI write whose transport drains continuously.
+                drained = bytearray()
+                segment_size = (len(chunk) + 7) // 8
+                for offset in range(0, len(chunk), segment_size):
+                    await asyncio.sleep(.8)
+                    drained.extend(chunk[offset:offset + segment_size])
+                chunk = bytes(drained)
+            elif stall == 'slow-preview' and kind == 'preview':
+                await asyncio.sleep(.25)
+            elif stall == 'error' and kind == 'preview':
                 raise OSError('preview write failed')
-            elif stall and json.loads(chunk).get('type', 'result') == stall:
+            elif stall == kind:
                 await asyncio.Event().wait()
             chunks.append(chunk)
-            if preview_seen and json.loads(chunk).get('type') == 'preview':
+            if preview_seen and kind == 'preview':
                 preview_seen.set()
+        elif not message.get('more_body', False) and on_end is not None:
+            on_end()
 
     token = create_access_token({'sub': 'picture-stream-test'})
-    async with asyncio.timeout(12):
+    async with asyncio.timeout(18):
         await app({
-            'type': 'http', 'asgi': {'version': '3.0', 'spec_version': '2.4'},
+            'type': 'http', 'asgi': {'version': '3.0', 'spec_version': spec_version},
             'http_version': '1.1', 'method': 'POST', 'scheme': 'http',
             'path': '/crawl/stream', 'raw_path': b'/crawl/stream', 'query_string': b'',
             'root_path': '', 'server': ('localhost', 80), 'client': ('127.0.0.1', 80),
@@ -155,19 +189,24 @@ async def test_same_result_bytes(server_module, site, monkeypatch, path):
     assert observed == ordinary
 
 
-@pytest.mark.parametrize('path', ['/replace', '/oversize'])
+@pytest.mark.parametrize('path', ['/replace', '/reopen', '/oversize'])
 async def test_result_invalidates_preview(server_module, site, path):
     config = {'max_retries': 0}
-    if path == '/replace':
+    if path != '/oversize':
         config.update(wait_for='css:#landed', wait_for_timeout=6000)
     first, result, end = map(json.loads, await stream(
         server_module.app, site[0] + path, config=config, preview_seen=site[2],
     ))
-    assert first['type'] == 'preview' and result['preview_void'] is True
-    assert result['success'] is (path == '/replace')
+    assert first['type'] == 'preview'
+    assert result['success'] is (path != '/oversize'), result.get('error_message')
     if path == '/replace':
         assert result['redirected_url'] == site[0] + '/landing'
+    if path == '/reopen':
+        assert result['status_code'] == 200, result.get('error_message')
+        assert 'The new document is ready.' in result['html']
+        assert result['redirected_url'] == site[0] + '/reopen'
     assert end == {'status': 'completed'}
+    assert result.get('preview_void') is True
 
 
 @pytest.mark.parametrize('path', ['/consent', '/override', '/splash', '/filter', '/white', '/modern', '/mask', '/clip'])
@@ -178,14 +217,52 @@ async def test_no_preview_for_unpainted_or_covered_text(server_module, site, pat
         assert '<button' in result['html']
 
 
-async def test_slow_reader_loses_only_preview(server_module, site):
+@pytest.mark.parametrize('path,viewport', [
+    ('/scrolled', {}),
+    ('/normal', {'viewport_width': 1200, 'viewport_height': 900}),
+    ('/normal', {'viewport_width': 1280, 'viewport_height': 800}),
+])
+async def test_no_preview_outside_top_viewport(server_module, site, path, viewport):
+    result, end = map(json.loads, await stream(server_module.app, site[0] + path, browser_config=viewport))
+    assert result['success'] and end == {'status': 'completed'}
+
+
+@pytest.mark.parametrize('stall', ['preview', 'slow-preview'])
+async def test_slow_reader_loses_only_preview(server_module, site, stall):
     def drops():
         return REGISTRY.get_sample_value('crawl4ai_previews_total', {'reason': 'backpressure'}) or 0
 
     before = drops()
-    result, end = map(json.loads, await stream(server_module.app, site[0] + '/history', stall='preview'))
+    result, end = map(json.loads, await stream(server_module.app, site[0] + '/history', stall=stall))
     assert result['success'] and end == {'status': 'completed'}
     assert drops() == before + 1
+
+
+async def test_progressively_drained_result_reaches_completion(server_module, site, monkeypatch):
+    monkeypatch.setitem(server_module.config['limits'], 'wall_clock_s', 16)
+    chunks = await stream(server_module.app, site[0] + '/large', stall='drain')
+    assert chunks and json.loads(chunks[-1]) == {'status': 'completed'}
+    result = json.loads(chunks[-2])
+    assert result['success'] and 'x' * (4 * 1024 * 1024) in result['html']
+
+
+async def test_pipelined_ordinary_result_cannot_inherit_preview(server_module, site):
+    async with asyncio.TaskGroup() as tasks:
+        ordinary = None
+
+        def start_next_request():
+            nonlocal ordinary
+            # Uvicorn schedules the next pipelined request from the final send.
+            ordinary = tasks.create_task(stream(server_module.app, site[0] + '/failed', preview=False))
+
+        first, result, end = map(json.loads, await stream(
+            server_module.app, site[0] + '/normal', on_end=start_next_request,
+        ))
+        assert first['type'] == 'preview' and result['success'] and end == {'status': 'completed'}
+        assert ordinary is not None
+    result, end = map(json.loads, ordinary.result())
+    assert result['status_code'] == 403 and 'preview_void' not in result
+    assert end == {'status': 'completed'}
 
 
 async def test_stalled_result_cannot_extend_crawl_deadline(server_module, site, monkeypatch, page_budget):
@@ -218,8 +295,10 @@ async def test_preview_error_identifies_the_request_without_losing_the_result(se
     assert 'Preview failed request_id=req_' in caplog.text and 'host=127.0.0.1 error=OSError' in caplog.text
 
 
-async def test_disconnect_before_first_picture_releases_page(server_module, site, page_budget):
-    chunks = await stream(server_module.app, site[0] + '/wait', disconnect_after=site[1])
+@pytest.mark.parametrize('preview,spec_version', [(True, '2.4'), (True, '2.3'), (False, '2.3')])
+async def test_disconnect_before_first_body_releases_page(server_module, site, page_budget, preview, spec_version):
+    chunks = await stream(server_module.app, site[0] + '/wait', disconnect_after=site[1],
+                          preview=preview, spec_version=spec_version)
     assert chunks == []
     leases = [await page_budget.acquire(0) for _ in range(page_budget.max_pages)]
     for lease in leases:

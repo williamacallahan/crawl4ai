@@ -15,6 +15,10 @@ from playwright.async_api import CDPSession, Response
 from .picture_measurement import evaluate, isolated_world, picture_script
 
 
+_OBSERVATION_ATTEMPTS = 24
+_BUDGET_MISSES = 2
+
+
 def _thumbnail(encoded: str, ink: list[float]) -> str | None:
     # CDP clip temporarily resizes a live page. Crop the captured pixels instead.
     with Image.open(BytesIO(b64decode(encoded))) as image:
@@ -67,9 +71,14 @@ class Preview:
 
     async def _capture(self, session: CDPSession) -> None:
         try:
-            # Unlike Playwright's framenavigated, this excludes history.replaceState.
+            def document_changed(event):
+                if 'parentId' not in event['frame']:
+                    self.invalidate()
+
+            # Real document replacement, including document.open(), but not history.replaceState.
             await session.send('Page.enable')
-            session.on('Page.frameNavigated', lambda event: 'parentId' not in event['frame'] and self.invalidate())
+            session.on('Page.frameNavigated', document_changed)
+            session.on('Page.documentOpened', document_changed)
             # Let the initial navigation burst run first. Only this side task waits.
             await asyncio.sleep(.15)
             world = await isolated_world(session)
@@ -79,14 +88,16 @@ class Preview:
             await evaluate(session, world, f'globalThis.previewId = "{marker}"')
             candidate = f'({picture_script("picture_preview")})()'
             limits = 0
-            for _ in range(24):
+            for _ in range(_OBSERVATION_ATTEMPTS):
                 verdict = await evaluate(session, world, candidate)
                 self.reason, *ink = verdict if isinstance(verdict, list) else [verdict]
                 if self.reason == 'eligible':
                     break
+                if self.reason == 'viewport_too_small':
+                    return
                 if self.reason == 'limit':
                     limits += 1
-                    if limits == 2:
+                    if limits == _BUDGET_MISSES:
                         return
                 await asyncio.sleep(.075)
             else:
