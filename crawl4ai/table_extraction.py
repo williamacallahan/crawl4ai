@@ -10,6 +10,7 @@ from typing import Dict, List, Optional, Any, Union, Tuple
 from lxml import etree
 import re
 import json
+from .html2text._table import MAX_EXPANDED_TABLE_CELLS, TableGridError, table_grid, table_rows
 from .types import LLMConfig, create_llm_config
 from .utils import perform_completion_with_backoff, sanitize_html
 import os
@@ -94,17 +95,6 @@ class DefaultTableExtraction(TableExtractionStrategy):
         self.min_cols = kwargs.get("min_cols", min_cols)
 
     @staticmethod
-    def _cell_span(cell: etree.Element, attribute: str) -> int:
-        """Parse an HTML span without allocating beyond browser span limits."""
-        match = re.match(r"[ \t\n\r\f]*\+?([0-9]+)", cell.get(attribute, "1"))
-        if match is None:
-            return 1
-        digits = match.group(1).lstrip("0") or "0"
-        limit = 1000 if attribute == "colspan" else 65534
-        value = limit if len(digits) > 5 else min(int(digits), limit)
-        return max(1, value) if attribute == "colspan" else value
-
-    @staticmethod
     def _cell_text(cell: etree.Element, table_depth: int) -> str:
         """Return text owned by the table currently being extracted."""
         return "".join(
@@ -127,22 +117,6 @@ class DefaultTableExtraction(TableExtractionStrategy):
             text_cache[cell] = cached
         return cached
 
-    @staticmethod
-    def _build_group_remaining(rows: List[etree.Element]) -> Dict[etree.Element, int]:
-        """Map each row to its remaining row count within its contiguous row group."""
-        remaining: Dict[etree.Element, int] = {}
-        current_group = None
-        count = 0
-        for row in reversed(rows):
-            row_group = row.getparent()
-            if row_group is current_group:
-                count += 1
-            else:
-                current_group = row_group
-                count = 1
-            remaining[row] = count
-        return remaining
-    
     def extract_tables(self, element: etree.Element, **kwargs) -> List[Dict[str, Any]]:
         """
         Extract all data tables from the HTML element.
@@ -310,171 +284,38 @@ class DefaultTableExtraction(TableExtractionStrategy):
         summary = table.get("summary", "").strip()
         table_depth = len(table.xpath("ancestor::table")) + 1
         
-        # Extract headers. When a <thead> is present, resolve ALL of its <tr>
-        # rows through the same colspan/rowspan grid expansion used for the
-        # body (the WHATWG "forming a table" algorithm), then take the leaf
-        # (deepest resolved) row as ``headers``. Reading only the first <thead>
-        # row drops rows 2..N of a multi-row <thead> entirely — they contribute
-        # neither to headers nor to rows — silently losing hierarchical column
-        # headers (hierarchical headers, pivot tables, financial filings) and
-        # surfacing duplicate/degenerate labels from the top row only.
-        headers = []
         thead_rows = table.xpath("./thead/tr")
+        ordered_rows = table_rows(table)
+        if text_cache is None:
+            text_cache = {}
+
+        # Preserve the structured API's leaf headers and repeated span values.
+        # Markdown uses the same slots, but labels all levels and prints only origins.
+        def texts(slots):
+            return [
+                self._cached_cell_text(slot.cell, table_depth, text_cache) if slot else ""
+                for slot in slots
+            ]
+
         if thead_rows:
-            thead_remaining = self._build_group_remaining(thead_rows)
-            pending = {}  # col_index -> (value, rows_remaining)
-            current_group = None
-            header_row_data = []
-            # Widest resolved <thead> row. The leaf row can be narrower than an
-            # earlier (e.g. top) <thead> row when a top-row <th rowspan="1">
-            # covers a column the leaf leaves uncovered. Keys off
-            # ``len(headers)`` for body alignment would then drop trailing
-            # body cells; track the full header-grid width and pad the leaf
-            # headers so ``max_columns`` reflects the grid, not the leaf.
-            header_grid_width = 0
-            for row in thead_rows:
-                row_group = row.getparent()
-                if row_group is not current_group:
-                    pending.clear()
-                    current_group = row_group
-                col = 0
-                row_data = []
-
-                def append_pending():
-                    nonlocal col
-                    value, remaining = pending[col]
-                    row_data.append(value)
-                    if remaining == 1:
-                        pending.pop(col)
-                    else:
-                        pending[col] = (value, remaining - 1)
-                    col += 1
-
-                for cell in row.xpath("./th"):
-                    while col in pending:
-                        append_pending()
-                    text = self._cached_cell_text(cell, table_depth, text_cache)
-                    colspan = self._cell_span(cell, "colspan")
-                    rowspan = self._cell_span(cell, "rowspan")
-                    if rowspan == 0:
-                        rowspan = thead_remaining[row]
-                    for _ in range(colspan):
-                        row_data.append(text)
-                        if rowspan > 1:
-                            pending[col] = (text, rowspan - 1)
-                        col += 1
-                # Fill trailing columns still occupied by an earlier rowspan
-                # (a blank continuation row consumes its pending spans). This
-                # mirrors the body row loop and keeps the leaf row a complete
-                # snapshot of the resolved header grid.
-                last_pending_col = max(
-                    (index for index in pending if index >= col), default=-1
-                )
-                while col <= last_pending_col:
-                    if col in pending:
-                        append_pending()
-                    else:
-                        row_data.append("")
-                        col += 1
-                if row_data:
-                    header_grid_width = max(header_grid_width, len(row_data))
-                    header_row_data = row_data
-            headers = list(header_row_data) + [""] * (
-                header_grid_width - len(header_row_data)
-            )
+            header_rows = thead_rows
+        elif ordered_rows and ordered_rows[0].getparent().tag != "tfoot" and not ordered_rows[0].xpath("./td"):
+            header_rows = ordered_rows[:1]
         else:
-            # Only adopt the first row as headers when it is all <th>; a row
-            # mixing <th> (row label) with <td> data must stay data, otherwise
-            # the short th-derived header list truncates every data row.
-            # <tfoot> rows are excluded: a footer is never a column header,
-            # and the HTML table model places it last, so a <tfoot> preceding
-            # <tbody> in source must not become first_row[0] here.
-            first_row = table.xpath("./tr | ./tbody/tr")
-            if first_row and not first_row[0].xpath("./td"):
-                for cell in first_row[0].xpath("./th"):
-                    text = self._cached_cell_text(cell, table_depth, text_cache)
-                    colspan = self._cell_span(cell, "colspan")
-                    headers.extend([text] * colspan)
-        
-        # Extract rows honoring both colspan and rowspan (HTML table model).
-        # A cell with rowspan="N" is duplicated down into the N-1 continuation
-        # rows it occupies within its row group.
-        # The HTML table model places <tfoot> rows LAST, regardless of source
-        # position (WHATWG "table.rows" getter: thead rows, then body rows
-        # in tree order, then tfoot rows in tree order). lxml preserves the
-        # source position of <tfoot>, so a single document-order XPath union
-        # over all row groups would emit a <tfoot> placed before <tbody>
-        # (valid HTML4/HTML5) at the top of the body. Iterating the non-footer
-        # row groups (<thead>, bare <tr> children, <tbody>) in document order
-        # -- the same union the rowspan carry-down relies on for its group
-        # -transition (current_group / pending.clear()) semantics -- then
-        # appending <tfoot> rows, keeps footer rows at the end while
-        # preserving every existing group-boundary behaviour.
-        rows = []
-        pending = {}  # col_index -> (value, rows_remaining)
-        current_group = None
-        ordered_rows = list(table.xpath("./tr | ./thead/tr | ./tbody/tr"))
-        ordered_rows += list(table.xpath("./tfoot/tr"))
-        ordered_remaining = self._build_group_remaining(ordered_rows)
-        for row in ordered_rows:
-            row_group = row.getparent()
-            if row_group is not current_group:
-                pending.clear()
-                current_group = row_group
-            if row_group.tag == "thead":
-                continue
-            row_data = []
-            col = 0
+            header_rows = []
+        header_grid, header_width = table_grid(header_rows, "./th")
+        headers = texts(next((row for row in reversed(header_grid) if row), []))
+        headers.extend([""] * (header_width - len(headers)))
 
-            def append_pending():
-                nonlocal col
-                value, remaining = pending[col]
-                row_data.append(value)
-                if remaining == 1:
-                    pending.pop(col)
-                else:
-                    pending[col] = (value, remaining - 1)
-                col += 1
-
-            # When a <thead> is present, headers come from <thead>; any <th> in
-            # <tbody> is a row-header label and must occupy a grid column (HTML
-            # table model). With no <thead>, the first row may have been adopted
-            # as headers, so keep ./td only to avoid re-emitting it as data.
-            cell_selector = "./td|./th" if thead_rows else "./td"
-            for cell in row.xpath(cell_selector):
-                # Fill columns still occupied by an earlier rowspan before
-                # consuming this row's own cell.
-                while col in pending:
-                    append_pending()
-                text = self._cached_cell_text(cell, table_depth, text_cache)
-                colspan = self._cell_span(cell, "colspan")
-                rowspan = self._cell_span(cell, "rowspan")
-                if rowspan == 0:
-                    rowspan = ordered_remaining[row]
-                for _ in range(colspan):
-                    row_data.append(text)
-                    if rowspan > 1:
-                        pending[col] = (text, rowspan - 1)
-                    col += 1
-            # A blank continuation row still consumes a pending span. Fill
-            # holes before a later pending column, but never consume a span
-            # created by the current row.
-            last_pending_col = max(
-                (index for index in pending if index >= col), default=-1
-            )
-            while col <= last_pending_col:
-                if col in pending:
-                    append_pending()
-                else:
-                    row_data.append("")
-                    col += 1
-            if row_data:
-                rows.append(row_data)
-        
-        # Align rows with headers
-        max_columns = len(headers) if headers else (
-            max(len(row) for row in rows) if rows else 0
+        # Without a thead, structured extraction has historically emitted only td values.
+        body_cell_selector = (
+            "self::tr[not(parent::thead)]/*[self::td or self::th]" if thead_rows else "./td"
         )
+        body_grid, body_width = table_grid(ordered_rows, body_cell_selector)
+        rows = [texts(slots) for slots in body_grid if slots]
+        max_columns = len(headers) or body_width
+        if len(rows) * max_columns > MAX_EXPANDED_TABLE_CELLS:
+            raise TableGridError("grid exceeds the size limit")
         aligned_rows = []
         for row in rows:
             aligned = row[:max_columns] + [''] * (max_columns - len(row))

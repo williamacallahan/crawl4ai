@@ -29,6 +29,14 @@ from .utils import (
 
 __version__ = (2024, 2, 26)
 
+# A literal '<' prefix lets ordinary pages skip the DOM pass cheaply. Tokenize
+# quoted attribute values so a '>' inside one does not hide a later span.
+_TABLE_SPAN = re.compile(
+    r"""<[tT][dDhH](?=[ \t\n\r\f])(?:[^ \t\n\r\f<>"']++|[ \t\n\r\f]++|"[^"]*+"|'[^']*+')*?"""
+    r"[ \t\n\r\f]++(?i:colspan|rowspan)(?=[ \t\n\r\f=/>])",
+    re.ASCII,
+)
+
 
 # TODO:
 # Support decoded entities with UNIFIABLE.
@@ -153,6 +161,10 @@ class HTML2Text(html.parser.HTMLParser):
             setattr(self, key, value)
 
     def handle(self, data: str) -> str:
+        if not (self.ignore_tables or self.bypass_tables) and _TABLE_SPAN.search(data):
+            from ._table import normalize_spanning_tables
+
+            data = normalize_spanning_tables(data)
         self.start = True
         self.feed(data)
         self.feed("")
