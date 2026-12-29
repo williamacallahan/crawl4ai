@@ -1,3 +1,4 @@
+import html as html_lib
 import logging
 import re
 from abc import ABC, abstractmethod
@@ -20,6 +21,122 @@ from .utils import (
 # from pypdf import PdfReader
 
 logger = logging.getLogger(__name__)
+
+# Single owner for remote/server PDF resource bounds.
+DEFAULT_MAX_PDF_BYTES = 100 * 1024 * 1024  # 100 MiB
+DEFAULT_MAX_PDF_PAGES = 2000
+
+
+def has_pdf_inspector() -> bool:
+    """Return True when the optional pdf-inspector native extension is importable."""
+    try:
+        import pdf_inspector  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
+def _derive_pdf_type(
+    page_count: int,
+    pages_needing_ocr: List[int],
+    ocr_reasons_by_page: Dict[int, List[str]],
+) -> str:
+    """Derive a pdf-inspector-compatible pdf_type from OcrPdfResult without holding the GIL."""
+    if not pages_needing_ocr:
+        return "text_based"
+    if page_count > 0 and len(pages_needing_ocr) < page_count:
+        return "mixed"
+    all_reasons = {reason for reasons in ocr_reasons_by_page.values() for reason in reasons}
+    if "scanned" in all_reasons:
+        return "scanned"
+    return "image_based"
+
+
+def _cap_page_numbers(
+    page_numbers: Optional[List[int]],
+    max_pdf_pages: Optional[int],
+) -> Optional[List[int]]:
+    """Cap caller-supplied 1-indexed page numbers without invoking GIL-bound pypdf."""
+    if not page_numbers:
+        return None
+    if max_pdf_pages is None or max_pdf_pages <= 0:
+        return list(page_numbers)
+    return [page for page in page_numbers if page >= 1][:max_pdf_pages]
+
+
+def extract_pdf_bytes_with_inspector(
+    data: bytes,
+    *,
+    max_pdf_bytes: int = DEFAULT_MAX_PDF_BYTES,
+    max_pdf_pages: Optional[int] = DEFAULT_MAX_PDF_PAGES,
+    page_numbers: Optional[List[int]] = None,
+) -> Dict[str, Any]:
+    """Extract Markdown and OCR diagnostics from PDF bytes without holding the GIL.
+
+    Always calls ``process_pdf_with_ocr_bytes(..., mode="off", offline=True)``
+    because ``process_pdf_bytes`` and ``classify_pdf_bytes`` hold the Python GIL
+    in pdf-inspector 1.27.2. We intentionally do not invoke pure-Python
+    ``pypdf.PdfReader`` here because 16 concurrent calls contend on the GIL
+    (509-1292 ms event-loop jitter). ``OcrPdfResult`` does not expose
+    ``FontCMapGaps``, so ``cmap_gaps`` is reported as ``None``.
+    """
+    if len(data) > max_pdf_bytes:
+        raise ValueError(f"PDF exceeds max_pdf_bytes ({max_pdf_bytes} bytes)")
+
+    import pdf_inspector
+
+    capped_pages = _cap_page_numbers(page_numbers, max_pdf_pages)
+    start = time()
+    result = pdf_inspector.process_pdf_with_ocr_bytes(
+        data,
+        mode="off",
+        offline=True,
+        page_numbers=capped_pages,
+    )
+    elapsed = time() - start
+
+    pages_needing_ocr = list(result.pages_recommended_for_ocr)
+    ocr_reasons_by_page = {
+        int(entry.page): list(entry.reasons) for entry in result.ocr_reasons_by_page
+    }
+    pages: List[PDFPage] = []
+    for page in result.pages:
+        if max_pdf_pages is not None and max_pdf_pages > 0 and len(pages) >= max_pdf_pages:
+            break
+        escaped_md = html_lib.escape(page.markdown)
+        pages.append(
+            PDFPage(
+                page_number=int(page.page_number),
+                raw_text=page.markdown,
+                markdown=page.markdown,
+                html=f"<pre>{escaped_md}</pre>",
+            )
+        )
+
+    page_count = int(result.page_count)
+    effective_markdown = (
+        "\n\n".join(p.markdown for p in pages)
+        if max_pdf_pages is not None and max_pdf_pages > 0 and page_count > max_pdf_pages
+        else result.markdown
+    )
+    metadata: Dict[str, Any] = {
+        "pdf_type": _derive_pdf_type(len(pages) or page_count, pages_needing_ocr, ocr_reasons_by_page),
+        "page_count": page_count,
+        "pages": page_count,
+        "pages_needing_ocr": pages_needing_ocr,
+        "ocr_reasons_by_page": ocr_reasons_by_page,
+        "cmap_gaps": None,
+        "pages_with_tables": list(result.pages_with_tables),
+        "pages_with_columns": list(result.pages_with_columns),
+        "is_complex": bool(result.is_complex),
+        "file_size": len(data),
+    }
+    return {
+        "markdown": effective_markdown,
+        "pages": pages,
+        "metadata": metadata,
+        "processing_time": elapsed,
+    }
 
 @dataclass
 class PDFMetadata:

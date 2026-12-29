@@ -6,13 +6,14 @@ from crawl4ai.async_logger import AsyncLogger
 from crawl4ai.async_crawler_strategy import AsyncCrawlerStrategy
 from crawl4ai.models import AsyncCrawlResponse, ScrapingResult 
 from crawl4ai.content_scraping_strategy import ContentScrapingStrategy
-from .processor import NaivePDFProcessorStrategy  # Assuming your current PDF code is in pdf_processor.py
+from .processor import (
+    DEFAULT_MAX_PDF_BYTES,
+    DEFAULT_MAX_PDF_PAGES,
+    NaivePDFProcessorStrategy,
+    extract_pdf_bytes_with_inspector,
+    has_pdf_inspector,
+)
 
-# Default resource bounds for remote PDF fetches. These cap what an untrusted
-# caller can make the process download and parse; see set_url_validator() for
-# the destination side of the same problem.
-DEFAULT_MAX_PDF_BYTES = 100 * 1024 * 1024  # 100 MiB
-DEFAULT_MAX_PDF_PAGES = 2000
 DEFAULT_MAX_REDIRECTS = 5
 
 _REDIRECT_STATUSES = (301, 302, 303, 307, 308)
@@ -143,14 +144,37 @@ class PDFContentScrapingStrategy(ContentScrapingStrategy):
         self.max_pdf_bytes = max_pdf_bytes
         self.max_pdf_pages = max_pdf_pages
         self.max_redirects = max_redirects
-        self.pdf_processor = NaivePDFProcessorStrategy(
-            save_images_locally=save_images_locally,
-            extract_images=extract_images,
-            image_save_dir=image_save_dir,
-            batch_size=batch_size,
-            max_pages=max_pdf_pages
-        )
+        self.extract_images = extract_images
+        self.save_images_locally = save_images_locally
+        self.image_save_dir = image_save_dir
+        self.batch_size = batch_size
+        try:
+            self.pdf_processor = NaivePDFProcessorStrategy(
+                save_images_locally=save_images_locally,
+                extract_images=extract_images,
+                image_save_dir=image_save_dir,
+                batch_size=batch_size,
+                max_pages=max_pdf_pages
+            )
+        except ImportError:
+            if not extract_images and has_pdf_inspector():
+                self.pdf_processor = None
+            else:
+                raise
         self._temp_files = []  # Track temp files for cleanup
+
+    def _inspector_metadata(self, pdf_path: Path, inspector_meta: dict) -> dict:
+        """Preserve pypdf document info fields when pypdf is installed alongside pdf-inspector."""
+        if self.pdf_processor is None:
+            return inspector_meta
+        try:
+            from pypdf import PdfReader
+            with pdf_path.open("rb") as file_handle:
+                reader = PdfReader(file_handle)
+                meta = self.pdf_processor._extract_metadata(pdf_path, reader)
+            return {**_metadata_as_jsonable_dict(meta), **inspector_meta}
+        except Exception:
+            return inspector_meta
 
     def scrap(self, url: str, html: str, **params) -> ScrapingResult:
         """
@@ -167,8 +191,40 @@ class PDFContentScrapingStrategy(ContentScrapingStrategy):
         # Download if URL or use local path
         pdf_path = self._get_pdf_path(url)
         try:
+            path_obj = Path(pdf_path)
+            if not self.extract_images and has_pdf_inspector():
+                file_size = path_obj.stat().st_size
+                if file_size > self.max_pdf_bytes:
+                    raise RuntimeError(
+                        f"PDF exceeds max_pdf_bytes ({self.max_pdf_bytes} bytes)"
+                    )
+                pdf_bytes = path_obj.read_bytes()
+                extracted = extract_pdf_bytes_with_inspector(
+                    pdf_bytes,
+                    max_pdf_bytes=self.max_pdf_bytes,
+                    max_pdf_pages=self.max_pdf_pages,
+                )
+                pages = extracted["pages"]
+                cleaned_html = f"""
+        <html>
+            <head><meta name="pdf-pages" content="{len(pages)}"></head>
+            <body>
+                {''.join(f'<div class="pdf-page" data-page="{page.page_number}">{page.html}</div>'
+                         for page in pages)}
+            </body>
+        </html>
+        """
+                metadata = self._inspector_metadata(path_obj, extracted["metadata"])
+                return ScrapingResult(
+                    cleaned_html=cleaned_html,
+                    success=True,
+                    media={"images": []},
+                    links={"urls": []},
+                    metadata=metadata,
+                )
+
             # Single-reader extraction avoids opening a fresh PdfReader per page.
-            result = self.pdf_processor.process(Path(pdf_path))
+            result = self.pdf_processor.process(path_obj)
             
             # Combine page HTML
             cleaned_html = f"""

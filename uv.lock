@@ -575,6 +575,7 @@ dependencies = [
 [package.optional-dependencies]
 all = [
     { name = "nltk" },
+    { name = "pdf-inspector" },
     { name = "pypdf" },
     { name = "scikit-learn" },
     { name = "selenium" },
@@ -590,6 +591,7 @@ cosine = [
     { name = "transformers" },
 ]
 pdf = [
+    { name = "pdf-inspector" },
     { name = "pypdf" },
 ]
 sync = [
@@ -621,6 +623,7 @@ server = [
     { name = "gunicorn" },
     { name = "httpx", extra = ["http2"] },
     { name = "mcp" },
+    { name = "pdf-inspector" },
     { name = "prometheus-fastapi-instrumentator" },
     { name = "pydantic" },
     { name = "pyjwt" },
@@ -662,6 +665,8 @@ requires-dist = [
     { name = "nltk", marker = "extra == 'torch'" },
     { name = "numpy", specifier = ">=1.26.0,<3" },
     { name = "patchright", specifier = ">=1.64.2,<1.65" },
+    { name = "pdf-inspector", marker = "extra == 'all'", specifier = "==1.27.2" },
+    { name = "pdf-inspector", marker = "extra == 'pdf'", specifier = "==1.27.2" },
     { name = "pillow", specifier = ">=13.0.0" },
     { name = "playwright", specifier = ">=1.64.1,<1.65" },
     { name = "playwright-stealth", specifier = ">=2.0.0" },
@@ -708,6 +713,7 @@ server = [
     { name = "gunicorn", specifier = ">=23.0.0" },
     { name = "httpx", extras = ["http2"], specifier = ">=0.27.2" },
     { name = "mcp", specifier = ">=1.18.0,<2" },
+    { name = "pdf-inspector", specifier = "==1.27.2" },
     { name = "prometheus-fastapi-instrumentator", specifier = ">=7.1.0" },
     { name = "pydantic", specifier = ">=2.11" },
     { name = "pyjwt", specifier = "==2.15.0" },
@@ -2096,6 +2102,19 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/17/f7/9e07f8d5e8afddefb426e868e9deb67526fa0880ddc99e38eabcae0193a5/patchright-1.64.2-py3-none-win32.whl", hash = "sha256:cec5b2c2946ff662be63c1c6b94de8ec1bc96e3478cd512742e535357a995b53", size = 38791699, upload-time = "2026-10-22T19:54:46.113Z" },
     { url = "https://files.pythonhosted.org/packages/df/00/4499f5ddc048fcc1672cbfaee41f08ea21adf3a4f9418d1af64c22cf5394/patchright-1.64.2-py3-none-win_amd64.whl", hash = "sha256:46d2a444d5c97bab24243521fe4a515fc6fd9433ff6536aee87f8bc3ab250cad", size = 38791701, upload-time = "2026-10-22T19:54:49.673Z" },
     { url = "https://files.pythonhosted.org/packages/2c/85/b4c176316a8da67f27049558d54a17dbe8d7599c3428510aedde2b249919/patchright-1.64.2-py3-none-win_arm64.whl", hash = "sha256:b472d3394d7ed5c31307ee4dff11813c8e90dbe5345c9357e8967d5a8826bdc9", size = 34683740, upload-time = "2026-10-22T19:54:52.941Z" },
+]
+
+[[package]]
+name = "pdf-inspector"
+version = "1.27.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/c8/3e/864bc35e706b9f0ed30d6b909b26fd5fbe7ad69c6ad58bb2a56f8afcd0bd/pdf_inspector-1.27.2.tar.gz", hash = "sha256:e3d37bb5f3abdf5734cdf58f871b69511e886ddcf5f0e7e74203feb3dd6ee844", size = 2144005, upload-time = "2026-12-03T08:13:10.594Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/39/13/a17b3853cb7e248fe998e9b9abeb1dd789a3ecc63b88caf90767944a30ec/pdf_inspector-1.27.2-cp38-abi3-macosx_10_12_x86_64.whl", hash = "sha256:07c731d5a257b50b072b32247e78e093f57412345484807f4664475ae374d42a", size = 6369851, upload-time = "2026-12-03T08:13:02.349Z" },
+    { url = "https://files.pythonhosted.org/packages/fd/8d/52c480e72d44d4fe47aff38bd0158362337a03892516e8e3783821abdbe7/pdf_inspector-1.27.2-cp38-abi3-macosx_11_0_arm64.whl", hash = "sha256:c4645a1cd711717004adec312be4ce3bd827634c9d46b861e8c75fbca3b3d3c3", size = 6075505, upload-time = "2026-12-03T08:13:04.057Z" },
+    { url = "https://files.pythonhosted.org/packages/30/27/f35fa55e0bb4c66a6a1fde91efc9fc2285c84bb583b8651ffe7dbe75b127/pdf_inspector-1.27.2-cp38-abi3-manylinux2014_aarch64.manylinux_2_17_aarch64.whl", hash = "sha256:e86c4e55a63608a2d94ffff3cc562eb03427b9415d34ff5afa8689362c1b1f8c", size = 6657562, upload-time = "2026-12-03T08:13:05.912Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/10/c63e0ecac32f0d1d92c70d0a6abae67d643d36c67ccb929852c32462589e/pdf_inspector-1.27.2-cp38-abi3-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:2da8c47325399a83a386f66f33f1dc1a5a44b6c845e1cb6d1c863540005a1b81", size = 6921734, upload-time = "2026-12-03T08:13:07.475Z" },
+    { url = "https://files.pythonhosted.org/packages/4d/29/646e7cee25752b74dbeb43f4236b0ac2fb367527b90044ad84f2c1becf2a/pdf_inspector-1.27.2-cp38-abi3-win_amd64.whl", hash = "sha256:b733695b320df12b24fcae9dce2617452e250c4d4a67d607116952aae0681453", size = 6202731, upload-time = "2026-12-03T08:13:09.113Z" },
 ]
 
 [[package]]

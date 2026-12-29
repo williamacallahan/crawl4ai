@@ -134,9 +134,19 @@ def test_pdf_strategy_uses_single_reader_and_batch_bounds_readers(monkeypatch, t
 
     monkeypatch.setattr(pypdf, "PdfReader", _CountingReader)
 
+    # Single-reader NaivePDFProcessorStrategy.process() opens exactly 1 reader.
+    seq_direct = NaivePDFProcessorStrategy(extract_images=False, batch_size=4)
+    res = seq_direct.process(pdf_path)
+    assert len(res.pages) == 20
+    assert opened == 1
+
+    # Fallback path in PDFContentScrapingStrategy also uses single-reader process().
+    import crawl4ai.processors.pdf as pdf_pkg
+    opened = 0
+    monkeypatch.setattr(pdf_pkg, "has_pdf_inspector", lambda: False)
     scraping = PDFContentScrapingStrategy(extract_images=False, batch_size=4)
-    res = scraping.scrap(str(pdf_path), "")
-    assert res.success is True
+    scrap_res = scraping.scrap(str(pdf_path), "")
+    assert scrap_res.success is True
     assert opened == 1
 
     opened = 0

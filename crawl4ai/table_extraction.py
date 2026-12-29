@@ -319,6 +319,7 @@ class DefaultTableExtraction(TableExtractionStrategy):
         # headers (hierarchical headers, pivot tables, financial filings) and
         # surfacing duplicate/degenerate labels from the top row only.
         headers = []
+        header_grid: List[List[str]] = []
         thead_rows = table.xpath("./thead/tr")
         if thead_rows:
             thead_remaining = self._build_group_remaining(thead_rows)
@@ -379,6 +380,7 @@ class DefaultTableExtraction(TableExtractionStrategy):
                 if row_data:
                     header_grid_width = max(header_grid_width, len(row_data))
                     header_row_data = row_data
+                    header_grid.append(row_data)
             headers = list(header_row_data) + [""] * (
                 header_grid_width - len(header_row_data)
             )
@@ -395,6 +397,8 @@ class DefaultTableExtraction(TableExtractionStrategy):
                     text = self._cached_cell_text(cell, table_depth, text_cache)
                     colspan = self._cell_span(cell, "colspan")
                     headers.extend([text] * colspan)
+                if headers:
+                    header_grid.append(list(headers))
         
         # Extract rows honoring both colspan and rowspan (HTML table model).
         # A cell with rowspan="N" is duplicated down into the N-1 continuation
@@ -411,6 +415,8 @@ class DefaultTableExtraction(TableExtractionStrategy):
         # appending <tfoot> rows, keeps footer rows at the end while
         # preserving every existing group-boundary behaviour.
         rows = []
+        row_headers: List[str] = []
+        has_row_headers = False
         pending = {}  # col_index -> (value, rows_remaining)
         current_group = None
         ordered_rows = list(table.xpath("./tr | ./thead/tr | ./tbody/tr"))
@@ -438,8 +444,8 @@ class DefaultTableExtraction(TableExtractionStrategy):
 
             # When a <thead> is present, headers come from <thead>; any <th> in
             # <tbody> is a row-header label and must occupy a grid column (HTML
-            # table model). With no <thead>, the first row may have been adopted
-            # as headers, so keep ./td only to avoid re-emitting it as data.
+            # table model). With no <thead>, keep ./td in rows to avoid breaking
+            # headerless callers and record body <th> labels in row_headers.
             cell_selector = "./td|./th" if thead_rows else "./td"
             for cell in row.xpath(cell_selector):
                 # Fill columns still occupied by an earlier rowspan before
@@ -470,29 +476,54 @@ class DefaultTableExtraction(TableExtractionStrategy):
                     col += 1
             if row_data:
                 rows.append(row_data)
+                if not thead_rows:
+                    labels = [
+                        self._cached_cell_text(th, table_depth, text_cache)
+                        for th in row.xpath("./th")
+                    ]
+                    joined_label = " > ".join(label for label in labels if label)
+                    if joined_label:
+                        has_row_headers = True
+                    row_headers.append(joined_label)
         
-        # Align rows with headers
-        max_columns = len(headers) if headers else (
-            max(len(row) for row in rows) if rows else 0
-        )
-        aligned_rows = []
-        for row in rows:
-            aligned = row[:max_columns] + [''] * (max_columns - len(row))
-            aligned_rows.append(aligned)
+        # Never truncate body cells when a body row is wider than the headers.
+        max_row_width = max((len(row) for row in rows), default=0)
+        max_columns = max(len(headers), max_row_width)
+        aligned_rows = [
+            row + [""] * (max_columns - len(row))
+            for row in rows
+        ]
         
-        # Generate default headers if none found
+        # Generate default headers if none found; pad existing headers without truncating body rows.
         has_headers = bool(thead_rows) or bool(headers)
         if not headers and max_columns > 0:
             headers = [f"Column {i+1}" for i in range(max_columns)]
+        elif headers and len(headers) < max_columns:
+            headers.extend([""] * (max_columns - len(headers)))
+
+        # Build backward-compatible hierarchical header paths for multi-row <thead>.
+        header_paths: Optional[List[str]] = None
+        if len(header_grid) > 1:
+            header_paths = []
+            for col_idx in range(max_columns):
+                parts: List[str] = []
+                for grid_row in header_grid:
+                    label = grid_row[col_idx] if col_idx < len(grid_row) else ""
+                    if label and (not parts or parts[-1] != label):
+                        parts.append(label)
+                header_paths.append(" > ".join(parts))
         
         # Build metadata
         metadata = {
             "row_count": len(aligned_rows),
             "column_count": max_columns,
             "has_headers": has_headers,
+            "header_row_count": len(header_grid),
             "has_caption": bool(caption),
             "has_summary": bool(summary)
         }
+        if has_row_headers:
+            metadata["has_row_headers"] = True
         
         # Add table attributes that might be useful
         if table.get("id"):
@@ -500,13 +531,18 @@ class DefaultTableExtraction(TableExtractionStrategy):
         if table.get("class"):
             metadata["class"] = table.get("class")
         
-        return {
+        result = {
             "headers": headers,
             "rows": aligned_rows,
             "caption": caption,
             "summary": summary,
             "metadata": metadata
         }
+        if header_paths is not None:
+            result["header_paths"] = header_paths
+        if has_row_headers:
+            result["row_headers"] = row_headers
+        return result
 
 
 class NoTableExtraction(TableExtractionStrategy):
