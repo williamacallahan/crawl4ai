@@ -84,13 +84,13 @@ def test_stream_loads_each_override_only_once(stock_client, monkeypatch, server_
     from unittest.mock import patch
     sample = _sample_crawl_result()
     _mock_crawl(monkeypatch, sample, server_module)
-    original = api._load_url_crawler_configs
-    with patch.object(api, "_load_url_crawler_configs", wraps=original) as loader:
+    original = CrawlerRunConfig.load
+    with patch.object(CrawlerRunConfig, "load", wraps=original) as loader:
         response = stock_client.post("/crawl/stream", headers=_auth_headers(), json={
             "urls": [sample.url], "crawler_configs": [{"url_matcher": "*example.com*"}],
         })
     assert response.status_code == 200
-    assert loader.call_count == 1
+    assert sum(call.args[0].get("url_matcher") == "*example.com*" for call in loader.call_args_list) == 1
 
 
 @pytest.mark.parametrize("endpoint", ["/crawl", "/crawl/stream"])

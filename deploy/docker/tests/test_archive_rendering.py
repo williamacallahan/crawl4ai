@@ -165,6 +165,38 @@ def test_binary_archive_isolated_at_request_boundary(monkeypatch, stock_client, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_unmatched_seed_needs_no_second_browser(monkeypatch, stream):
+    import api
+    import archive_transport as transport
+    from fastapi import HTTPException
+
+    urls = ["https://archive.org/matched", "https://example.com/unmatched"]
+    responses = {urls[0]: {"url": urls[0], "initialStatus": 200, "status": 200,
+                          "body": "<p>" + "archive content " * 100 + "</p>", "responseHeaders": {}}}
+    @asynccontextmanager
+    async def owned(browser, supplied, hooks):
+        if not supplied:
+            raise HTTPException(503, "no second browser")
+        crawler = AsyncWebCrawler(crawler_strategy=ArchiveHTMLStrategy(supplied, browser_config=browser))
+        crawler.ready = True
+        yield crawler
+    monkeypatch.setattr(transport, "owned_crawler", owned)
+    configs = [CrawlerRunConfig(url_matcher=urls[0], cache_mode=CacheMode.BYPASS,
+                                word_count_threshold=0, stream=stream)]
+    async def prefetch(*_args, **_kwargs):
+        return responses.copy()
+    monkeypatch.setattr(api, "prefetch_archive", prefetch)
+    prepared = await api._prefetch_configured_archive(None, {}, urls, configs)
+    results = [item async for item in grouped_results(urls, BrowserConfig(), configs,
+                                                       prepared, {}, dispatcher)]
+    by_url = {result.url: result for result in results}
+    assert by_url[urls[0]].success
+    assert not by_url[urls[1]].success
+    assert by_url[urls[1]].metadata == {"status": "no_config_match"}
+
+
+@pytest.mark.asyncio
 async def test_filtered_batch_keeps_archive_refusal_as_url_result(monkeypatch):
     import api
     import archive_transport as transport
@@ -177,8 +209,9 @@ async def test_filtered_batch_keeps_archive_refusal_as_url_result(monkeypatch):
     monkeypatch.setattr(transport, "fetch", fetch)
     configs = [CrawlerRunConfig(url_matcher=urls[0], match_mode="or")]
     responses = await api._prefetch_configured_archive(None, {}, urls, configs)
-    assert set(responses) == {urls[0]}
+    assert set(responses) == set(urls)
     assert responses[urls[0]].status_code == 415
+    assert responses[urls[1]].metadata == {"status": "no_config_match"}
 
 
 @pytest.mark.asyncio

@@ -477,7 +477,13 @@ async def _prefetch_configured_archive(redis, config, urls, effective_config):
     eligible = [url for url in urls if _resolve_result_config(effective_config, url) is not None]
     if len(eligible) == len(urls):
         return await prefetch_archive(redis, config, urls)
-    return await prefetch_archive(redis, config, eligible, batch=len(urls) > 1)
+    responses = await prefetch_archive(redis, config, eligible, batch=len(urls) > 1)
+    for url in urls:
+        if _resolve_result_config(effective_config, url) is None:
+            responses[url] = CrawlResult(url=url, html="", success=False,
+                                         metadata={"status": "no_config_match"},
+                                         error_message=f"No matching configuration found for URL: {url}")
+    return responses
 
 
 def _load_url_crawler_configs(crawler_configs, config, *, stream=False):
@@ -1791,6 +1797,7 @@ async def handle_crawl_request(
         enforce_egress(loaded_browser_config)
         from governor import clamp_deep_crawl
         clamp_deep_crawl(loaded_crawler_config)
+        loaded_crawler_config.stream = False
 
         # Every request input must validate before a reservation is spent:
         # per-URL crawler overrides and declarative hook specs both reject
