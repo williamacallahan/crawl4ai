@@ -49,6 +49,7 @@ MIN_WORD_THRESHOLD = 1
 IMAGE_DESCRIPTION_MIN_WORD_THRESHOLD = 1
 
 IMPORTANT_ATTRS = ["src", "href", "alt", "title", "width", "height", "class", "id", "rowspan", "colspan"]
+TABLE_SEMANTICS = {"table": "role", "th": "scope", "td": "scope"}
 ONLY_TEXT_ELIGIBLE_TAGS = [
     "b",
     "i",

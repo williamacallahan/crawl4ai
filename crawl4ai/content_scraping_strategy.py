@@ -9,6 +9,7 @@ from .config import (
     IMAGE_SCORE_THRESHOLD,
     ONLY_TEXT_ELIGIBLE_TAGS,
     IMPORTANT_ATTRS,
+    TABLE_SEMANTICS,
     SOCIAL_MEDIA_DOMAINS,
 )
 from .utils import (
@@ -674,6 +675,7 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
 
         Returns the same root element, mutated in-place, for fluent usage.
         """
+        table_attrs = TABLE_SEMANTICS if important_attrs is None else {}
         if important_attrs is None:
             important_attrs = set(IMPORTANT_ATTRS)
 
@@ -690,7 +692,7 @@ class LXMLWebScrapingStrategy(ContentScrapingStrategy):
 
             for attr_name, attr_val in old_attribs.items():
                 # If it's an important attribute, keep it
-                if attr_name in important_attrs:
+                if attr_name in important_attrs or attr_name == table_attrs.get(el.tag):
                     new_attribs[attr_name] = attr_val
                 # Or if keep_data_attributes is True and it's a 'data-*' attribute
                 elif keep_data_attributes and attr_name.startswith("data-"):

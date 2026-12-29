@@ -11,11 +11,13 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from bs4 import BeautifulSoup, Comment, NavigableString, Tag
+from bs4.formatter import HTMLFormatter
 from rank_bm25 import BM25Okapi
 from snowballstemmer import stemmer
 
 from .async_logger import AsyncLogger, LogColor, LogLevel
-from .config import DEFAULT_PROVIDER, OVERLAP_RATE, WORD_TOKEN_RATE
+from .config import DEFAULT_PROVIDER, OVERLAP_RATE, TABLE_SEMANTICS, WORD_TOKEN_RATE
+from .html2text._table import has_span
 from .models import TokenUsage
 from .prompts import PROMPT_FILTER_CONTENT
 from .types import LLMConfig
@@ -450,6 +452,18 @@ class BM25ContentFilter(RelevantContentFilter):
         return [self.clean_element(tag) for _, _, tag in unique_candidates]
 
 
+class _ScoringFormatter(HTMLFormatter):
+    def attributes(self, tag):
+        # Table semantics survive cleaning but must not dilute the text density
+        # of rows, tables or any of their enclosing blocks.
+        skip = TABLE_SEMANTICS.get(tag.name)
+        attrs = super().attributes(tag)
+        return [(key, val) for key, val in attrs if key != skip] if skip else attrs
+
+
+_SCORING_FORMATTER = _ScoringFormatter(entity_substitution=HTMLFormatter.REGISTRY["minimal"].entity_substitution)
+
+
 class PruningContentFilter(RelevantContentFilter):
     """
     Content filtering using pruning algorithm with dynamic threshold.
@@ -610,7 +624,7 @@ class PruningContentFilter(RelevantContentFilter):
                 return True
         return False
 
-    def _prune_tree(self, node, preserved_ancestors=None, min_word_threshold=None):
+    def _prune_tree(self, node, preserved_ancestors=None, min_word_threshold=None, in_grid=False):
         """
         Prunes the tree starting from the given node.
 
@@ -659,7 +673,7 @@ class PruningContentFilter(RelevantContentFilter):
         ):
             score = self._compute_composite_score(metrics, text_len, 0, link_text_len)
         if score is None or not score > self.threshold:
-            tag_len = len(node.encode_contents().decode("utf-8"))
+            tag_len = len(node.decode_contents(formatter=_SCORING_FORMATTER))
             metrics["tag_len"] = tag_len
             score = self._compute_composite_score(
                 metrics, text_len, tag_len, link_text_len, min_word_threshold=min_word_threshold
@@ -689,12 +703,35 @@ class PruningContentFilter(RelevantContentFilter):
             if node.name in ("td", "th"):
                 # A deleted cell shifts every later value under the wrong header.
                 node.string = node.get_text(" ", strip=True)
+            elif in_grid and node.name in ("tr", "thead", "tbody", "tfoot"):
+                # Dropping a row changes rowspan positions. Keep the slots and
+                # plain labels, but no content from anonymous link-only rows.
+                links_only = link_text_len == text_len and not (
+                    node.name == "thead" or node.find_parent("thead") or node.find("th")
+                )
+                for cell in node.find_all(["td", "th"]):
+                    cell.string = "" if links_only else cell.get_text(" ", strip=True)
+            elif in_grid:
+                node.replace_with(node.get_text(" ", strip=True))
             else:
                 node.decompose()
-        else:
-            children = [child for child in node.children if hasattr(child, "name")]
-            for child in children:
-                self._prune_tree(child, preserved_ancestors, min_word_threshold=min_word_threshold)
+            return
+
+        if (node.name == "table" and node.get("role", "").lower() not in ("presentation", "none")
+                and not node.find_parent("table") and not node.find("table")
+                and node.find(lambda tag: tag.name in ("td", "th") and has_span(tag))):
+            if 2 * link_text_len < text_len:
+                # One long caption can outweigh a whole menu of short links.
+                # Require a minority in words as well as in characters.
+                if not link_text_len or 2 * sum(
+                    len(a.get_text(" ", strip=True).split()) for a in node.find_all("a")
+                ) < len(node.get_text(" ", strip=True).split()):
+                    return
+            in_grid = True
+        for child in list(node.children):
+            self._prune_tree(child, preserved_ancestors, min_word_threshold, in_grid)
+        if in_grid and node.name == "table" and not node.get_text(strip=True):
+            node.decompose()
 
     def _uses_stock_scoring(self) -> bool:
         """Whether the scorers and weights are the ones this module defines."""

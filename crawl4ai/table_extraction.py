@@ -10,7 +10,9 @@ from typing import Dict, List, Optional, Any, Union, Tuple
 from lxml import etree
 import re
 import json
-from .html2text._table import MAX_EXPANDED_TABLE_CELLS, TableGridError, table_grid, table_rows
+from .html2text._table import (
+    TableBudget, TableGridError, has_span, heading_count, table_grid, table_rows,
+)
 from .types import LLMConfig, create_llm_config
 from .utils import perform_completion_with_backoff, sanitize_html
 import os
@@ -135,13 +137,14 @@ class DefaultTableExtraction(TableExtractionStrategy):
         
         # Find all table elements
         tables = element.xpath(".//table")
-        
+        budget = TableBudget()
+
         for table in tables:
             text_cache: Dict[etree.Element, str] = {}
             # Check if this is a data table (not a layout table)
             if self._is_data_table(table, score_threshold, text_cache):
                 try:
-                    table_data = self._extract_table_data(table, text_cache)
+                    table_data = self._extract_table_data(table, text_cache, budget)
                     
                     # Apply minimum size filters if specified
                     if self.min_rows > 0 and len(table_data.get("rows", [])) < self.min_rows:
@@ -271,12 +274,13 @@ class DefaultTableExtraction(TableExtractionStrategy):
                 - summary: Table summary attribute if present
                 - metadata: Additional metadata about the table
         """
-        return self._extract_table_data(table, None)
+        return self._extract_table_data(table, {}, TableBudget())
 
     def _extract_table_data(
         self,
         table: etree.Element,
-        text_cache: Optional[Dict[etree.Element, str]],
+        text_cache: Dict[etree.Element, str],
+        budget: TableBudget,
     ) -> Dict[str, Any]:
         # Extract caption and summary
         caption = table.xpath("./caption/text()")
@@ -284,48 +288,79 @@ class DefaultTableExtraction(TableExtractionStrategy):
         summary = table.get("summary", "").strip()
         table_depth = len(table.xpath("ancestor::table")) + 1
         
-        thead_rows = table.xpath("./thead/tr")
         ordered_rows = table_rows(table)
-        if text_cache is None:
-            text_cache = {}
+        cells = [list(row.iterchildren("td", "th")) for row in ordered_rows]
 
-        # Preserve the structured API's leaf headers and repeated span values.
-        # Markdown uses the same slots, but labels all levels and prints only origins.
-        def texts(slots):
-            return [
-                self._cached_cell_text(slot.cell, table_depth, text_cache) if slot else ""
-                for slot in slots
-            ]
+        def text(cell):
+            return self._cached_cell_text(cell, table_depth, text_cache) if cell is not None else ""
 
-        if thead_rows:
-            header_rows = thead_rows
-        elif ordered_rows and ordered_rows[0].getparent().tag != "tfoot" and not ordered_rows[0].xpath("./td"):
-            header_rows = ordered_rows[:1]
+        spanned = any(has_span(c) for row in cells for c in row)
+        headers = []
+        plain = False
+        if spanned:
+            count = heading_count(table, ordered_rows)
+            try:
+                grid, width = table_grid(ordered_rows)
+                # Reserve escaped values, including every carried copy and empty slot.
+                sizes = {c: len(json.dumps(text(c))) - 2 for row in cells for c in row}
+                size = sum(sizes[s.cell] for row in grid for s in row if s)
+                size += (4 * width + 2) * (len(grid) + 1)
+                if not count:
+                    size += width * len(f"Column {width}")
+                budget.reserve(size)
+            except TableGridError:
+                count = 0
+                plain = True
+                max_columns = max(map(len, cells), default=0)
+            else:
+                max_columns = width
+                if count:
+                    headers = [""] * width
+                    for row in grid[:count]:
+                        for col, slot in enumerate(row):
+                            if slot and (label := text(slot.cell)):
+                                headers[col] = label
+                head_cells = {cell for row in cells[:count] for cell in row}
+                cells = [[s.cell if s and s.cell not in head_cells else None for s in row] for row in grid[count:]]
+            has_headers = bool(count)
         else:
-            header_rows = []
-        header_grid, header_width = table_grid(header_rows, "./th")
-        headers = texts(next((row for row in reversed(header_grid) if row), []))
-        headers.extend([""] * (header_width - len(headers)))
+            # Flat tables retain the original projection: the last th row of
+            # thead, or only the first all-th body row, supplies the headings.
+            heads = [row for row, tr in zip(cells, ordered_rows) if tr.getparent().tag == "thead"]
+            if heads:
+                cells = [row for row, tr in zip(cells, ordered_rows) if tr.getparent().tag != "thead"]
+            elif cells:
+                if ordered_rows[0].getparent().tag != "tfoot" and all(c.tag == "th" for c in cells[0]):
+                    headers = [text(c) for c in cells[0]]
+                cells = [[c for c in row if c.tag == "td"] for row in cells]
+            width = 0
+            for row in heads:
+                labels = [text(c) for c in row if c.tag == "th"]
+                if labels:
+                    headers = labels
+                    width = max(width, len(labels))
+            headers.extend([""] * (width - len(headers)))
+            has_headers = bool(heads or headers)
+            cells = [row for row in cells if row]
+            widest = max(map(len, cells), default=0)
+            max_columns = len(headers) or widest
+            padding = max(max_columns, widest) * len(cells) - sum(map(len, cells))
+            if padding:
+                try:
+                    budget.reserve(4 * padding)
+                except TableGridError:
+                    plain = True
+                    max_columns = max(max_columns, widest)
 
-        # Without a thead, structured extraction has historically emitted only td values.
-        body_cell_selector = (
-            "self::tr[not(parent::thead)]/*[self::td or self::th]" if thead_rows else "./td"
-        )
-        body_grid, body_width = table_grid(ordered_rows, body_cell_selector)
-        rows = [texts(slots) for slots in body_grid if slots]
-        max_columns = len(headers) or body_width
-        if len(rows) * max_columns > MAX_EXPANDED_TABLE_CELLS:
-            raise TableGridError("grid exceeds the size limit")
-        aligned_rows = []
-        for row in rows:
-            aligned = row[:max_columns] + [''] * (max_columns - len(row))
-            aligned_rows.append(aligned)
-        
-        # Generate default headers if none found
-        has_headers = bool(thead_rows) or bool(headers)
-        if not headers and max_columns > 0:
+        if not headers:
             headers = [f"Column {i+1}" for i in range(max_columns)]
-        
+        aligned_rows = []
+        for row in cells:
+            values = [text(c) for c in row[:max_columns]]
+            if not plain:
+                values.extend([""] * (max_columns - len(values)))
+            aligned_rows.append(values)
+
         # Build metadata
         metadata = {
             "row_count": len(aligned_rows),
