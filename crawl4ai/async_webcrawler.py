@@ -33,6 +33,7 @@ from .async_crawler_strategy import (
     TargetNavigationError,
 )
 from .cache_context import CacheMode, CacheContext
+from .picture_quotes import attach_quotes
 from .markdown_generation_strategy import (
     DefaultMarkdownGenerator,
     MarkdownGenerationStrategy,
@@ -827,6 +828,10 @@ class AsyncWebCrawler:
                         )
                         crawl_result.crawl_stats = _crawl_stats
 
+                    if config.screenshot_quotes and crawl_result.screenshot:
+                        locations = async_response.quotes if async_response and async_response.screenshot is crawl_result.screenshot else None
+                        attach_quotes(crawl_result, config.screenshot_quotes, locations)
+
                     # Compute head fingerprint for cache validation
                     if crawl_result and crawl_result.html:
                         head_end = crawl_result.html.lower().find('</head>')
@@ -897,6 +902,7 @@ class AsyncWebCrawler:
                     )
                     cached_result.session_id = getattr(
                         config, "session_id", None)
+                    attach_quotes(cached_result, config.screenshot_quotes)
                     return CrawlResultContainer(cached_result)
 
             except RobotsPolicyRefusal as refusal:

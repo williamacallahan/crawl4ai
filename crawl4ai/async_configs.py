@@ -289,7 +289,7 @@ UNTRUSTED_FIELD_ALLOWLIST = {
         # media / capture
         "screenshot", "screenshot_wait_for", "screenshot_height_threshold",
         "force_viewport_screenshot", "screenshot_only_payload",
-        "screenshot_format", "screenshot_quality", "pdf", "capture_mhtml",
+        "screenshot_format", "screenshot_quality", "screenshot_quotes", "pdf", "capture_mhtml",
         "image_description_min_word_threshold", "image_score_threshold",
         "table_score_threshold",
         # links / images filtering
@@ -533,6 +533,11 @@ def _clamp_untrusted(type_name: str, params: dict) -> dict:
                     type_name, field, params[field], minimum=minimum,
                     maximum=maximum, integer=True,
                 )
+        quotes = params.get("screenshot_quotes", [])
+        if not isinstance(quotes, list) or len(quotes) > 24 or any(
+            not isinstance(q, str) or not q.strip() or len(q) > 1000 for q in quotes
+        ):
+            raise UntrustedConfigError("screenshot_quotes accepts up to 24 nonempty strings of at most 1000 characters")
         if "screenshot_only_payload" in params:
             val = params["screenshot_only_payload"]
             if val is None:
@@ -1891,6 +1896,8 @@ class CrawlerRunConfig():
                                         Default: False.
         screenshot_format (str): Output image format for screenshots ('png' or 'webp').
                                  Default: 'png'.
+        screenshot_quotes (list[str]): Locate up to 24 quotes in viewport screenshot pixels.
+            Cached, stitched, failed, or uncertain captures report unavailable without rectangles.
         screenshot_quality (int): Compression quality (1-100) for 'webp' screenshots.
                                   Default: 85.
         pdf (bool): Whether to generate a PDF of the page.
@@ -2107,6 +2114,7 @@ class CrawlerRunConfig():
         fallback_fetch_function: Optional[Callable[[str], Awaitable[str]]] = None,
         # Maximum UTF-8 HTML bytes accepted before content processing.
         max_html_bytes: int = 8 * 1024 * 1024,
+        screenshot_quotes: Optional[list[str]] = None,
     ):
         # TODO: Planning to set properties dynamically based on the __init__ signature
         self.url = url
@@ -2224,6 +2232,7 @@ class CrawlerRunConfig():
         self.screenshot_only_payload = screenshot_only_payload
         self.screenshot_format = screenshot_format
         self.screenshot_quality = screenshot_quality
+        self.screenshot_quotes = screenshot_quotes or []
         self.pdf = pdf
         self.capture_mhtml = capture_mhtml
         self.image_description_min_word_threshold = image_description_min_word_threshold
@@ -2599,6 +2608,7 @@ class CrawlerRunConfig():
             "screenshot_only_payload": self.screenshot_only_payload,
             "screenshot_format": self.screenshot_format,
             "screenshot_quality": self.screenshot_quality,
+            "screenshot_quotes": self.screenshot_quotes,
             "pdf": self.pdf,
             "capture_mhtml": self.capture_mhtml,
             "image_description_min_word_threshold": self.image_description_min_word_threshold,

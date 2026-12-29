@@ -20,7 +20,7 @@ import re
 import sys
 import time
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from typing import Dict, List, Optional
 
 from api import (
@@ -33,6 +33,7 @@ from api import (
     handle_stream_crawl_request,
     markdown_capture,
     server_crawler_config,
+    stream_deadline,
     stream_results,
 )
 import archive_budget
@@ -67,6 +68,7 @@ from security_headers import UI_PREFIXES, SecurityHeadersMiddleware
 from job import init_job_router
 from mcp_bridge import attach_mcp, mcp_tool
 from monitor_routes import router as monitor_router
+from prometheus_client import Counter
 from prometheus_fastapi_instrumentator import Instrumentator
 from rank_bm25 import BM25Okapi
 from redis.exceptions import ConnectionError as RedisConnectionError
@@ -91,6 +93,7 @@ from schemas import (
     MarkdownRequest,
     PDFRequest,
     ScreenshotRequest,
+    StreamCrawlRequest,
 )
 from egress_broker import TargetResolutionUnavailable
 from slowapi import Limiter
@@ -114,6 +117,7 @@ from utils import (
 
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig
 from crawl4ai.__version__ import __version__
+from crawl4ai.picture_stream import Preview, active_preview
 from crawl4ai.async_configs import Provenance, UntrustedConfigError
 
 # ── internal imports (after sys.path append) ─────────────────
@@ -576,7 +580,7 @@ app.add_middleware(SecurityHeadersMiddleware, hsts=bool(config["security"].get("
 # routes that hold a browser page are listed; /crawl/job's enqueue must finish.
 app.add_middleware(
     CancelOnDisconnectMiddleware,
-    paths=frozenset({"/crawl", "/md", "/html", "/screenshot", "/pdf", "/execute_js"}),
+    paths=frozenset({"/crawl", "/crawl/stream", "/md", "/html", "/screenshot", "/pdf", "/execute_js"}),
 )
 
 # Outside the disconnect canceller, gzip and auth: the one place that sees the
@@ -1557,7 +1561,7 @@ async def crawl(
 @limiter.limit(config["rate_limiting"]["default_limit"])
 async def crawl_stream(
     request: Request,
-    crawl_request: CrawlRequestWithHooks,
+    crawl_request: StreamCrawlRequest,
     _td: Dict = Depends(token_dep),
 ):
     if not crawl_request.urls:
@@ -1565,7 +1569,45 @@ async def crawl_stream(
     if crawl_request.hooks and (crawl_request.hooks.hooks or crawl_request.hooks.code) and not HOOKS_ENABLED:
         _reject_disabled_hooks(crawl_request.hooks)
 
+    if crawl_request.picture_stream is not None and len(crawl_request.urls) != 1:
+        raise HTTPException(400, "An early preview requires a single URL")
     return await stream_process(crawl_request=crawl_request)
+
+
+PREVIEWS = Counter("crawl4ai_previews_total", "Early picture outcome", ["reason"])
+
+
+class CrawlStream(StreamingResponse):
+    deadline_at: float | None = None
+    preview = False
+    request_id: str
+
+    async def __call__(self, scope, receive, send):
+        # CancelOnDisconnectMiddleware is the sole reader, even on ASGI 2.4.
+        async def write(image: str):
+            line = json.dumps({"type": "preview", "mime_type": "image/webp", "image_base64": image})
+            await send({"type": "http.response.body", "body": (line + "\n").encode(), "more_body": True})
+
+        async def deliver(message):
+            write_limit = asyncio.get_running_loop().time() + 5
+            async with asyncio.timeout_at(min(self.deadline_at or write_limit, write_limit)):
+                await send(message)
+
+        if not self.preview:
+            return await self.stream_response(send)
+        preview = Preview(write, self.request_id)
+        token = active_preview.set(preview)
+        try:
+            async with aclosing(self.body_iterator):
+                await self.stream_response(deliver)
+        except (OSError, TimeoutError) as error:
+            logger.warning("Stream write stopped request_id=%s host=%s error=%s",
+                           self.request_id, preview.host, type(error).__name__)
+        finally:
+            active_preview.reset(token)
+            preview.stop()
+            PREVIEWS.labels(preview.reason).inc()
+
 
 async def stream_process(crawl_request: CrawlRequestWithHooks):
     # Prepare hooks config if provided.
@@ -1586,7 +1628,9 @@ async def stream_process(crawl_request: CrawlRequestWithHooks):
         loaded_stream_cfg.screenshot_only_payload and loaded_stream_cfg.screenshot
     )
 
+    deadline_at = stream_deadline(config)
     crawler, gen, hooks_info, request_id = await handle_stream_crawl_request(
+        deadline_at=deadline_at,
         urls=crawl_request.urls,
         browser_config=crawl_request.browser_config,
         crawler_config=effective_crawler_config,
@@ -1608,7 +1652,8 @@ async def stream_process(crawl_request: CrawlRequestWithHooks):
     if crawl_request.hooks and crawl_request.hooks.code:
         headers["X-Hooks-Warning"] = _HOOKS_CODE_WARNING
     
-    return StreamingResponse(
+    response_class = CrawlStream if isinstance(crawl_request, StreamCrawlRequest) else StreamingResponse
+    response = response_class(
         stream_results(
             crawler,
             gen,
@@ -1619,6 +1664,13 @@ async def stream_process(crawl_request: CrawlRequestWithHooks):
         media_type="application/x-ndjson",
         headers=headers,
     )
+    if isinstance(response, CrawlStream):
+        response.deadline_at = deadline_at
+        response.request_id = request_id
+        response.preview = crawl_request.picture_stream is not None and config['crawler']['previews_enabled']
+        if response.preview:
+            response.headers["X-Accel-Buffering"] = "no"
+    return response
 
 
 def chunk_code_functions(code_md: str) -> List[str]:

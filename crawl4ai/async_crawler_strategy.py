@@ -49,6 +49,8 @@ from .browser_budget import page_deadline, within_page_budget
 from .config import SCREENSHOT_HEIGHT_TRESHOLD
 from .js_snippet import load_js_script
 from .models import AsyncCrawlResponse
+from .picture_stream import active_preview
+from .picture_quotes import QuoteCapture
 from .robots_navigation import RobotsNavigation
 from .ssl_certificate import SSLCertificate
 from .user_agent_generator import UAGen, ValidUAGenerator
@@ -890,6 +892,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             AsyncCrawlResponse: The response containing HTML, headers, status code, and optional data
         """
         config.url = url
+        preview = active_preview.get()
         response_headers = {}
         execution_result = None
         status_code = None
@@ -1035,6 +1038,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     urldefrag(navigation_response.url)[0] == urldefrag(frame.url)[0]
                 ):
                     document_response = navigation_response
+                    if preview is not None and execution_session is not None:
+                        preview.navigate(execution_session, document_response)
                 navigation_response = None
 
         def on_document_request_failed(request):
@@ -1763,6 +1768,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             start_export_time = time.perf_counter()
             pdf_data = None
             screenshot_data = None
+            quote_capture = None
             mhtml_data = None
 
             if config.pdf or config.capture_mhtml or config.screenshot:
@@ -1776,8 +1782,12 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             if config.screenshot:
                 if config.screenshot_wait_for:
                     await asyncio.sleep(config.screenshot_wait_for)
+                if preview is not None:
+                    preview.stop()
+                if config.screenshot_quotes and execution_session:
+                    quote_capture = QuoteCapture(execution_session, config.screenshot_quotes)
                 screenshot_data = await self.take_screenshot(
-                    page,
+                    page, quote_capture=quote_capture,
                     screenshot_height_threshold=config.screenshot_height_threshold,
                     force_viewport_screenshot=config.force_viewport_screenshot,
                     scan_full_page=config.scan_full_page,
@@ -1861,6 +1871,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 js_execution_result=execution_result,
                 status_code=status_code,
                 screenshot=screenshot_data,
+                quotes=quote_capture.locations if quote_capture else None,
                 pdf_data=pdf_data,
                 mhtml_data=mhtml_data,
                 get_delayed_content=get_delayed_content,
@@ -1935,6 +1946,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             raise
 
         finally:
+            if preview is not None:
+                preview.stop()
             if page is not None:
                 cleanup_cancelled = False
                 # Always clean up event listeners to prevent accumulation across
@@ -2491,10 +2504,10 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         screenshot_quality = kwargs.get('screenshot_quality', 85)
 
         async def _capture_naive():
-            if screenshot_format == 'png':
+            if screenshot_format == 'png' and not kwargs.get('quote_capture'):
                 return await self.take_screenshot_naive(page)
             return await self.take_screenshot_naive(
-                page,
+                page, quote_capture=kwargs.get('quote_capture'),
                 screenshot_format=screenshot_format,
                 screenshot_quality=screenshot_quality,
             )
@@ -2648,6 +2661,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         page: Page,
         screenshot_format: str = "png",
         screenshot_quality: int = 85,
+        quote_capture: QuoteCapture | None = None,
     ) -> Optional[str]:
         """
         Takes a screenshot of the current page.
@@ -2665,7 +2679,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         """
         try:
             await self._wait_for_paint_settle(page, wait_for_load=True)
-            screenshot = await page.screenshot(full_page=False)
+            screenshot = await quote_capture.screenshot(page) if quote_capture else await page.screenshot(full_page=False)
             if screenshot_format == "webp":
                 return await asyncio.to_thread(
                     _encode_screenshot_bytes,

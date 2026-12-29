@@ -1,5 +1,5 @@
 from pydantic import BaseModel, HttpUrl, PrivateAttr, Field, ConfigDict, BeforeValidator, model_serializer
-from typing import Annotated
+from typing import Annotated, Literal
 from typing import List, Dict, Optional, Callable, Awaitable, Union, Any
 from typing import AsyncGenerator
 from typing import Generic, TypeVar
@@ -94,6 +94,11 @@ class MarkdownGenerationResult(BaseModel):
     def __str__(self):
         return self.raw_markdown
     
+class QuoteLocation(BaseModel):
+    status: Literal['found', 'outside', 'missing', 'ambiguous', 'unavailable']
+    rects: list[tuple[int, int, int, int]] = Field(default_factory=list)
+
+
 class CrawlResult(BaseModel):
     url: str
     html: str
@@ -112,6 +117,8 @@ class CrawlResult(BaseModel):
     downloaded_files: Optional[List[str]] = None
     js_execution_result: Optional[Dict[str, Any]] = None
     screenshot: Optional[str] = None
+    pixel_width: int | None = None
+    quotes: list[QuoteLocation] | None = None
     pdf: Optional[bytes] = None
     mhtml: Optional[str] = None
     _markdown: Optional[MarkdownGenerationResult] = PrivateAttr(default=None)
@@ -259,6 +266,9 @@ class CrawlResult(BaseModel):
         for both surfaces.
         """
         result = handler(self)
+        if self.quotes is None:
+            result.pop("quotes", None)
+            result.pop("pixel_width", None)
         if self._markdown is not None:
             def _nested(spec, key):
                 # Forward the sub-field spec only when the value is a dict
@@ -358,6 +368,7 @@ class AsyncCrawlResponse(BaseModel):
     js_execution_result: Optional[Dict[str, Any]] = None
     status_code: int
     screenshot: Optional[str] = None
+    quotes: list[QuoteLocation] | None = Field(default=None, exclude=True)
     pdf_data: Optional[bytes] = None
     mhtml_data: Optional[str] = None
     get_delayed_content: Optional[Callable[[Optional[float]], Awaitable[str]]] = None
