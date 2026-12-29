@@ -473,15 +473,22 @@ def _resolve_result_config(effective_config, url: Optional[str]):
     return next((cfg for cfg in effective_config if url and cfg.is_match(url)), None)
 
 
+async def _prefetch_configured_archive(redis, config, urls, effective_config):
+    eligible = [url for url in urls if _resolve_result_config(effective_config, url) is not None]
+    if len(eligible) == len(urls):
+        return await prefetch_archive(redis, config, urls)
+    return await prefetch_archive(redis, config, eligible, batch=len(urls) > 1)
+
+
 def _load_url_crawler_configs(crawler_configs, config, *, stream=False):
     configs = [CrawlerRunConfig.load(cc, provenance=Provenance.UNTRUSTED) for cc in crawler_configs]
     for cfg, request_config in zip(configs, crawler_configs):
         apply_server_crawler_defaults(cfg, request_config, config)
+        cfg.stream = stream
         if stream:
             from governor import clamp_deep_crawl
             clamp_deep_crawl(cfg)
             cfg.scraping_strategy = LXMLWebScrapingStrategy()
-            cfg.stream = True
     return configs
 
 
@@ -1131,8 +1138,8 @@ async def handle_markdown_request(
             md_generator = DefaultMarkdownGenerator(content_filter=content_filter)
 
         cache_mode = (
-            CacheMode.ENABLED
-            if cache == "1" and filter_type in {FilterType.RAW, FilterType.LLM}
+            CacheMode.BYPASS if filter_type in {FilterType.FIT, FilterType.BM25}
+            else CacheMode.ENABLED if cache == "1"
             else CacheMode.WRITE_ONLY
         )
 
@@ -1807,7 +1814,7 @@ async def handle_crawl_request(
             hooks_config.get("hooks", []) or []
         ) if hooks_config else {}
         responses = await _await_before_deadline(
-            prefetch_archive(redis, config, urls), deadline_at
+            _prefetch_configured_archive(redis, config, urls, effective_config), deadline_at
         )
 
         from crawler_pool import get_crawler
@@ -2070,7 +2077,7 @@ async def handle_stream_crawl_request(
     hooks_config: Optional[dict] = None,
     crawler_configs: Optional[List[dict]] = None,
     redis=None,
-    *, preview_deadline_at: float | None = None,
+    *, preview_deadline_at: float | None = None, projection_config=None,
 ) -> Tuple[Optional[AsyncWebCrawler], AsyncGenerator, Optional[Dict], str]:
     """Handle streaming crawl requests with optional hooks."""
     hooks_info = None
@@ -2128,13 +2135,16 @@ async def handle_stream_crawl_request(
         else:
             effective_config = loaded_crawler_config
 
+        if projection_config is not None:
+            projection_config[0] = effective_config
+
         # Build hooks and prefetch under the same request deadline, before
         # either archive or ordinary dispatch acquires a browser.
         hooks = build_declarative_hooks(
             hooks_config.get("hooks", []) or []
         ) if hooks_config else {}
         responses = await _await_before_deadline(
-            prefetch_archive(redis, config, urls), deadline_at
+            _prefetch_configured_archive(redis, config, urls, effective_config), deadline_at
         )
         if responses:
             if hooks_config:

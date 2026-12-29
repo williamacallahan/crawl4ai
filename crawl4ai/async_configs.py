@@ -2338,7 +2338,10 @@ class CrawlerRunConfig():
         
         # URL Matching Parameters
         self.url_matcher = url_matcher
-        self.match_mode = match_mode
+        try:
+            self.match_mode = MatchMode(match_mode)
+        except (ValueError, TypeError) as error:
+            raise UntrustedConfigError(f"invalid match_mode: {match_mode!r}") from error
         
         # Experimental Parameters
         self.experimental = experimental or {}

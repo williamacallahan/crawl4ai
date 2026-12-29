@@ -212,6 +212,72 @@ def test_single_crawl_unmatched_config_is_a_failed_result(monkeypatch):
     assert not crawler.arun_calls
 
 
+def test_nonstream_override_cannot_enable_streaming(monkeypatch):
+    from crawl4ai.models import CrawlResult
+    crawler = _RecordingCrawler()
+    _install_recording_crawler(monkeypatch, crawler)
+
+    async def arun_many(urls, *, config, **kwargs):
+        async def generate():
+            yield CrawlResult(url=urls[0], html="ok", success=True)
+        if config[0].stream:
+            return generate()
+        return [CrawlResult(url=url, html="ok", success=True) for url in urls]
+
+    crawler.arun_many = arun_many
+    result = asyncio.run(api.handle_crawl_request(
+        urls=["https://site-a.example/x", "https://site-b.example/x"],
+        browser_config={}, crawler_config={}, config=_stream_config(),
+        crawler_configs=[{"stream": True}],
+    ))
+    assert result["success"]
+    assert len(result["results"]) == 2
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_unmatched_archive_is_not_prefetched(monkeypatch, streaming):
+    from crawl4ai.models import CrawlResult
+    crawler = _RecordingCrawler()
+    _install_recording_crawler(monkeypatch, crawler)
+    import archive_transport
+    fetched = []
+    async def fetch(_redis, _config, url, **_kwargs):
+        fetched.append(url)
+        raise HTTPException(415, "archive body is not text")
+    async def arun_many(urls, *, config, **kwargs):
+        result = CrawlResult(url=urls[0], html="", success=False,
+                             error_message=f"No matching configuration found for URL: {urls[0]}")
+        if streaming:
+            async def generate():
+                yield result
+            return generate()
+        return [result]
+    crawler.arun_many = arun_many
+    monkeypatch.setattr(archive_transport, "fetch", fetch)
+    async def run():
+        kwargs = dict(urls=["https://archive.org/binary"], browser_config={}, crawler_config={},
+                      config=_stream_config(), crawler_configs=[{"url_matcher": "*other*"}])
+        if streaming:
+            _, results, _, _ = await api.handle_stream_crawl_request(**kwargs)
+            return [result async for result in results][0].error_message
+        return (await api.handle_crawl_request(**kwargs))["results"][0]["error_message"]
+    assert "No matching configuration" in asyncio.run(run())
+    assert fetched == []
+
+
+def test_match_mode_json_uses_enum_and_rejects_invalid(stock_client, monkeypatch):
+    from crawl4ai.async_configs import MatchMode
+    monkeypatch.setattr(api, "validate_url_destination", lambda _url: None)
+    cfg = CrawlerRunConfig.load({"url_matcher": ["*site-a*", "*site-b*"], "match_mode": "or"})
+    assert cfg.match_mode is MatchMode.OR
+    assert cfg.is_match("https://site-a.example")
+    from auth import create_access_token
+    response = stock_client.post("/crawl", headers={"Authorization": "Bearer " + create_access_token({"sub": "test"})}, json={
+        "urls": ["https://site-a.example"], "crawler_configs": [{"match_mode": "bad"}],
+    })
+    assert response.status_code == 400
+
+
 # ─── signature / acceptance ──────────────────────────────────────────────
 
 

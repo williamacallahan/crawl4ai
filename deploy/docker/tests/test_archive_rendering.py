@@ -165,6 +165,23 @@ def test_binary_archive_isolated_at_request_boundary(monkeypatch, stock_client, 
 
 
 @pytest.mark.asyncio
+async def test_filtered_batch_keeps_archive_refusal_as_url_result(monkeypatch):
+    import api
+    import archive_transport as transport
+    from fastapi import HTTPException
+
+    urls = ["https://archive.org/matched", "https://archive.org/unmatched"]
+    async def fetch(_redis, _config, url, **_kwargs):
+        assert url == urls[0]
+        raise HTTPException(415, "archive body is not text")
+    monkeypatch.setattr(transport, "fetch", fetch)
+    configs = [CrawlerRunConfig(url_matcher=urls[0], match_mode="or")]
+    responses = await api._prefetch_configured_archive(None, {}, urls, configs)
+    assert set(responses) == {urls[0]}
+    assert responses[urls[0]].status_code == 415
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("urls,status", [
     (["https://archive.org/binary"], 415),
     (["https://archive.org/binary", "https://example.com"], 429),

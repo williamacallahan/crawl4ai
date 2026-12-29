@@ -134,6 +134,19 @@ def test_md_page_timeout_ms_preserves_request_wall_clock_deadline(
     assert captured["config"].page_termination_timeout == 5.0
 
 
+@pytest.mark.parametrize("kind", ["fit", "bm25"])
+def test_filtered_markdown_never_writes_shared_cache(monkeypatch, kind):
+    from crawl4ai import CacheMode
+    from utils import load_config
+    captured = {}
+    _stub_markdown_crawl(monkeypatch, captured=captured)
+    asyncio.run(api.handle_markdown_request(
+        object(), "https://example.test/", api.FilterType(kind),
+        cache="1", config=load_config(),
+    ))
+    assert captured["config"].cache_mode is CacheMode.BYPASS
+
+
 @pytest.mark.parametrize("requests", [
     [("bm25", "apples"), ("bm25", "oranges")],
     [("bm25", "oranges"), ("bm25", "apples")],

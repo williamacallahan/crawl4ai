@@ -7,14 +7,16 @@ from crawl4ai.async_crawler_strategy import AsyncPlaywrightCrawlerStrategy
 from crawl4ai.models import CrawlResult
 
 
-async def prefetch_archive(redis, config, urls):
+async def prefetch_archive(redis, config, urls, *, batch=None):
+    if batch is None:
+        batch = len(urls) > 1
     responses = {}
     for url in urls:
         if is_archive_url(url) and url not in responses:
             try:
                 responses[url] = await fetch(redis, config, url, include_headers=True)
             except HTTPException as error:
-                if len(urls) == 1 or error.status_code != 415:
+                if not batch or error.status_code != 415:
                     raise
                 responses[url] = CrawlResult(
                     url=url, html="", success=False, status_code=415,

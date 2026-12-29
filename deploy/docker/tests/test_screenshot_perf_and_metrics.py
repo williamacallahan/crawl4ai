@@ -80,6 +80,19 @@ def _mock_crawl(monkeypatch, result: CrawlResult, server_module=None):
     return captured
 
 
+def test_stream_loads_each_override_only_once(stock_client, monkeypatch, server_module):
+    from unittest.mock import patch
+    sample = _sample_crawl_result()
+    _mock_crawl(monkeypatch, sample, server_module)
+    original = api._load_url_crawler_configs
+    with patch.object(api, "_load_url_crawler_configs", wraps=original) as loader:
+        response = stock_client.post("/crawl/stream", headers=_auth_headers(), json={
+            "urls": [sample.url], "crawler_configs": [{"url_matcher": "*example.com*"}],
+        })
+    assert response.status_code == 200
+    assert loader.call_count == 1
+
+
 @pytest.mark.parametrize("endpoint", ["/crawl", "/crawl/stream"])
 @pytest.mark.parametrize("base_screenshot_only", [False, True])
 def test_screenshot_projection_uses_each_url_config(stock_client, monkeypatch, endpoint, base_screenshot_only):
