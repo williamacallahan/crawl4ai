@@ -359,7 +359,25 @@ jobs:
       group: crawl4ai-production-rollout
       queue: max
     timeout-minutes: 75
+    permissions:
+      contents: read
+      actions: read
     steps:
+      # A re-run deploys its original commit, which would put an older version back over a newer release.
+      - name: Refuse to replace a newer release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          newest=$(printf 'Authorization: Bearer %s\n' "$GH_TOKEN" |
+            curl -fsS --retry 2 --retry-connrefused --connect-timeout 10 --max-time 30 -H @- \
+              "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/ci-deploy.yml/runs?branch=main&status=success&per_page=100" |
+            jq -er '[.workflow_runs[].run_number, 0] | max')
+          if [ "$newest" -gt "$GITHUB_RUN_NUMBER" ]; then
+            echo "::error::Build $newest already shipped after this build $GITHUB_RUN_NUMBER. Re-run the newer build, or push a revert to roll back."
+            exit 1
+          fi
+
       - name: Start rollout job budget
         run: echo "ROLLOUT_JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
 
