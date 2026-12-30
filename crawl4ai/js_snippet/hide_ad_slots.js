@@ -101,10 +101,12 @@
         if (el.querySelector(PAGE)) continue;
         // The word "Ad" on a paid story stays as long as the story does.
         if (!isAtLeast(el, SMALL) && el.innerText?.trim()) continue;
-        const isOwn = node => isPlayer(node) ? !isFixed(el) : isShownFrame(node) || (isAtLeast(node, SMALL) && isSeen(node) && (
+        const isOwn = node => isPlayer(node) ? !isFixed(el) :
+            // A styled ad frame is still an ad, not a picture of the page's own.
+            node.matches('iframe') ? isShownFrame(node) : isAtLeast(node, SMALL) && isSeen(node) && (
             // A picture that leads to another site is a banner sold without a network.
             node.matches('img') ? !isOffsite(node) :
-            node.matches('canvas, svg, embed, object, input, textarea, select') || (!isMarked && hasPicture(node))));
+            node.matches('canvas, svg, embed, object, input, textarea, select') || (!isMarked && hasPicture(node)));
         if (isFilledFrame(el) || holds(el, isOwn)) continue;
         // A backdrop is a site's own mark for the ad to come if it is labelled as one or has a slot on it. Otherwise it is a picture.
         if (!isMarked && !wasLabelled && hasPicture(el) && ![...el.querySelectorAll(BOX)].some(isNamed)) continue;

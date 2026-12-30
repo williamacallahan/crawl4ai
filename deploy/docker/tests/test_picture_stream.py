@@ -8,6 +8,7 @@ import json
 
 from aiohttp import web
 from PIL import Image
+from playwright.async_api import CDPSession, Page
 import pytest
 import pytest_asyncio
 from prometheus_client import REGISTRY
@@ -16,6 +17,7 @@ from auth import create_access_token
 import crawler_pool
 import utils
 from crawl4ai import picture_stream
+from crawl4ai.async_crawler_strategy import AsyncPlaywrightCrawlerStrategy
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.browser]
 PAGE = '<main><h1>Field notes from the coast</h1><p>Observations from a long winter.</p></main>'
@@ -231,8 +233,6 @@ async def test_ad_slots_leave_both_pictures_but_not_the_page_text(server_module,
 
 @pytest.mark.parametrize('stalls', ['load', 'screenshot'])
 async def test_a_slow_finished_picture_does_not_cost_the_early_one(server_module, site, monkeypatch, stalls):
-    from crawl4ai.async_crawler_strategy import AsyncPlaywrightCrawlerStrategy
-
     if stalls == 'screenshot':
         async def never(*_args, **_kwargs):
             await asyncio.Event().wait()
@@ -244,6 +244,43 @@ async def test_a_slow_finished_picture_does_not_cost_the_early_one(server_module
     assert first['type'] == 'preview' and end == {'status': 'completed'}
     assert result['success'], result.get('error_message')
     assert 'preview_void' not in result and (result['screenshot'] is None) is (stalls == 'screenshot')
+
+
+async def test_a_preview_survives_slow_ad_restore_and_stalled_final_picture(server_module, site, monkeypatch):
+    measuring, restoring, final_started = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    send, wait_for_load = CDPSession.send, Page.wait_for_load_state
+
+    async def slow_restore(session: CDPSession, method: str, params: dict[str, object] | None = None):
+        reply = await send(session, method, params)
+        expression = params.get('expression') if params else None
+        if method == 'Runtime.evaluate' and isinstance(expression, str) and '"restore": true' in expression:
+            await measuring.wait()
+            restoring.set()
+            await asyncio.sleep(.25)
+        return reply
+
+    async def wait_during_restore(page, state=None, *, timeout=None):
+        await wait_for_load(page, state, timeout=timeout)
+        if state == 'domcontentloaded' and timeout == 5:
+            measuring.set()
+            await restoring.wait()
+
+    async def stalled_screenshot(*_args, **_kwargs):
+        final_started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(CDPSession, 'send', slow_restore)
+    monkeypatch.setattr(Page, 'wait_for_load_state', wait_during_restore)
+    monkeypatch.setattr(AsyncPlaywrightCrawlerStrategy, 'take_screenshot_naive', stalled_screenshot)
+    records = list(map(json.loads, await stream(server_module.app, site[0] + '/slot', config={
+        'page_timeout': 2000, 'max_retries': 0, 'delay_before_return_html': 0,
+        'screenshot': True, 'force_viewport_screenshot': True, 'screenshot_wait_for': .2,
+    })))
+    assert restoring.is_set() and final_started.is_set(), records[0].get('error_message')
+    assert records[0].get('type') == 'preview', records[0].get('error_message')
+    _, result, end = records
+    assert result['success'] and 'Field notes from the coast' in result['html']
+    assert result['screenshot'] is None and end == {'status': 'completed'}
 
 
 @pytest.mark.parametrize('page_timeout', [1500, 5000])

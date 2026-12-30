@@ -1803,7 +1803,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 if config.screenshot_wait_for:
                     await asyncio.sleep(config.screenshot_wait_for)
                 if preview is not None:
-                    preview.stop()
+                    await preview.finish()
                 if config.screenshot_quotes and execution_session:
                     quote_capture = QuoteCapture(execution_session, config.screenshot_quotes)
                 # The page and its early picture are good without this one, so running out of time here costs only it.

@@ -51,12 +51,14 @@ async def shown():
     '<div style="min-height:250px"><div class="AdSlot-styles__Container-sc-1"></div></div>',
     '<div style="height:250px"><div data-ad-type="leaderboard_atf" class="e_Me"></div></div>',
     '<div style="height:250px"><div id="div-gpt-ad-1"><iframe style="width:728px;height:90px"></iframe></div></div>',
+    '<div class="ad-slot" style="height:1000px"><iframe name="google_ads_iframe_1" '
+    'style="display:block;width:728px;height:90px;border:0;background:linear-gradient(white,white)"></iframe></div>',
     '<style>.x::before{content:"ADVERTISEMENT"}</style><aside style="height:130px"><div class="x"></div></aside>',
     '<div style="height:250px"><span>Advertisement - scroll to continue</span></div>',
     '<div style="height:25px"><span>Advertisement</span></div><div class="ad-slot" style="height:250px"></div>',
     '<div class="ad" style="height:250px"><a href="https://sponsor.test/"><img style="width:970px;height:250px"></a></div>',
     '<div class="ad-container" style="height:250px;background:url(data:,x)"><div id="div-gpt-ad-1"></div></div>',
-], ids=['named', 'hashed name', 'attribute', 'network frame', 'label drawn by style', 'label', 'label over a slot', 'banner to another site', 'backdrop'])
+], ids=['named', 'hashed name', 'attribute', 'network frame', 'network frame with background', 'label drawn by style', 'label', 'label over a slot', 'banner to another site', 'backdrop'])
 async def test_an_empty_slot_gives_its_room_to_the_page(shown, slot):
     assert await shown.story_top(slot + STORY) < 60
 

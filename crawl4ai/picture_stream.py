@@ -84,12 +84,18 @@ class Preview:
             async with asyncio.timeout(max(0, min(_TURN_S, left))):
                 await self._layout.acquire()
         except TimeoutError:
-            self.stop()
+            await self.finish()
             await self._layout.acquire()
         try:
             yield
         finally:
             self._layout.release()
+
+    async def finish(self) -> None:
+        # Once the document check passes, let restoration and delivery finish.
+        if self.reason == 'captured' and self.task is not None:
+            await asyncio.wait((self.task,))
+        self.stop()
 
     def stop(self) -> None:
         self.write = None
@@ -134,7 +140,8 @@ class Preview:
                             }))['data']
                             verdict = await evaluate(session, world,
                                 f'globalThis.previewId === "{marker}" ? {candidate} : "changed_during_capture"')
-                            self.reason = verdict[0] if isinstance(verdict, list) else verdict
+                            reason = verdict[0] if isinstance(verdict, list) else verdict
+                            self.reason = 'captured' if reason == 'eligible' else reason
                             break
                 if self.reason == 'viewport_too_small':
                     return
@@ -145,7 +152,7 @@ class Preview:
                 await asyncio.sleep(.075)
             else:
                 return
-            if self.reason != 'eligible':
+            if self.reason != 'captured':
                 return
             image = await asyncio.to_thread(_thumbnail, image, ink)
             if image is None:
