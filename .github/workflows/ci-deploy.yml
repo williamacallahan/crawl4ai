@@ -363,6 +363,9 @@ jobs:
       contents: read
       actions: read
     steps:
+      - name: Start rollout job budget
+        run: echo "ROLLOUT_JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
       # A re-run deploys its original commit, which would put an older version back over a newer release.
       - name: Refuse to replace a newer release
         env:
@@ -377,9 +380,6 @@ jobs:
             echo "::error::Build $newest already shipped after this build $GITHUB_RUN_NUMBER. Re-run the newer build, or push a revert to roll back."
             exit 1
           fi
-
-      - name: Start rollout job budget
-        run: echo "ROLLOUT_JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
 
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
