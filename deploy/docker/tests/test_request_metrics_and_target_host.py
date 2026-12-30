@@ -179,3 +179,41 @@ def test_emit_job_terminal_source_failure_sanitizes_urls_and_skips_completed(cap
     assert "target_host=job.target.example" in logs[0]
     assert "http_status=504" in logs[0]
     assert "token=xyz" not in logs[0]
+
+
+def test_crawl_job_enqueue_preserves_direct_call_and_records_http_target_host(
+    stock_client, monkeypatch
+):
+    import asyncio
+    import job
+    from fastapi import BackgroundTasks
+
+    monkeypatch.setattr(job, "_config", {})
+
+    async def _fake_handle_crawl_job(*_args, **_kwargs):
+        return {"task_id": "crawl_test_123"}
+
+    monkeypatch.setattr(job, "handle_crawl_job", _fake_handle_crawl_job)
+
+    payload = job.CrawlJobPayload.model_validate(
+        {"urls": ["https://Direct.Call.example/path?secret=1"]}
+    )
+    direct = asyncio.run(job.crawl_job_enqueue(payload, BackgroundTasks(), None))
+    assert direct == {"task_id": "crawl_test_123"}
+
+    before_count = _sample_value(
+        "crawl4ai_requests_outcome_total",
+        {"endpoint": "/crawl/job", "outcome": "success", "error_class": "none"},
+    )
+    res = stock_client.post(
+        "/crawl/job",
+        json={"urls": ["https://Route.Call.example/private?token=secret"]},
+        headers=_auth_headers(),
+    )
+    assert res.status_code == 202
+    assert res.json() == {"task_id": "crawl_test_123"}
+    after_count = _sample_value(
+        "crawl4ai_requests_outcome_total",
+        {"endpoint": "/crawl/job", "outcome": "success", "error_class": "none"},
+    )
+    assert after_count == before_count + 1.0
