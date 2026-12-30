@@ -2,6 +2,7 @@
 import asyncio
 import ctypes
 import ctypes.util
+import errno
 import fcntl
 import hashlib
 import itertools
@@ -1136,6 +1137,16 @@ def _watch_renderers(crawler: AsyncWebCrawler, now: float) -> set[tuple[int, flo
         tree_rss_bytes = _process_rss_bytes(browser_process)
     except (psutil.NoSuchProcess, psutil.AccessDenied):
         return set()
+    except OSError as error:
+        if error.errno in (errno.EMFILE, errno.ENFILE):
+            logger.warning(
+                "Renderer watchdog skipped browser_pid=%s due to fd exhaustion errno=%s (%s)",
+                browser_pid,
+                error.errno,
+                errno.errorcode.get(error.errno, "unknown"),
+            )
+            return set()
+        raise
 
     seen = set()
     max_renderer_rss_bytes: Optional[int] = None
@@ -1207,6 +1218,16 @@ def _watch_renderers(crawler: AsyncWebCrawler, now: float) -> set[tuple[int, flo
             # Renderers exit while pages navigate; losing one during a sample
             # must not stop sampling the other browsers.
             continue
+        except OSError as error:
+            if error.errno in (errno.EMFILE, errno.ENFILE):
+                logger.warning(
+                    "Renderer watchdog skipped descendant of browser_pid=%s due to fd exhaustion errno=%s (%s)",
+                    browser_pid,
+                    error.errno,
+                    errno.errorcode.get(error.errno, "unknown"),
+                )
+                continue
+            raise
     if max_renderer_rss_bytes is not None:
         manager.last_renderer_rss_bytes = max_renderer_rss_bytes
     # Only a restart returns browser/GPU/utility/zygote growth (the permanent browser has

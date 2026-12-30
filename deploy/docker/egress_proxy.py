@@ -31,8 +31,11 @@ import logging
 import os
 import time
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote, urlsplit
+
+from prometheus_client import Counter, Gauge
 
 from egress_broker import (
     DESTINATION_REFUSED,
@@ -48,6 +51,10 @@ logger = logging.getLogger("crawl4ai.egress")
 _CONNECT_OK = b"HTTP/1.1 200 Connection established\r\n\r\n"
 _BLOCKED = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 11\r\n\r\nURL blocked"
 _BAD = b"HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\n\r\nBad Request"
+_CAPACITY_REJECTED = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 17\r\n\r\nProxy at capacity"
+_FD_EXHAUSTED = b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 23\r\n\r\nEgress proxy overloaded"
+_DEFAULT_MAX_CONNECTIONS = 256
+_DEFAULT_IDLE_TIMEOUT_S = 300.0
 _MAX_HEADER_BYTES = 64 * 1024
 _HEX_DIGITS = b"0123456789abcdefABCDEF"
 # Hop-by-hop fields the proxy replaces with its own Connection: close.
@@ -96,8 +103,62 @@ def _url_host_port(url: str) -> tuple[str, int] | None:
     return (parsed.hostname.lower(), port)
 
 
+@dataclass
+class _ConnectionState:
+    writer: asyncio.StreamWriter
+    started_at: float
+    last_activity: float
+
+
+_ACTIVE_PROXY: PinningProxy | None = None
+
+
+def _active_connection_count() -> int:
+    return len(_ACTIVE_PROXY._connections) if _ACTIVE_PROXY is not None else 0
+
+
+def _oldest_connection_age_seconds() -> float:
+    if _ACTIVE_PROXY is None or not _ACTIVE_PROXY._connections:
+        return 0.0
+    now = time.monotonic()
+    oldest = min(state.started_at for state in _ACTIVE_PROXY._connections.values())
+    return max(0.0, now - oldest)
+
+
+EGRESS_PROXY_ACTIVE_CONNECTIONS = Gauge(
+    "crawl4ai_egress_proxy_connections_active",
+    "Number of active connections handled by the egress pinning proxy",
+)
+EGRESS_PROXY_ACTIVE_CONNECTIONS.set_function(_active_connection_count)
+
+EGRESS_PROXY_OLDEST_CONNECTION_AGE_SECONDS = Gauge(
+    "crawl4ai_egress_proxy_oldest_connection_age_seconds",
+    "Age in seconds of the oldest active egress pinning proxy connection",
+)
+EGRESS_PROXY_OLDEST_CONNECTION_AGE_SECONDS.set_function(_oldest_connection_age_seconds)
+
+EGRESS_PROXY_REJECTIONS_TOTAL = Counter(
+    "crawl4ai_egress_proxy_rejections_total",
+    "Egress pinning proxy connections or dials rejected due to local limits",
+    ("reason",),
+)
+
+EGRESS_PROXY_IDLE_TIMEOUTS_TOTAL = Counter(
+    "crawl4ai_egress_proxy_idle_timeouts_total",
+    "Egress pinning proxy tunnels closed after exceeding the idle timeout",
+)
+
+
+def _fd_exhausted_errno(error: BaseException) -> int | None:
+    if isinstance(error, OSError) and error.errno in (errno.EMFILE, errno.ENFILE):
+        return error.errno
+    return None
+
+
 def _dial_failure_code(error: BaseException) -> str | None:
     """The Chromium code for a direct or upstream dial that failed with ``error``."""
+    if _fd_exhausted_errno(error) is not None:
+        return None
     if isinstance(error, _UpstreamConnectError):
         if error.status_code == 407:
             return "net::ERR_UNEXPECTED_PROXY_AUTH"
@@ -125,6 +186,16 @@ def _default_telemetry_for_dial(
     proxy_connect_status: int | None = None,
 ) -> dict[str, Any]:
     telemetry: dict[str, Any] = {}
+    if isinstance(error, BaseException) and (fd_errno := _fd_exhausted_errno(error)) is not None:
+        telemetry.update({
+            "reason": "fd_exhausted",
+            "errno": fd_errno,
+            "hop": hop or ("upstream_proxy" if proxy_route == "upstream_proxy" else "egress_proxy"),
+            "phase": phase or ("proxy_connect" if proxy_route == "upstream_proxy" else "connect"),
+        })
+        if proxy_route:
+            telemetry["proxy_route"] = proxy_route
+        return telemetry
     if isinstance(error, _UpstreamConnectError):
         status = proxy_connect_status if proxy_connect_status is not None else error.status_code
         telemetry.update({
@@ -262,7 +333,7 @@ def tunnel_failure_telemetry(url: str) -> dict[str, Any] | None:
     recorded_t = _dial_telemetry.get(key)
     if recorded_t is not None and now - recorded_t[1] <= _DIAL_FAILURE_TTL_S:
         telemetry = dict(recorded_t[0])
-        if code is not None or telemetry.get("reason") == "dns_unavailable":
+        if code is not None or telemetry.get("reason") in ("dns_unavailable", "fd_exhausted"):
             return telemetry
     if code is not None:
         return _default_telemetry_for_dial(code, code, proxy_route="egress_proxy")
@@ -439,14 +510,28 @@ async def _resolve_and_pin(url: str):
 class PinningProxy:
     """Async HTTP forward-proxy that connects only to pinned, global IPs."""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 0):
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 0,
+        *,
+        max_connections: int = _DEFAULT_MAX_CONNECTIONS,
+        idle_timeout_s: float = _DEFAULT_IDLE_TIMEOUT_S,
+    ):
+        if max_connections < 1:
+            raise ValueError("max_connections must be at least 1")
+        if idle_timeout_s <= 0:
+            raise ValueError("idle_timeout_s must be positive")
         self._host = host
         self._port = port
+        self._max_connections = max_connections
+        self._idle_timeout_s = idle_timeout_s
         self._server: asyncio.AbstractServer | None = None
         # asyncio.start_server drops its reference to a connection's handler
         # task once the client socket is lost, so the proxy owns each handler,
-        # keyed to its client writer, until it finishes; stop() ends survivors.
-        self._connections: dict[asyncio.Task, asyncio.StreamWriter] = {}
+        # keyed to its client writer and activity timestamps, until it finishes;
+        # stop() ends survivors.
+        self._connections: dict[asyncio.Task, _ConnectionState] = {}
         self.bound_host: str | None = None
         self.bound_port: int | None = None
 
@@ -457,12 +542,14 @@ class PinningProxy:
         return f"http://{self.bound_host}:{self.bound_port}"
 
     async def start(self) -> str:
+        global _ACTIVE_PROXY
         self._server = await asyncio.start_server(self._handle, self._host, self._port)
         sock = self._server.sockets[0]
         self.bound_host, self.bound_port = sock.getsockname()[:2]
         url = self.url
         if url is None:  # defensive: bound_port was assigned immediately above
             raise RuntimeError("pinning proxy did not expose a bound port")
+        _ACTIVE_PROXY = self
         logger.info("egress pinning proxy listening on %s", url)
         upstream = upstream_proxy()
         if upstream is not None:
@@ -474,46 +561,70 @@ class PinningProxy:
         return url
 
     async def stop(self) -> None:
-        if self._server is None:
-            return
-        self._server.close()
-        # Server.wait_closed() waits for every client connection. Cancelling a
-        # handler ends its tunnel, but closing a client transport that holds
-        # unsent bytes for a peer that stopped reading never runs
-        # connection_lost, so each client transport is also aborted. A
-        # connection accepted just before close() registers its handler only on
-        # a later loop pass, so sweeps repeat until the server reports closed.
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + _STOP_DEADLINE_S
-        while True:
-            handlers = dict(self._connections)
-            for handler, client_writer in handlers.items():
-                handler.cancel()
-                client_writer.transport.abort()
-            if handlers:
-                await asyncio.wait(handlers, timeout=max(0.0, deadline - loop.time()))
-            try:
-                await asyncio.wait_for(
-                    self._server.wait_closed(),
-                    timeout=max(0.0, min(_STOP_SWEEP_S, deadline - loop.time())),
-                )
+        global _ACTIVE_PROXY
+        try:
+            if self._server is None:
                 return
-            except TimeoutError:
-                if loop.time() >= deadline:
-                    raise TimeoutError(
-                        f"pinning proxy server did not close within "
-                        f"{_STOP_DEADLINE_S}s of stop() "
-                        f"({len(self._connections)} tunnel handler(s) still registered)"
-                    ) from None
+            self._server.close()
+            # Server.wait_closed() waits for every client connection. Cancelling a
+            # handler ends its tunnel, but closing a client transport that holds
+            # unsent bytes for a peer that stopped reading never runs
+            # connection_lost, so each client transport is also aborted. A
+            # connection accepted just before close() registers its handler only on
+            # a later loop pass, so sweeps repeat until the server reports closed.
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + _STOP_DEADLINE_S
+            while True:
+                handlers = dict(self._connections)
+                for handler, state in handlers.items():
+                    handler.cancel()
+                    state.writer.transport.abort()
+                if handlers:
+                    await asyncio.wait(handlers, timeout=max(0.0, deadline - loop.time()))
+                try:
+                    await asyncio.wait_for(
+                        self._server.wait_closed(),
+                        timeout=max(0.0, min(_STOP_SWEEP_S, deadline - loop.time())),
+                    )
+                    return
+                except TimeoutError:
+                    if loop.time() >= deadline:
+                        raise TimeoutError(
+                            f"pinning proxy server did not close within "
+                            f"{_STOP_DEADLINE_S}s of stop() "
+                            f"({len(self._connections)} tunnel handler(s) still registered)"
+                        ) from None
+        finally:
+            if _ACTIVE_PROXY is self:
+                _ACTIVE_PROXY = None
 
     # ─────────────────────────── connection handling ───────────────────────────
     async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        if len(self._connections) >= self._max_connections:
+            EGRESS_PROXY_REJECTIONS_TOTAL.labels(reason="capacity").inc()
+            logger.warning(
+                "egress proxy rejecting connection: active=%d max=%d",
+                len(self._connections),
+                self._max_connections,
+            )
+            try:
+                writer.write(_CAPACITY_REJECTED)
+                await writer.drain()
+                # Drain buffered request bytes so close sends FIN instead of RST.
+                await asyncio.wait_for(reader.read(4096), timeout=0.05)
+            except (OSError, ConnectionError, asyncio.TimeoutError):
+                pass
+            await self._safe_close(writer)
+            return
         connection = asyncio.current_task()
-        self._connections[connection] = writer
+        now = time.monotonic()
+        state = _ConnectionState(writer=writer, started_at=now, last_activity=now)
+        self._connections[connection] = state
         try:
             request_line = await asyncio.wait_for(reader.readline(), timeout=30)
             if not request_line:
                 return
+            state.last_activity = time.monotonic()
             parts = request_line.split()
             if len(parts) < 3:
                 await self._reply(writer, _BAD)
@@ -522,9 +633,9 @@ class PinningProxy:
             target = parts[1].decode("latin-1", "replace")
 
             if method == "CONNECT":
-                await self._handle_connect(target, reader, writer)
+                await self._handle_connect(target, reader, writer, state)
             else:
-                await self._handle_absolute(method, target, request_line, reader, writer)
+                await self._handle_absolute(method, target, request_line, reader, writer, state)
         except asyncio.TimeoutError:
             await self._reply(writer, _BAD)
         except (OSError, ValueError, UnicodeError) as e:
@@ -533,7 +644,7 @@ class PinningProxy:
             self._connections.pop(connection, None)
             await self._safe_close(writer)
 
-    async def _handle_connect(self, target, client_reader, client_writer):
+    async def _handle_connect(self, target, client_reader, client_writer, state=None):
         # target is "host:port"
         host, _, port_s = target.rpartition(":")
         if not host or not port_s.isdigit():
@@ -555,6 +666,24 @@ class PinningProxy:
         try:
             up_reader, up_writer = await self._dial(pin, port)
         except (OSError, ConnectionError, asyncio.TimeoutError) as error:
+            if (fd_errno := _fd_exhausted_errno(error)) is not None:
+                EGRESS_PROXY_REJECTIONS_TOTAL.labels(reason="fd_exhausted").inc()
+                _record_dial_outcome(
+                    host,
+                    port,
+                    error,
+                    hop="upstream_proxy" if upstream is not None else "egress_proxy",
+                    phase="proxy_connect" if upstream is not None else "connect",
+                    proxy_route=route,
+                )
+                logger.error(
+                    "egress dial failed with fd exhaustion method=CONNECT errno=%s (%s) active_connections=%d",
+                    fd_errno,
+                    errno.errorcode.get(fd_errno, "unknown"),
+                    len(self._connections),
+                )
+                await self._reply(client_writer, _FD_EXHAUSTED)
+                return
             if isinstance(error, _UpstreamConnectError) or upstream is not None:
                 connect_status = getattr(error, "status_code", None)
                 _record_dial_outcome(
@@ -591,16 +720,19 @@ class PinningProxy:
         try:
             client_writer.write(_CONNECT_OK)
             await client_writer.drain()
+            if state is not None:
+                state.last_activity = time.monotonic()
             await self._splice(
                 client_writer,
                 up_writer,
-                self._pipe(client_reader, up_writer),
-                self._pipe(up_reader, client_writer),
+                self._pipe(client_reader, up_writer, state),
+                self._pipe(up_reader, client_writer, state),
+                state=state,
             )
         finally:
             await self._safe_close(up_writer)
 
-    async def _handle_absolute(self, method, target, request_line, client_reader, client_writer):
+    async def _handle_absolute(self, method, target, request_line, client_reader, client_writer, state=None):
         # Plain HTTP proxying: target is an absolute URI "http://host/path".
         sp = urlsplit(target)
         if sp.scheme != "http" or not sp.hostname:
@@ -655,6 +787,25 @@ class PinningProxy:
         except (OSError, ConnectionError, asyncio.TimeoutError) as error:
             hop = "upstream_proxy" if upstream is not None else "target"
             phase = "proxy_connect" if upstream is not None else "connect"
+            if (fd_errno := _fd_exhausted_errno(error)) is not None:
+                EGRESS_PROXY_REJECTIONS_TOTAL.labels(reason="fd_exhausted").inc()
+                _record_dial_outcome(
+                    sp.hostname,
+                    port,
+                    error,
+                    hop="upstream_proxy" if upstream is not None else "egress_proxy",
+                    phase=phase,
+                    proxy_route=route,
+                )
+                logger.error(
+                    "egress dial failed with fd exhaustion method=%s errno=%s (%s) active_connections=%d",
+                    method,
+                    fd_errno,
+                    errno.errorcode.get(fd_errno, "unknown"),
+                    len(self._connections),
+                )
+                await self._reply(client_writer, _FD_EXHAUSTED)
+                return
             _record_dial_outcome(
                 sp.hostname,
                 port,
@@ -677,11 +828,14 @@ class PinningProxy:
         try:
             up_writer.write(out)
             await up_writer.drain()
+            if state is not None:
+                state.last_activity = time.monotonic()
             await self._splice(
                 client_writer,
                 up_writer,
-                self._forward_request_body(client_reader, up_writer, body_length),
-                self._relay_response(up_reader, client_writer),
+                self._forward_request_body(client_reader, up_writer, body_length, state),
+                self._relay_response(up_reader, client_writer, state),
+                state=state,
             )
         finally:
             await self._safe_close(up_writer)
@@ -757,15 +911,19 @@ class PinningProxy:
         return (b"\r\n".join(kept) + b"\r\n") if kept else b""
 
     @staticmethod
-    async def _pipe(src, dst):
+    async def _pipe(src, dst, state: _ConnectionState | None = None):
         while True:
             data = await src.read(65536)
             if not data:
                 return
+            if state is not None:
+                state.last_activity = time.monotonic()
             dst.write(data)
             await dst.drain()
+            if state is not None:
+                state.last_activity = time.monotonic()
 
-    async def _forward_request_body(self, c_reader, u_writer, length: int | None):
+    async def _forward_request_body(self, c_reader, u_writer, length: int | None, state: _ConnectionState | None = None):
         """Forward the validated request's body, then end at the client's next byte.
 
         The upstream socket is dialed to this request's pinned IP, so any later
@@ -777,12 +935,16 @@ class PinningProxy:
                 size = size_line.split(b";", 1)[0].strip()
                 if not size or size.translate(None, _HEX_DIGITS):
                     raise ValueError("invalid chunk size")
+                if state is not None:
+                    state.last_activity = time.monotonic()
                 u_writer.write(size_line)
                 chunk_length = int(size, 16)
                 if not chunk_length:
                     break
                 u_writer.write(await c_reader.readexactly(chunk_length + 2))
                 await u_writer.drain()
+                if state is not None:
+                    state.last_activity = time.monotonic()
             while (line := await c_reader.readline()) not in (b"\r\n", b"\n", b""):
                 u_writer.write(line)
             u_writer.write(b"\r\n")
@@ -790,13 +952,17 @@ class PinningProxy:
             data = await c_reader.read(min(length, 65536))
             if not data:
                 return
+            if state is not None:
+                state.last_activity = time.monotonic()
             u_writer.write(data)
             await u_writer.drain()
+            if state is not None:
+                state.last_activity = time.monotonic()
             length -= len(data)
         await u_writer.drain()
         await c_reader.read(1)
 
-    async def _relay_response(self, u_reader, c_writer):
+    async def _relay_response(self, u_reader, c_writer, state: _ConnectionState | None = None):
         """Relay one response whose final head says Connection: close.
 
         A keep-alive response would let the browser send its next plain-HTTP
@@ -806,6 +972,8 @@ class PinningProxy:
             fields = [await u_reader.readline()]
             if not fields[0].startswith(b"HTTP/"):
                 raise ValueError("upstream sent no HTTP status line")
+            if state is not None:
+                state.last_activity = time.monotonic()
             head_bytes = len(fields[0])
             while (line := await u_reader.readline()) not in (b"\r\n", b"\n", b""):
                 fields.append(line)
@@ -825,20 +993,36 @@ class PinningProxy:
                 + b"Connection: close\r\n\r\n"
             )
             await c_writer.drain()
+            if state is not None:
+                state.last_activity = time.monotonic()
             break
-        await self._pipe(u_reader, c_writer)
+        await self._pipe(u_reader, c_writer, state)
 
-    async def _splice(self, c_writer, u_writer, *directions):
+    async def _splice(self, c_writer, u_writer, *directions, state: _ConnectionState | None = None):
         async def run(direction):
             try:
                 await direction
             except (OSError, ValueError, asyncio.IncompleteReadError) as error:
                 logger.debug("proxy splice closed: %s", error)
 
+        async def watch_idle(conn_state: _ConnectionState) -> None:
+            while True:
+                remaining = self._idle_timeout_s - (time.monotonic() - conn_state.last_activity)
+                if remaining <= 0:
+                    EGRESS_PROXY_IDLE_TIMEOUTS_TOTAL.inc()
+                    logger.debug(
+                        "egress proxy tunnel timed out after %.1fs idle",
+                        self._idle_timeout_s,
+                    )
+                    return
+                await asyncio.sleep(remaining)
+
         # The exchange ends when either direction ends. Closing a transport that
         # still holds unsent bytes never wakes a read waiting on that same
         # transport, so the surviving direction is cancelled, not left waiting.
         pipes = {asyncio.create_task(run(direction)) for direction in directions}
+        if state is not None:
+            pipes.add(asyncio.create_task(watch_idle(state)))
         try:
             await asyncio.wait(pipes, return_when=asyncio.FIRST_COMPLETED)
         finally:

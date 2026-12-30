@@ -671,8 +671,9 @@ class TestUpstreamChaining:
             w.write(b"GET http://plain.example/ HTTP/1.1\r\n"
                     b"Host: plain.example\r\nConnection: keep-alive\r\n\r\n")
             await w.drain()
-            first = await asyncio.wait_for(r.read(200), timeout=5)
-            assert b"200" in first
+            first = await asyncio.wait_for(r.readuntil(b"\r\n\r\n"), timeout=5)
+            first += await asyncio.wait_for(r.readexactly(2), timeout=5)
+            assert b"200" in first and first.endswith(b"hi")
             # Attempt to smuggle an unvalidated request on the same connection.
             w.write(b"GET http://rebind.evil/ HTTP/1.1\r\nHost: rebind.evil\r\n\r\n")
             await w.drain()
@@ -943,5 +944,200 @@ async def test_temporary_dns_blocks_and_clears_permanent_code(monkeypatch, metho
                 for prefix in ("Page.goto: ", "All proxies failed: Page.goto: "):
                     detail = public_error_detail(f"{prefix}net::ERR_TUNNEL_CONNECTION_FAILED at {url}")
                     assert "ERR_NAME_NOT_RESOLVED" not in detail
+    finally:
+        await proxy.stop()
+
+
+@pytest.mark.asyncio
+async def test_proxy_connection_cap_returns_503_and_reopens_after_close(monkeypatch):
+    import errno
+    from prometheus_client import REGISTRY
+
+    ready = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_upstream():
+        async def handle(reader, writer):
+            await reader.read(16)
+            ready.set()
+            await release.wait()
+            writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        return server, server.sockets[0].getsockname()[1]
+
+    up, up_port = await hold_upstream()
+    monkeypatch.setattr(
+        egress_proxy,
+        "resolve_and_pin",
+        lambda _url: PinnedTarget("https", "cap.example", up_port, "127.0.0.1"),
+    )
+    before = REGISTRY.get_sample_value(
+        "crawl4ai_egress_proxy_rejections_total", {"reason": "capacity"}
+    ) or 0.0
+    proxy = PinningProxy(max_connections=1)
+    await proxy.start()
+    try:
+        r1, w1 = await asyncio.open_connection(proxy.bound_host, proxy.bound_port)
+        w1.write(f"CONNECT cap.example:{up_port} HTTP/1.1\r\n\r\n".encode())
+        await w1.drain()
+        assert b"200" in await asyncio.wait_for(r1.readline(), timeout=5)
+        await r1.readline()
+        w1.write(b"x")
+        await w1.drain()
+        await asyncio.wait_for(ready.wait(), timeout=5)
+
+        assert REGISTRY.get_sample_value("crawl4ai_egress_proxy_connections_active") == 1.0
+        assert (REGISTRY.get_sample_value("crawl4ai_egress_proxy_oldest_connection_age_seconds") or 0.0) >= 0.0
+
+        r2, w2 = await asyncio.open_connection(proxy.bound_host, proxy.bound_port)
+        try:
+            w2.write(f"CONNECT cap.example:{up_port} HTTP/1.1\r\n\r\n".encode())
+            await w2.drain()
+            rejected = await asyncio.wait_for(r2.read(), timeout=5)
+            assert rejected.startswith(b"HTTP/1.1 503 Service Unavailable")
+        finally:
+            w2.close()
+            await w2.wait_closed()
+
+        after = REGISTRY.get_sample_value(
+            "crawl4ai_egress_proxy_rejections_total", {"reason": "capacity"}
+        ) or 0.0
+        assert after == before + 1.0
+
+        release.set()
+        w1.close()
+        await w1.wait_closed()
+        for _ in range(50):
+            if REGISTRY.get_sample_value("crawl4ai_egress_proxy_connections_active") == 0.0:
+                break
+            await asyncio.sleep(0.02)
+        assert REGISTRY.get_sample_value("crawl4ai_egress_proxy_connections_active") == 0.0
+
+        r3, w3 = await asyncio.open_connection(proxy.bound_host, proxy.bound_port)
+        try:
+            w3.write(f"CONNECT cap.example:{up_port} HTTP/1.1\r\n\r\n".encode())
+            await w3.drain()
+            assert b"200" in await asyncio.wait_for(r3.readline(), timeout=5)
+        finally:
+            w3.close()
+            await w3.wait_closed()
+    finally:
+        release.set()
+        await proxy.stop()
+        up.close()
+        await up.wait_closed()
+    assert REGISTRY.get_sample_value("crawl4ai_egress_proxy_connections_active") == 0.0
+    assert REGISTRY.get_sample_value("crawl4ai_egress_proxy_oldest_connection_age_seconds") == 0.0
+    assert errno.EMFILE > 0
+
+
+@pytest.mark.asyncio
+async def test_proxy_idle_tunnel_closes_while_active_tunnel_stays_open(monkeypatch):
+    from prometheus_client import REGISTRY
+
+    async def echo_upstream():
+        async def handle(reader, writer):
+            try:
+                while data := await reader.read(64):
+                    writer.write(data)
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        return server, server.sockets[0].getsockname()[1]
+
+    up, up_port = await echo_upstream()
+    monkeypatch.setattr(
+        egress_proxy,
+        "resolve_and_pin",
+        lambda _url: PinnedTarget("https", "idle.example", up_port, "127.0.0.1"),
+    )
+    before = REGISTRY.get_sample_value("crawl4ai_egress_proxy_idle_timeouts_total") or 0.0
+    proxy = PinningProxy(idle_timeout_s=0.15)
+    await proxy.start()
+    try:
+        r_idle, w_idle = await asyncio.open_connection(proxy.bound_host, proxy.bound_port)
+        r_active, w_active = await asyncio.open_connection(proxy.bound_host, proxy.bound_port)
+        try:
+            for r, w in ((r_idle, w_idle), (r_active, w_active)):
+                w.write(f"CONNECT idle.example:{up_port} HTTP/1.1\r\n\r\n".encode())
+                await w.drain()
+                assert b"200" in await asyncio.wait_for(r.readline(), timeout=5)
+                await r.readline()
+
+            for _ in range(4):
+                await asyncio.sleep(0.06)
+                w_active.write(b"ping")
+                await w_active.drain()
+                assert await asyncio.wait_for(r_active.readexactly(4), timeout=2) == b"ping"
+
+            assert await asyncio.wait_for(r_idle.read(), timeout=2) == b""
+            after = REGISTRY.get_sample_value("crawl4ai_egress_proxy_idle_timeouts_total") or 0.0
+            assert after >= before + 1.0
+        finally:
+            w_idle.close()
+            w_active.close()
+            await w_idle.wait_closed()
+            await w_active.wait_closed()
+    finally:
+        await proxy.stop()
+        up.close()
+        await up.wait_closed()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["CONNECT", "GET"])
+async def test_dial_emfile_returns_503_and_preserves_errno_telemetry(monkeypatch, method):
+    import errno
+    from prometheus_client import REGISTRY
+
+    monkeypatch.setattr(egress_proxy, "_dial_failures", type(egress_proxy._dial_failures)())
+    monkeypatch.setattr(egress_proxy, "_dial_telemetry", type(egress_proxy._dial_telemetry)())
+    port = 443 if method == "CONNECT" else 80
+    scheme = "https" if method == "CONNECT" else "http"
+    url = f"{scheme}://emfile.example:{port}/"
+    monkeypatch.setattr(
+        egress_proxy,
+        "resolve_and_pin",
+        lambda _url: PinnedTarget(scheme, "emfile.example", port, "127.0.0.1"),
+    )
+
+    async def raise_emfile(*args, **kwargs):
+        raise OSError(errno.EMFILE, "Too many open files")
+
+    # Use a real client socket opened before patching asyncio.open_connection.
+    raw_open = asyncio.open_connection
+    monkeypatch.setattr(asyncio, "open_connection", raise_emfile)
+    before = REGISTRY.get_sample_value(
+        "crawl4ai_egress_proxy_rejections_total", {"reason": "fd_exhausted"}
+    ) or 0.0
+    proxy = PinningProxy()
+    await proxy.start()
+    try:
+        reader, writer = await raw_open(proxy.bound_host, proxy.bound_port)
+        try:
+            req = (
+                f"CONNECT emfile.example:{port} HTTP/1.1\r\n\r\n"
+                if method == "CONNECT"
+                else f"GET {url} HTTP/1.1\r\nHost: emfile.example\r\n\r\n"
+            ).encode()
+            writer.write(req)
+            await writer.drain()
+            response = await asyncio.wait_for(reader.read(), timeout=5)
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        assert response.startswith(b"HTTP/1.1 503 Service Unavailable")
+        assert b"403" not in response
+        telemetry = egress_proxy.tunnel_failure_telemetry(url)
+        assert telemetry is not None
+        assert telemetry["reason"] == "fd_exhausted"
+        assert telemetry["errno"] == errno.EMFILE
+        after = REGISTRY.get_sample_value(
+            "crawl4ai_egress_proxy_rejections_total", {"reason": "fd_exhausted"}
+        ) or 0.0
+        assert after == before + 1.0
     finally:
         await proxy.stop()
