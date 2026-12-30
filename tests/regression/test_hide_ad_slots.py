@@ -63,6 +63,25 @@ async def test_an_empty_slot_gives_its_room_to_the_page(shown, slot):
     assert await shown.story_top(slot + STORY) < 60
 
 
+HEADER = '<header style="position:{}"><nav style="height:50px">News</nav>{}</header>'
+AD_ROW = '<div class="ad-slot" style="height:250px"></div>'
+
+
+@pytest.mark.parametrize('header, below, top', [
+    (HEADER.format('fixed;top:0;width:100%', AD_ROW), '<div style="height:300px"></div>', 50),
+    (HEADER.format('absolute;top:0;width:100%', AD_ROW), '<div style="min-height:300px"></div>', 50),
+    (HEADER.format('fixed;top:0;width:100%', AD_ROW), '<div style="height:200px"></div>', 200),
+    (HEADER.format('fixed;top:0;width:100%', AD_ROW), '<div style="height:300px;background:url(data:,x)"></div>', 300),
+    (HEADER.format('fixed;top:0;width:100%', AD_ROW), '<div style="height:300px;width:80px"></div>', 300),
+    (HEADER.format('fixed;top:0;width:100%', '<div style="height:250px"></div>'), '<div style="height:300px"></div>', 300),
+], ids=['height', 'least height', 'another height', 'picture', 'narrow', 'no ad'])
+async def test_the_box_that_stands_in_for_a_floating_header_shrinks_with_it(shown, header, below, top):
+    body = header + below + STORY.replace('<h1>', '<h1 style="margin:0">')
+    assert await shown.story_top(body) == top
+    before = "document.querySelector('h1').getBoundingClientRect().top"
+    assert await shown.page.evaluate(before) in (200, 300)
+
+
 @pytest.mark.parametrize('content', [
     '<div class="ad" style="height:100px">Oak desk</div>',
     '<div class="leaderboard-row" style="height:60px">Oak desk</div>',

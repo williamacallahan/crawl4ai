@@ -158,7 +158,27 @@
     // It stays where it stands when something above it goes. Without anything to hold on to, a scrolled page keeps its slots.
     const reading = rooms.length && scrollY > 0 ? readNow() : null;
     const readingTop = reading?.getBoundingClientRect().top;
-    if (reading || scrollY === 0) rooms.forEach(hide);
+    if (reading || scrollY === 0) {
+        const headers = new Map();
+        for (const room of rooms) {
+            let header = null;
+            for (let el = room.parentElement; el && el !== document.body; el = el.parentElement)
+                if (/fixed|absolute/.test(getComputedStyle(el).position)) header = el;
+            if (header) headers.set(header, header.getBoundingClientRect());
+        }
+        rooms.forEach(hide);
+        // A floating header takes no room itself. An empty box as large as it was holds its place, and shrinks with it.
+        for (const [header, was] of headers) {
+            const {height} = header.getBoundingClientRect();
+            if (was.height - height < 1) continue;
+            for (const el of document.body.querySelectorAll('div, section, aside')) {
+                if (el.childElementCount || el.textContent.trim() || header.contains(el)) continue;
+                const r = el.getBoundingClientRect();
+                if (Math.abs(r.height - was.height) > 1 || r.width < was.width * .9 || hasPicture(el)) continue;
+                el.animate({height: [`${height}px`, `${height}px`], minHeight: ['0px', '0px']}, {duration: 1, fill: 'both', id: OURS + token}).pause();
+            }
+        }
+    }
     if (reading) scrollBy({top: reading.getBoundingClientRect().top - readingTop, behavior: 'instant'});
 
     // Notices over the page, where they stand on the screen. A dark sheet under one goes with it.
