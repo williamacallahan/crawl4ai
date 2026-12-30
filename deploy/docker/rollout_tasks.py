@@ -7,6 +7,7 @@ import re
 import time
 import urllib.parse
 import uuid
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -16,15 +17,32 @@ import rollout_policy
 
 
 MAINTENANCE_CONFIG = "crawl4ai-rollout-maintenance"
+# While Swarm elects a leader nobody can read the cluster. On 2026-12-29 a returning manager caused one of 30 s.
+_ELECTION_SECONDS = 90
 
 
-def _inspect(base: str, api_key: str, name: str) -> dict[str, Any] | None:
+def _read(
+    base: str, api_key: str, operation: str, is_answer: Callable[[Any], bool] = bool, **params: str,
+) -> Any:
+    """Reads the cluster through Dokploy, which answers null when Docker could not, until it has an answer."""
+    deadline = time.monotonic() + _ELECTION_SECONDS
+    while True:
+        try:
+            answer = rollout_http._request_json(rollout_http._url(base, operation, **params), api_key)
+        except rollout_http.CurlError:
+            if time.monotonic() >= deadline:
+                raise
+        else:
+            if is_answer(answer) or time.monotonic() >= deadline:
+                return answer
+        time.sleep(5)
+
+
+def _inspect(base: str, api_key: str, name: str, *, may_be_absent: bool = False) -> dict[str, Any] | None:
     # Dokploy passes this identifier to Docker's CLI on the control plane.
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
         raise ValueError("invalid Swarm object identifier")
-    obj = rollout_http._request_json(
-        rollout_http._url(base, "docker.getConfig", containerId=name), api_key
-    )
+    obj = _read(base, api_key, "docker.getConfig", lambda answer: may_be_absent or answer is not None, containerId=name)
     if obj is not None and not isinstance(obj, dict):
         raise ValueError("invalid Swarm inspect response")
     return obj
@@ -38,7 +56,11 @@ def _service(base: str, api_key: str, app_name: str) -> dict[str, Any]:
 
 
 def _maintenance_held(base: str, api_key: str) -> bool:
-    config = _inspect(base, api_key, MAINTENANCE_CONFIG)
+    config = _inspect(base, api_key, MAINTENANCE_CONFIG, may_be_absent=True)
+    if config is None:
+        # An unreadable cluster gives the same null, so ask again once it is known to answer.
+        _nodes(base, api_key)
+        config = _inspect(base, api_key, MAINTENANCE_CONFIG, may_be_absent=True)
     if config is None:
         return False
     if config.get("Spec", {}).get("Name") != MAINTENANCE_CONFIG or not config.get("ID"):
@@ -56,17 +78,21 @@ def _update_snapshot(service: dict[str, Any]) -> tuple[str, str, str]:
     )
 
 
-def _eligible_nodes(base: str, api_key: str) -> frozenset[str]:
-    nodes = rollout_http._request_json(rollout_http._url(base, "swarm.getNodes"), api_key)
+def _nodes(base: str, api_key: str) -> list[dict[str, Any]]:
+    # A new leader calls every node Unknown until it has heard from it.
+    nodes = _read(base, api_key, "swarm.getNodes",
+                  lambda rows: bool(rows) and all(row["Status"] != "Unknown" for row in rows))
     if not isinstance(nodes, list) or not nodes:
         raise ValueError("invalid Swarm node list")
+    return nodes
+
+
+def _eligible_nodes(base: str, api_key: str) -> frozenset[str]:
     ready = set()
-    for row in nodes:
+    for row in _nodes(base, api_key):
         if (row["Status"], row["Availability"]) != ("Ready", "Active"):
             continue
-        node = rollout_http._request_json(
-            rollout_http._url(base, "swarm.getNodeInfo", nodeId=row["ID"]), api_key
-        )
+        node = _read(base, api_key, "swarm.getNodeInfo", nodeId=row["ID"])
         if node["ID"] != row["ID"] or node["Description"]["Hostname"] != row["Hostname"]:
             raise RuntimeError("Swarm node identity changed during inspection")
         if (node["Status"]["State"], node["Spec"]["Availability"]) == ("ready", "active") and (
@@ -121,9 +147,7 @@ def _exact_health(health: Any, revision: str | None = None) -> bool:
 
 
 def _task_rows(base: str, api_key: str, app_name: str) -> list[dict[str, Any]]:
-    rows = rollout_http._request_json(
-        rollout_http._url(base, "docker.getServiceContainersByAppName", appName=app_name), api_key
-    )
+    rows = _read(base, api_key, "docker.getServiceContainersByAppName", appName=app_name)
     if not isinstance(rows, list) or not rows:
         raise ValueError("invalid Swarm task list")
     return rows
@@ -137,10 +161,7 @@ def wait_for_predecessors(base: str, api_key: str, app_name: str, service_id: st
                     if row["state"] == "shutdown" and row["currentState"].startswith("Running ")]
         if not draining:
             return
-        nodes = rollout_http._request_json(rollout_http._url(base, "swarm.getNodes"), api_key)
-        if not isinstance(nodes, list) or not nodes:
-            raise ValueError("invalid Swarm node list")
-        ready = {node["Hostname"] for node in nodes if node["Status"] == "Ready"}
+        ready = {node["Hostname"] for node in _nodes(base, api_key) if node["Status"] == "Ready"}
         running = False
         for row in draining:
             if row["node"] not in ready:

@@ -133,6 +133,28 @@ def test_final_census_waits_for_a_running_predecessor(provider, drains, rerun):
         assert not provider.posts
 
 
+@pytest.mark.parametrize("starts", [0, 30, 60])
+def test_a_rollout_outlasts_a_leader_election(provider, capsys, starts):
+    provider.outcome = "slow"
+    provider.leaderless, provider.unheard = range(starts, starts + 31), range(starts + 31, starts + 45)
+    rollout._run(recycle=False)
+    assert json.loads(capsys.readouterr().out.splitlines()[-1])["deploymentId"] == NEW_DEPLOYMENT
+    assert [operation for operation, _ in provider.posts] == ["application.update", "application.deploy"]
+
+
+def test_an_unreadable_cluster_is_not_free_of_maintenance(provider):
+    provider.active_config, provider.leaderless = True, range(0, 31)
+    assert rollout_tasks._maintenance_held("https://dokploy", "key")
+
+
+def test_a_cluster_that_never_answers_stops_the_rollout(provider):
+    provider.leaderless = range(0, 10_000)
+    with pytest.raises((RuntimeError, ValueError)):
+        provider.deploy()
+    assert not provider.posts
+    assert provider.clock < 200
+
+
 def test_a_refused_submission_fails_at_once_instead_of_waiting_for_a_row(provider):
     provider.refused = True
     with pytest.raises(RuntimeError, match="changed before submission"):

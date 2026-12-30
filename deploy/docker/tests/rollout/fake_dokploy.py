@@ -44,6 +44,7 @@ class Dokploy:
         self.predecessor_until = 0
         self.rollout_started = None
         self.candidate_seen = Event()
+        self.leaderless = self.unheard = range(0)
 
     def _service(self, image, revision, stamp, started, version):
         spec = service_spec(image, revision, self.app["placementSwarm"])
@@ -86,6 +87,8 @@ class Dokploy:
         assert api_key == "key"
         params = {key: values[0] for key, values in parse_qs(parsed.query).items()}
         operation = parsed.path.removeprefix("/api/")
+        if self.clock in self.leaderless and operation.startswith(("docker.", "swarm.")):
+            return None
         if operation == "application.one":
             return copy.deepcopy(self.app)
         if operation == "application.readTraefikConfig":
@@ -120,7 +123,7 @@ class Dokploy:
                                 "node": min(ELIGIBLE_NODES), "currentState": "Running 2s"})
             return running
         if operation == "swarm.getNodes":
-            return [{"ID": node, "Hostname": node, "Status": "Ready" if node in self.ready else "Down",
+            return [{"ID": node, "Hostname": node, "Status": "Unknown" if self.clock in self.unheard else "Ready" if node in self.ready else "Down",
                      "Availability": "Active"} for node in sorted(ELIGIBLE_NODES)]
         if operation == "swarm.getNodeInfo":
             node = params["nodeId"]
