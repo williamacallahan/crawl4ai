@@ -64,6 +64,7 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 from md_terminal import MARKDOWN_PATH, MarkdownTerminalMiddleware, note_failure
+from request_metrics import RequestMetricsMiddleware
 from governor import BodySizeLimitMiddleware, CancelOnDisconnectMiddleware, max_body_bytes_from_config
 from security_headers import UI_PREFIXES, SecurityHeadersMiddleware
 from job import init_job_router
@@ -591,6 +592,10 @@ app.add_middleware(
     emit=lambda *fields: _log_markdown_terminal(*fields),
     correlation=lambda scope: _markdown_correlation(scope),
 )
+app.add_middleware(
+    RequestMetricsMiddleware,
+    paths=frozenset({"/html", "/screenshot", "/pdf", "/crawl", "/crawl/stream", "/crawl/job"}),
+)
 
 
 def _resolve_auth():
@@ -812,6 +817,9 @@ async def _http_exception_handler(request: Request, exc: _StarletteHTTPException
     if getattr(exc, "code", None):
         payload["code"] = exc.code
     headers = getattr(exc, "headers", None)
+    ft = getattr(exc, "failure_telemetry", None)
+    if isinstance(ft, dict) and ft.get("reason"):
+        request.scope.setdefault("state", {})["source_error_class"] = str(ft["reason"])
     if isinstance(exc, MarkdownFailure):
         capture = markdown_capture(exc.result)
         payload.update(capture)
@@ -839,6 +847,7 @@ async def _target_resolution_unavailable_handler(request: Request, exc: TargetRe
 @app.exception_handler(ArchiveBudgetSpent)
 async def _archive_budget_spent_handler(request: Request, exc: ArchiveBudgetSpent):
     """Typed per-node archive.org budget refusal for the back-end's overflow."""
+    request.scope.setdefault("state", {})["source_error_class"] = "archive_budget_spent"
     return JSONResponse(
         {
             "detail": "archive.org budget for this node is spent",
@@ -957,6 +966,7 @@ async def get_markdown(
 
     Use this tool when you need clean, readable text from web pages.
     """
+    request.scope.setdefault("state", {})["source_target_url"] = body.url
     if not body.url.startswith(("http://", "https://")) and not body.url.startswith(("raw:", "raw://")):
         raise HTTPException(
             400, "Invalid URL format. Must start with http://, https://, or for raw HTML (raw:, raw://)")
@@ -1006,6 +1016,7 @@ async def generate_html(
     Crawls the URL, preprocesses the raw HTML for schema extraction, and returns the processed HTML.
     Use when you need sanitized HTML structures for building schemas or further processing.
     """
+    request.scope.setdefault("state", {})["source_target_url"] = body.url
     await validate_url_scheme(body.url, allow_raw=True)
     cfg = server_crawler_config(config)
     # Fetch archive URLs through the node budget before taking a pooled
@@ -1135,6 +1146,7 @@ async def generate_screenshot(
     Use when you need an image snapshot of the rendered page. The image is also written to the
     sandboxed artifact store; the response includes an `artifact_id` and a `url` to fetch it.
     """
+    request.scope.setdefault("state", {})["source_target_url"] = body.url
     await validate_url_scheme(body.url)
     legacy_output_path = body.model_dump(include={"output_path"}).get("output_path")
     crawler = None
@@ -1188,6 +1200,7 @@ async def generate_pdf(
     Use when you need a printable or archivable snapshot of the page. The PDF is also written to the
     sandboxed artifact store; the response includes an `artifact_id` and a `url` to fetch it.
     """
+    request.scope.setdefault("state", {})["source_target_url"] = body.url
     await validate_url_scheme(body.url)
     legacy_output_path = body.model_dump(include={"output_path"}).get("output_path")
     crawler = None
@@ -1501,6 +1514,8 @@ async def crawl(
     For streaming responses, use /crawl/stream endpoint.
     Supports optional user-provided hook functions for customization.
     """
+    if crawl_request.urls:
+        request.scope.setdefault("state", {})["source_target_url"] = crawl_request.urls[0]
     if not crawl_request.urls:
         raise HTTPException(400, "At least one URL required")
     if crawl_request.hooks and (crawl_request.hooks.hooks or crawl_request.hooks.code) and not HOOKS_ENABLED:
@@ -1568,6 +1583,8 @@ async def crawl_stream(
 
     The optional picture requires a viewport of at least 1280 × 900 device pixels.
     """
+    if crawl_request.urls:
+        request.scope.setdefault("state", {})["source_target_url"] = crawl_request.urls[0]
     if not crawl_request.urls:
         raise HTTPException(400, "At least one URL required")
     if crawl_request.hooks and (crawl_request.hooks.hooks or crawl_request.hooks.code) and not HOOKS_ENABLED:

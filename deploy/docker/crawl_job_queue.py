@@ -14,6 +14,7 @@ from uuid import uuid4
 
 from redis.exceptions import ResponseError
 from redis_config import run_lua_script
+from request_metrics import emit_job_terminal_source_failure
 from egress_broker import TargetResolutionUnavailable
 from crawl_job_outbox import APPEND_OUTBOX_LUA, CrawlJobOutbox
 from schemas import CrawlRequest
@@ -691,14 +692,12 @@ class CrawlJobQueue(CrawlJobOutbox):
                 f"crawl job {entry.task_id} lease held by {attempt.consumer} was claimed by another worker"
             )
         effective_cid = correlation_id or getattr(result, "correlation_id", None) or getattr(error, "correlation_id", None)
-        terminal_ft = (
-            resolve_complete_telemetry(result=result, error=error, reason=reason, crash_telemetry=crash_telemetry, failure_telemetry=failure_telemetry)
-            if status == TaskStatus.FAILED.value else None
-        )
+        terminal_ft = resolve_complete_telemetry(result=result, error=error, reason=reason, crash_telemetry=crash_telemetry, failure_telemetry=failure_telemetry) if status == TaskStatus.FAILED.value else None
         _log_job_terminal(
             entry.task_id, payload, attempt.number, status, error, reason,
             crash_telemetry=crash_telemetry, correlation_id=effective_cid, failure_telemetry=terminal_ft,
         )
+        emit_job_terminal_source_failure(payload, status, error, reason, terminal_ft)
         return status, result, error
 
     async def discard_missing_payload(self, entry: CrawlJobEntry, consumer: str) -> None:
