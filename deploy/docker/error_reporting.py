@@ -128,19 +128,28 @@ def renderer_crash_sentry_scope(
     *,
     correlation_id: str | None = None,
     target_url: str | None = None,
+    fingerprint: tuple[str, ...] | None = None,
 ):
-    """Attach bounded renderer-crash tags and extras to an isolated Sentry scope."""
+    """Attach bounded renderer-crash tags, extras, and fingerprint to an isolated Sentry scope."""
     clean = sanitize_renderer_crash_telemetry(crash_telemetry)
-    if clean is None:
+    clean_fingerprint = (
+        [token for token in (_safe_token(part) for part in fingerprint) if token is not None]
+        if fingerprint
+        else []
+    )
+    if clean is None and not clean_fingerprint:
         yield
         return
     scope_cm = None
     try:
         scope_cm = sentry_sdk.new_scope()
         scope = scope_cm.__enter__()
-        _populate_crash_scope(
-            scope, clean, correlation_id=correlation_id, target_url=target_url,
-        )
+        if clean_fingerprint:
+            scope.fingerprint = clean_fingerprint
+        if clean is not None:
+            _populate_crash_scope(
+                scope, clean, correlation_id=correlation_id, target_url=target_url,
+            )
     except Exception:
         if scope_cm is not None:
             try:

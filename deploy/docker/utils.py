@@ -640,6 +640,32 @@ class CorrelatedError(str):
         return value
 
 
+def _error_sentry_fingerprint(
+    public: str,
+    detail: object,
+    *,
+    clean_crash: Optional[Mapping[str, Any]],
+    clean_failure: Optional[Mapping[str, Any]],
+    sentry_fingerprint: Optional[tuple[str, ...]],
+) -> tuple[str, ...]:
+    """Keep unrelated correlated_error events out of one shared Sentry issue."""
+    if sentry_fingerprint:
+        return ("crawl4ai", *sentry_fingerprint)
+    if clean_crash is not None:
+        crash_kind = str(clean_crash.get("crash_reason") or clean_crash.get("crash_status") or "unknown")
+        error_code = str(clean_crash["error_code"]) if "error_code" in clean_crash else "unknown"
+        return ("crawl4ai", "renderer_crash", crash_kind, error_code)
+    fallback_reason = "withheld_server_fault" if public == "Crawl failed" else "unclassified"
+    if clean_failure:
+        reason = str(clean_failure.get("reason") or fallback_reason)
+        hop = str(clean_failure.get("hop") or "unknown")
+        phase = str(clean_failure.get("phase") or "unknown")
+        return ("crawl4ai", "crawl_failure", reason, hop, phase)
+    if isinstance(detail, BaseException):
+        return ("crawl4ai", "exception", type(detail).__name__)
+    return ("crawl4ai", "crawl_failure", fallback_reason)
+
+
 def correlated_error(
     public: str,
     detail: object,
@@ -649,6 +675,7 @@ def correlated_error(
     crash_telemetry: Optional[Mapping[str, Any]] = None,
     failure_telemetry: Optional[Mapping[str, Any]] = None,
     target_url: Optional[str] = None,
+    sentry_fingerprint: Optional[tuple[str, ...]] = None,
 ) -> CorrelatedError:
     """Stamp a client-safe message with the correlation id its full text is logged under.
 
@@ -680,8 +707,15 @@ def correlated_error(
             if key in clean_crash:
                 log_extra[key] = clean_crash[key]
     clean_failure = sanitize_failure_telemetry(failure_telemetry)
+    fingerprint = _error_sentry_fingerprint(
+        public,
+        detail,
+        clean_crash=clean_crash,
+        clean_failure=clean_failure,
+        sentry_fingerprint=sentry_fingerprint,
+    )
     with renderer_crash_sentry_scope(
-        clean_crash, correlation_id=cid, target_url=safe_url,
+        clean_crash, correlation_id=cid, target_url=safe_url, fingerprint=fingerprint,
     ):
         logger.log(
             level,
@@ -1209,6 +1243,7 @@ def worker_exception_outcome(
         f"crawl job={task_id}",
         logging.WARNING if upstream else logging.ERROR,
         failure_telemetry=exc_telemetry,
+        sentry_fingerprint=("crawl_job_failed", type(error).__name__),
     )
     return message, terminal_input, is_terminal
 

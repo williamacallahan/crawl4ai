@@ -1,4 +1,5 @@
 import asyncio
+import inspect
 import json
 import logging
 import sys
@@ -1078,7 +1079,13 @@ async def process_llm_extraction(
         error_message = (
             str(e)
             if isinstance(e, LlmExtractionRejected)
-            else correlated_error(reason, e, f"llm extraction task={task_id}", level=level)
+            else correlated_error(
+                reason,
+                e,
+                f"llm extraction task={task_id}",
+                level=level,
+                sentry_fingerprint=("llm_extraction_failed", type(e).__name__),
+            )
         )
         logger.log(level, "LLM extraction error: %s", e, exc_info=True)
         if not await _finish_llm_task(redis, f"task:{task_id}", {
@@ -1699,7 +1706,12 @@ async def stream_results(
             except Exception as e:
                 streamed_url = getattr(result, 'url', 'unknown')
                 error_response = {
-                    "error": correlated_error("Result serialization failed", e, f"stream url={streamed_url}"),
+                    "error": correlated_error(
+                        "Result serialization failed",
+                        e,
+                        f"stream url={streamed_url}",
+                        sentry_fingerprint=("stream_result_serialization_failed", type(e).__name__),
+                    ),
                     "url": streamed_url,
                 }
                 yield (json.dumps(error_response) + "\n").encode('utf-8')
@@ -1713,7 +1725,12 @@ async def stream_results(
         yield (json.dumps({"status": "failed", "error": terminal_error, "status_code": 504}) + "\n").encode("utf-8")
     except HTTPException as error:
         terminal_error = (
-            correlated_error("Streaming crawl failed", error.detail)
+            correlated_error(
+                "Streaming crawl failed",
+                error.detail,
+                "streaming crawl failed",
+                sentry_fingerprint=("streaming_crawl_failed",),
+            )
             if error.status_code == 500 else str(error.detail)
         )
         yield (json.dumps({
@@ -1797,7 +1814,6 @@ async def handle_crawl_request(
         enforce_egress(loaded_browser_config)
         from governor import clamp_deep_crawl
         clamp_deep_crawl(loaded_crawler_config)
-        loaded_crawler_config.stream = False
 
         # Every request input must validate before a reservation is spent:
         # per-URL crawler overrides and declarative hook specs both reject
@@ -1815,6 +1831,7 @@ async def handle_crawl_request(
                 crawler_config,
                 config,
             )
+            effective_config.stream = False
 
         # Validate hooks before spending a reservation or acquiring a browser.
         hooks = build_declarative_hooks(
@@ -1891,11 +1908,19 @@ async def handle_crawl_request(
                     # Handle unexpected result type. Neither the class name nor
                     # the object's repr (which carries its address) belongs in a
                     # client body; both stay in the log behind the id below.
+                    if inspect.isasyncgen(result):
+                        try:
+                            await result.aclose()
+                        except Exception:
+                            logger.warning("Failed to close unexpected async generator", exc_info=True)
                     result_dict = {
                         "url": "unknown",
                         "success": False,
                         "error_message": correlated_error(
-                            "Crawl failed", f"unexpected result type: {type(result)!r}"
+                            "Crawl failed",
+                            f"unexpected result type: {type(result)!r}",
+                            "unexpected result type",
+                            sentry_fingerprint=("unexpected_result_type", type(result).__name__),
                         ),
                     }
 
@@ -1952,7 +1977,12 @@ async def handle_crawl_request(
 
                 processed_results.append(result_dict)
             except Exception as e:
-                error = correlated_error("Crawl failed", f"result serialization failed: {e}")
+                error = correlated_error(
+                    "Crawl failed",
+                    f"result serialization failed: {e}",
+                    "result serialization failed",
+                    sentry_fingerprint=("result_serialization_failed", type(e).__name__),
+                )
                 if first_error is None:
                     first_error = error
                 processed_results.append({
@@ -2043,7 +2073,12 @@ async def handle_crawl_request(
 
         # /monitor/requests, /monitor/logs/errors and /monitor/ws return this
         # verbatim to any data-scope principal, so it cannot be str(e).
-        monitor_error = correlated_error("Crawl failed", e, f"crawl request={request_id}")
+        monitor_error = correlated_error(
+            "Crawl failed",
+            e,
+            f"crawl request={request_id}",
+            sentry_fingerprint=("crawl_request_exception", type(e).__name__),
+        )
 
         # Track request error
         try:
