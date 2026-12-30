@@ -76,8 +76,9 @@ async def test_an_empty_slot_gives_its_room_to_the_page(shown, slot):
     '<div class="leaderboard"><iframe style="width:600px;height:300px" srcdoc="<p>Live scores</p>"></iframe></div><b>Oak desk</b>',
     '<iframe class="leaderboard" style="width:600px;height:300px" src="https://scores.test/"></iframe><b>Oak desk</b>',
     '<div class="leaderboard" style="height:96px"><iframe style="width:600px;height:32px" srcdoc="<p>Live scores</p>"></iframe></div><b>Oak desk</b>',
+    '<div><iframe style="width:600px;height:32px" srcdoc="<p>Live scores</p>"></iframe><div class="ad-slot"></div></div><b>Oak desk</b>',
 ], ids=['classified', 'scores', 'paragraph a network tagged', 'article a network tagged', 'paid story', 'section with its heading still to come', 'heading', 'sentence', 'table cell',
-        'Japanese sentence', 'Chinese sentence', 'live scores in a frame', 'frame from another site', 'ticker in a frame'])
+        'Japanese sentence', 'Chinese sentence', 'live scores in a frame', 'frame from another site', 'ticker in a frame', 'ticker beside a slot'])
 async def test_words_and_layout_of_the_page_stay(shown, content):
     await shown.set(content + '<hr>')
     look = "[document.body.innerText, document.querySelector('hr').getBoundingClientRect().top]"
@@ -160,12 +161,17 @@ async def test_what_is_being_read_stays_in_place(shown, anchoring):
         assert await shown.page.evaluate(look) == before
 
 
+@pytest.mark.parametrize('slot', ['<div class="ad-slot" style="height:1000px"></div>', '<iframe class="ad-slot" style="display:block;border:0;width:900px;height:1000px"></iframe>'], ids=['box', 'frame'])
 @pytest.mark.parametrize('below,moved', [('<svg id="seen" width="800" height="900" style="display:block"></svg>', 1000), ('<div id="seen" style="height:900px;background:tan"></div>', 0)], ids=['picture', 'nothing to hold on to'])
-async def test_a_scrolled_page_without_words_stays_in_place(shown, below, moved):
-    await shown.set(f'<div style="overflow-anchor:none"><div class="ad-slot" style="height:1000px"></div>{below}<div style="height:3000px"></div></div>')
-    await shown.page.evaluate('scrollTo(0, 1000)')
-    (top, scrolled), _ = await shown.during("[document.querySelector('#seen').getBoundingClientRect().top, scrollY]")
-    assert top == 0 and scrolled == 1000 - moved
+async def test_a_scrolled_page_without_words_stays_in_place(shown, slot, below, moved):
+    await shown.set(f'<div style="overflow-anchor:none">{slot}{below}<div style="height:3000px"></div></div>')
+    for at in (1000, 450):
+        await shown.page.evaluate(f'scrollTo(0, {at})')
+        look = "[document.querySelector('#seen').getBoundingClientRect().top, scrollY]"
+        top, scrolled = await shown.page.evaluate(look)
+        now, _ = await shown.during(look)
+        # Above the slot's own room there is nothing left to scroll back to.
+        assert now == ([top, scrolled - moved] if at == 1000 or not moved else [0, 0])
 
 
 async def test_the_page_is_not_changed_even_when_the_picture_is_abandoned(shown):

@@ -73,7 +73,9 @@
         }
         return false;
     };
-    const isMedia = el => isPlayer(el) || (isAtLeast(el, SMALL) && isSeen(el) &&
+    /** A ticker is a frame too, and a low one. */
+    const isShownFrame = el => el.matches('iframe') && isAtLeast(el, SMALL, 16) && isSeen(el) && isFilledFrame(el);
+    const isMedia = el => isPlayer(el) || isShownFrame(el) || (isAtLeast(el, SMALL) && isSeen(el) &&
         (el.matches('img, canvas, svg, iframe, embed, object, input, textarea, select, button') || hasPicture(el)));
     const full = new Set();
     /** The outermost box with nothing in it but this ad, so the room kept around it goes too. */
@@ -99,11 +101,10 @@
         if (el.querySelector(PAGE)) continue;
         // The word "Ad" on a paid story stays as long as the story does.
         if (!isAtLeast(el, SMALL) && el.innerText?.trim()) continue;
-        const isOwn = node => isPlayer(node) ? !isFixed(el) : isAtLeast(node, SMALL, node.matches('iframe') ? 16 : SMALL) && isSeen(node) && (
+        const isOwn = node => isPlayer(node) ? !isFixed(el) : isShownFrame(node) || (isAtLeast(node, SMALL) && isSeen(node) && (
             // A picture that leads to another site is a banner sold without a network.
             node.matches('img') ? !isOffsite(node) :
-            node.matches('iframe') ? isFilledFrame(node) :
-            node.matches('canvas, svg, embed, object, input, textarea, select') || (!isMarked && hasPicture(node)));
+            node.matches('canvas, svg, embed, object, input, textarea, select') || (!isMarked && hasPicture(node))));
         if (isFilledFrame(el) || holds(el, isOwn)) continue;
         // A backdrop is a site's own mark for the ad to come if it is labelled as one or has a slot on it. Otherwise it is a picture.
         if (!isMarked && !wasLabelled && hasPicture(el) && ![...el.querySelectorAll(BOX)].some(isNamed)) continue;
@@ -144,8 +145,9 @@
             const r = place.getBoundingClientRect();
             if (!r.height || r.bottom < 0 || r.top > innerHeight) continue;
             const away = Math.hypot(Math.max(r.left - innerWidth / 2, innerWidth / 2 - r.right, 0), Math.max(r.top - innerHeight / 2, innerHeight / 2 - r.bottom, 0));
-            if (away >= least || isInside(node.parentElement, leaving)) continue;
-            let el = node.parentElement;
+            if (away >= least) continue;
+            let el = place === node ? node : node.parentElement;
+            if (isInside(el, leaving)) continue;
             while (el && !/fixed|sticky/.test(getComputedStyle(el).position)) el = el.parentElement;
             if (!el) [nearest, least] = [place, away];
         }

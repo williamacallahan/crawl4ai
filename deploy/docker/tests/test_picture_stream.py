@@ -246,7 +246,8 @@ async def test_a_slow_finished_picture_does_not_cost_the_early_one(server_module
     assert 'preview_void' not in result and (result['screenshot'] is None) is (stalls == 'screenshot')
 
 
-async def test_an_early_picture_that_hangs_does_not_hold_up_the_crawl(server_module, site, monkeypatch):
+@pytest.mark.parametrize('page_timeout', [1500, 5000])
+async def test_an_early_picture_that_hangs_does_not_hold_up_the_crawl(server_module, site, monkeypatch, page_timeout):
     from contextlib import asynccontextmanager
     from crawl4ai import picture_stream
 
@@ -257,7 +258,7 @@ async def test_an_early_picture_that_hangs_does_not_hold_up_the_crawl(server_mod
     monkeypatch.setattr(picture_stream, 'ad_slots_hidden', never)
     monkeypatch.setattr(picture_stream, '_CAPTURE_S', 60)
     result, end = map(json.loads, await stream(server_module.app, site[0] + '/plain', config={
-        'wait_until': 'domcontentloaded', 'page_timeout': 3000, 'max_retries': 0, 'delay_before_return_html': .3,
+        'wait_until': 'domcontentloaded', 'page_timeout': page_timeout, 'max_retries': 0, 'delay_before_return_html': .3,
         'screenshot': True, 'force_viewport_screenshot': True,
     }))
     assert end == {'status': 'completed'} and result['success'] and result['screenshot']

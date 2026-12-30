@@ -13,6 +13,7 @@ from uuid import uuid4
 from PIL import Image
 from playwright.async_api import CDPSession, Response
 
+from .browser_budget import page_deadline
 from .picture_measurement import evaluate, isolated_world, picture_script
 from .picture_slots import ad_slots_hidden
 
@@ -77,8 +78,10 @@ class Preview:
     @asynccontextmanager
     async def undisturbed(self):
         """The page as it is, for what reads its layout: nothing is out of the way for a picture meanwhile."""
+        deadline = page_deadline.get()
+        left = _TURN_S if deadline is None else (deadline - asyncio.get_running_loop().time()) / 10
         try:
-            async with asyncio.timeout(_TURN_S):
+            async with asyncio.timeout(max(0, min(_TURN_S, left))):
                 await self._layout.acquire()
         except TimeoutError:
             self.stop()
