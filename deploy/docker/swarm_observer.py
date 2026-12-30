@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import os
 import re
@@ -213,6 +214,138 @@ def _public_coverage(direct_instance: dict[str, str], deadline: float) -> int:
     return len(set.intersection(*observed))
 
 
+def _service_spec(app_name: str) -> dict[str, Any]:
+    result = subprocess.run(
+        ["docker", "service", "inspect", app_name, "--format", "{{json .Spec}}"],
+        check=True, capture_output=True, text=True, timeout=20,
+    )
+    return json.loads(result.stdout)
+
+
+def _service_overlay_network(app_name: str) -> dict[str, Any]:
+    """Inspect, verbosely, the one overlay network the service itself is attached to."""
+    spec = subprocess.run(
+        [
+            "docker", "service", "inspect", app_name,
+            "--format", "{{json .Spec.TaskTemplate.Networks}}",
+        ],
+        check=True, capture_output=True, text=True, timeout=20,
+    )
+    targets = [
+        attachment.get("Target") for attachment in json.loads(spec.stdout) or []
+    ]
+    if len(targets) != 1 or not targets[0]:
+        raise RuntimeError(
+            f"service {app_name} must attach to exactly one overlay network, "
+            f"found {len(targets)}: {targets}"
+        )
+    inspected = subprocess.run(
+        ["docker", "network", "inspect", "--verbose", targets[0]],
+        check=True, capture_output=True, text=True, timeout=15,
+    )
+    details = json.loads(inspected.stdout)
+    if len(details) != 1 or not isinstance(details[0], dict):
+        raise ValueError("invalid overlay network response")
+    return details[0]
+
+
+def _update_state(app_name: str) -> str:
+    result = subprocess.run(
+        ["docker", "service", "inspect", app_name, "--format", "{{json .UpdateStatus}}"],
+        check=True, capture_output=True, text=True, timeout=20,
+    )
+    return (json.loads(result.stdout) or {}).get("State", "")
+
+
+def _task_runtime(task_id: str, network_id: str) -> dict[str, Any]:
+    result = subprocess.run(
+        [
+            "docker", "inspect", task_id, "--format",
+            "{{if .Status.ContainerStatus}}{{json .Status.ContainerStatus.ContainerID}}"
+            '{{else}}""{{end}}\t{{json .Spec.ContainerSpec.Labels}}\t'
+            "{{json .Spec.ContainerSpec.Image}}\t{{json .NetworksAttachments}}",
+        ],
+        check=True, capture_output=True, text=True, timeout=20,
+    )
+    container, labels, image, attachments = result.stdout.rstrip("\n").split("\t", 3)
+    addresses = {
+        address.split("/", 1)[0]
+        for attachment in json.loads(attachments) or []
+        if attachment.get("Network", {}).get("ID") == network_id
+        for address in attachment.get("Addresses", [])
+    }
+    return {
+        "container": json.loads(container)[:12],
+        "labels": json.loads(labels) or {},
+        "image": json.loads(image),
+        "addresses": addresses,
+    }
+
+
+def _service_tasks(app_name: str) -> list[dict[str, Any]]:
+    listed = subprocess.run(
+        ["docker", "service", "ps", "--no-trunc", "--format", "{{json .}}", app_name],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return [json.loads(line) for line in listed.stdout.splitlines() if line]
+
+
+def _verify_ingress_container() -> str:
+    ingress = subprocess.run(
+        [
+            "docker",
+            "ps",
+            "--no-trunc",
+            "--filter",
+            "name=^/dokploy-traefik$",
+            "--filter",
+            "status=running",
+            "--format",
+            "{{.ID}}",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    container = ingress.stdout.splitlines()
+    if len(container) != 1:
+        raise RuntimeError("rollout verifier is not running on the public ingress host")
+    return container[0]
+
+
+def _verify_ingress_host() -> int:
+    container = _verify_ingress_container()
+    inspected = subprocess.run(
+        ["docker", "inspect", container, "--format", "{{.State.Pid}}"],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    try:
+        pid = int(inspected.stdout.strip())
+    except ValueError as error:
+        raise RuntimeError("public ingress network namespace PID is invalid") from error
+    if pid <= 0:
+        raise RuntimeError("public ingress network namespace PID is invalid")
+    return pid
+
+
+def _request_ingress_health(url: str, ingress_pid: int) -> Any:
+    response = subprocess.run(
+        ["nsenter", f"--net=/proc/{ingress_pid}/ns/net", "curl", "--silent", "--show-error", "--fail",
+         "--connect-timeout", "5", "--max-time", "15", "--max-filesize", "65536", url],
+        capture_output=True, text=True, timeout=20,
+    )
+    if response.returncode:
+        raise rollout_http.CurlError(
+            f"HTTP request failed: curl exit {response.returncode}: {response.stderr.strip()[:200]}",
+            response.returncode,
+        )
+    return json.loads(response.stdout)
+
+
 def _verify_ingress_namespace(ingress_pid: int) -> None:
     """Fail before task probes when the ingress namespace is inaccessible."""
     result = subprocess.run(
@@ -244,13 +377,13 @@ def _probe_task(
     slot = _task_slot(row, index)
     runtime: dict[str, Any] | None = None
     try:
-        runtime = rollout_tasks._task_runtime(task_id[:12], network_id)
+        runtime = _task_runtime(task_id[:12], network_id)
         address = runtime["addresses"]
         revision = str(runtime["labels"].get("otel.service.version", ""))
         if len(address) != 1:
             logger.warning("crawl4ai direct health probe skipped: slot=%s reason=unexpected_address_count address_count=%s", slot, len(address))
             return task_id, runtime, None
-        health = rollout_http._request_json(f"http://{next(iter(address))}:11235/health", network_namespace_pid=ingress_pid)
+        health = _request_ingress_health(f"http://{next(iter(address))}:11235/health", ingress_pid)
         if rollout_tasks._exact_health(health, revision) and health["instance"] == runtime["container"]:
             return task_id, runtime, (runtime["container"], revision)
         logger.warning("crawl4ai direct health probe failed: slot=%s reason=unhealthy_or_revision_mismatch", slot)
@@ -264,15 +397,15 @@ def _probe_task(
 
 
 def sample(service_name: str) -> tuple[CoverageSnapshot, NetworkDbFdbComparison]:
-    """Reuse the rollout verifier's task and health owners for one stable sample."""
+    """Compare the observer’s local overlay census with public health."""
     deadline = time.monotonic() + SAMPLE_DEADLINE_SECONDS
-    desired_task_count = int(rollout_tasks._service_spec(service_name)["Mode"]["Replicated"]["Replicas"])
-    ingress_pid = rollout_tasks._verify_ingress_host()
+    desired_task_count = int(_service_spec(service_name)["Mode"]["Replicated"]["Replicas"])
+    ingress_pid = _verify_ingress_host()
     _verify_ingress_namespace(ingress_pid)
-    before = rollout_tasks._service_tasks(service_name)
+    before = _service_tasks(service_name)
     current = [row for row in before if str(row.get("DesiredState", "")).lower() == "running"]
     authoritative_task_count = len(current)
-    network = rollout_tasks._service_overlay_network(service_name)
+    network = _service_overlay_network(service_name)
     data_path_by_task = {
         str(task.get("Name", "")).rsplit(".", 1)[-1]: str((task.get("Info") or {}).get("Host IP", ""))
         for task in (network.get("Services") or {}).get(service_name, {}).get("Tasks", [])
@@ -290,8 +423,7 @@ def sample(service_name: str) -> tuple[CoverageSnapshot, NetworkDbFdbComparison]
     direct_instance = {healthy[0]: healthy[1] for _, _, healthy in probed if healthy is not None}
     updating = False
     if authoritative_task_count > desired_task_count:
-        update_state, _ = rollout_tasks._update_state(service_name)
-        updating = update_state == "updating"
+        updating = _update_state(service_name) == "updating"
     task_addresses = {
         addr for rt in runtime_by_task.values() for addr in rt.get("addresses", ())
     }
@@ -309,7 +441,7 @@ def sample(service_name: str) -> tuple[CoverageSnapshot, NetworkDbFdbComparison]
         except Exception:
             comparison = NetworkDbFdbComparison.INCONCLUSIVE
     after_ids = {
-        str(row["ID"]) for row in rollout_tasks._service_tasks(service_name)
+        str(row["ID"]) for row in _service_tasks(service_name)
         if str(row.get("DesiredState", "")).lower() == "running"
     }
     if after_ids != {str(row["ID"]) for row in current}:

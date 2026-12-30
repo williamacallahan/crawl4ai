@@ -16,11 +16,10 @@ on:
       - '.github/workflows/crawl4ai-recycle.yml'
   workflow_dispatch:
 
-# Serialize production deploys across refs. A newer queued run replaces an
-# older queued one without cancelling a running deploy.
+# Keep production builds in order before they enter the shared rollout queue.
 concurrency:
   group: ${{ github.workflow }}
-  cancel-in-progress: false
+  queue: max
 
 permissions:
   contents: read
@@ -355,23 +354,21 @@ jobs:
 
   deploy:
     needs: merge
-    runs-on: [self-hosted, Linux, X64, williamacallahan, "${{ vars.CRAWL4AI_SWARM_MANAGER_LABEL }}"]
-    # The native update policy (400s monitor and delay per batch of two
-    # replicas) makes a healthy rollout take ~29 minutes; a failed one also rolls
-    # back. Stay above one rollout_policy.py TIMEOUT_SECONDS wait so a single
-    # stuck phase reports its own error; each phase keeps its own bound (#163).
+    runs-on: [self-hosted, Linux, X64, williamacallahan]
+    concurrency:
+      group: crawl4ai-production-rollout
+      queue: max
     timeout-minutes: 75
-    env:
-      IMAGE_REGISTRY: ${{ secrets.IMAGE_REGISTRY }}
-      IMAGE: ${{ secrets.IMAGE_REGISTRY }}/crawl4ai
     steps:
+      - name: Start rollout job budget
+        run: echo "ROLLOUT_JOB_STARTED_AT=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           clean: false
           persist-credentials: false
 
-      # Keep this commit reachable: the next checkout detaches from it after deleting the only branch that held it,
-      # and Git warns "you are leaving 1 commit behind" when it leaves an unreferenced commit.
+      # Keep the detached commit reachable when the next job checks out.
       - name: Record the checked-out commit
         run: git update-ref refs/ci/previous-head HEAD
 
@@ -383,109 +380,22 @@ jobs:
       - name: Build deploy env
         run: uv sync --locked --only-group deploy
 
-      # verify_rollout seeds the rollback source here: Dokploy tags the running
-      # service image on this host before it touches the service, and the pull
-      # that guarantees it is present needs registry auth like build and merge.
-      # A job-private Docker config whose credsStore answers from the step
-      # environment (.github/bin/docker-credential-envcreds), so the Nexus
-      # password never lands in config.json. The runner's CLI plugins and
-      # buildx builders stay reachable through symlinks.
-      - name: Use environment-backed registry credentials
-        run: |
-          config_dir="$RUNNER_TEMP/docker-config"
-          mkdir -p "$config_dir"
-          for shared in cli-plugins buildx contexts; do
-            if [ -e "${DOCKER_CONFIG:-$HOME/.docker}/$shared" ]; then
-              ln -sfn "${DOCKER_CONFIG:-$HOME/.docker}/$shared" "$config_dir/$shared"
-            fi
-          done
-          printf '{"credsStore":"envcreds"}\n' > "$config_dir/config.json"
-          echo "DOCKER_CONFIG=$config_dir" >> "$GITHUB_ENV"
-          echo "$GITHUB_WORKSPACE/.github/bin" >> "$GITHUB_PATH"
-
-      - name: Registry login
+      - name: Deploy the immutable image
         env:
-          REGISTRY_USER: ${{ secrets.NEXUS_DOCKER_USERNAME }}
-          REGISTRY_PASS: ${{ secrets.NEXUS_DOCKER_PASSWORD }}
-        run: |
-          : "${IMAGE_REGISTRY:?set the IMAGE_REGISTRY secret}"
-          printf '%s' "$REGISTRY_PASS" | docker login "$IMAGE_REGISTRY" -u "$REGISTRY_USER" --password-stdin
-
-      - name: Deploy through the native Swarm VIP
-        env:
-          REGISTRY_USER: ${{ secrets.NEXUS_DOCKER_USERNAME }}
-          REGISTRY_PASS: ${{ secrets.NEXUS_DOCKER_PASSWORD }}
           DOKPLOY_URL: ${{ secrets.DOKPLOY_URL }}
           DOKPLOY_API_KEY: ${{ secrets.DOKPLOY_API_KEY }}
           CF_ACCESS_DOKPLOY_CLIENT_ID: ${{ secrets.CF_ACCESS_DOKPLOY_CLIENT_ID }}
           CF_ACCESS_DOKPLOY_CLIENT_SECRET: ${{ secrets.CF_ACCESS_DOKPLOY_CLIENT_SECRET }}
           CRAWL4AI_LLM_BASE_URL: ${{ secrets.CRAWL4AI_LLM_BASE_URL }}
           CRAWL4AI_HEALTH_URLS: ${{ secrets.CRAWL4AI_HEALTH_URLS }}
-          CRAWL4AI_REDIS_SERVICE: ${{ secrets.CRAWL4AI_REDIS_SERVICE }}
           APPLICATION_ID: ${{ secrets.DOKPLOY_APPLICATION_ID }}
+          IMAGE: ${{ secrets.IMAGE_REGISTRY }}/crawl4ai
           IMAGE_DIGEST: ${{ needs.merge.outputs.image_digest }}
         run: |
           set -euo pipefail
           umask 077
-          printf '::add-mask::%s\n' "$IMAGE" "$APPLICATION_ID" "$IMAGE_DIGEST"
           evidence_dir="$HOME/.local/state/crawl4ai-rollouts/$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -p "$evidence_dir"
           export ROLLOUT_MONITOR_PATH="$evidence_dir/monitor.jsonl"
-          export ROLLOUT_MONITOR_ARMED_PATH="$evidence_dir/monitor.armed"
-          export ROLLOUT_MONITOR_STOP_PATH="$evidence_dir/monitor.stop"
-          rm -f "$ROLLOUT_MONITOR_PATH" "$ROLLOUT_MONITOR_ARMED_PATH" "$ROLLOUT_MONITOR_STOP_PATH"
-          # One EXIT trap owns every failure exit: it stops a still-running
-          # monitor, withdraws its collectors, and prints each command's single
-          # estate-free "rollout failure:" line. The full logs stay private.
-          source deploy/docker/rollout_claim.sh
-          monitor_pid=
-          finish() {
-            status=$? cleanup_failed=0
-            stop_rollout_child
-            if [ -n "$monitor_pid" ]; then
-              touch "$ROLLOUT_MONITOR_STOP_PATH"
-              wait "$monitor_pid" || true
-              .venv/bin/python deploy/docker/verify_rollout.py cleanup-withdrawals >"$evidence_dir/cleanup.log" 2>&1 || cleanup_failed=1
-            fi
-            if [ -n "$rollout_claim" ]; then
-              if [ "$cleanup_failed" = 1 ] || [ -e "$ROLLOUT_MONITOR_PATH.submission" ] || ! release_rollout "$evidence_dir/claim.log"; then
-                echo 'rollout failure: Crawl4AI maintenance claim retained; reconcile the rollout and then release its claim.'
-                status=1
-              fi
-            fi
-            if [ "$status" -ne 0 ]; then
-              grep -h '^rollout failure: ' "$evidence_dir"/{monitor,deploy,evidence,cleanup}.log 2>/dev/null || true
-              echo 'Rollout verification failed; full diagnostics retained privately on the runner.'
-            fi
-            exit "$status"
-          }
-          trap finish EXIT
-          trap 'exit 130' INT
-          trap 'exit 143' TERM
-          if ! claim_rollout "deploy:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$evidence_dir/claim.log"; then
-            echo 'rollout failure: Crawl4AI maintenance claim unavailable; verification did not start.'
-            exit 1
-          fi
-          .venv/bin/python deploy/docker/verify_rollout.py monitor >"$evidence_dir/monitor.log" 2>&1 &
-          monitor_pid=$!
-          for _ in {1..30}; do
-            test -f "$ROLLOUT_MONITOR_ARMED_PATH" && break
-            kill -0 "$monitor_pid"
-            sleep 1
-          done
-          test -f "$ROLLOUT_MONITOR_ARMED_PATH"
-          .venv/bin/python deploy/docker/verify_rollout.py deploy >"$evidence_dir/deploy.log" 2>&1
-          touch "$ROLLOUT_MONITOR_STOP_PATH"
-          wait "$monitor_pid"
-          monitor_pid=
-          # Bash defers signal traps during a foreground command, but not wait.
-          .venv/bin/python deploy/docker/verify_rollout.py evidence >"$evidence_dir/evidence.log" 2>&1 &
-          wait_rollout_child
-          echo 'Deployment and final replica verification passed; full diagnostics retained privately on the runner.'
-
-      # Same reason as build and merge: an authenticated session otherwise
-      # stays in ~/.docker/config.json for whatever job lands here next.
-      - name: Drop registry credentials
-        if: always()
-        run: |
-          if [ -n "$IMAGE_REGISTRY" ]; then docker logout "$IMAGE_REGISTRY" || true; fi
+          .venv/bin/python deploy/docker/verify_rollout.py deploy 2>"$evidence_dir/deploy.log"
+          echo 'Crawl4AI rollout verification passed.'

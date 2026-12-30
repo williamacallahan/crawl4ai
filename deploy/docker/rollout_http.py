@@ -1,10 +1,9 @@
-"""Bounded curl transport for Dokploy, Swarm-adjacent, and public health requests."""
+"""Bounded curl transport for Dokploy and public health requests."""
 
 from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import urllib.parse
 import uuid
@@ -25,7 +24,7 @@ class CurlError(RuntimeError):
 
 
 class HttpStatusError(CurlError):
-    """A probed endpoint answered with a 4xx/5xx; payload is its bounded JSON body, if any."""
+    """The service answered with a 4xx/5xx; payload is a probed endpoint's bounded JSON body, if any."""
 
     def __init__(self, message: str, status: int, payload: Any):
         super().__init__(message, 22)
@@ -33,6 +32,7 @@ class HttpStatusError(CurlError):
         self.payload = payload
 
 
+_POST_STATUS_MARKER = "\n__crawl4ai_post_status__"
 _PROBE_TIMING_MARKER = "\n__crawl4ai_probe_timing__"
 _PROBE_TIMING_FIELDS = (
     "response_code",
@@ -113,65 +113,27 @@ def _request_json(
     url: str,
     api_key: str | None = None,
     *,
-    network_namespace_pid: int | None = None,
-    ingress_container: str | None = None,
     probe: dict[str, Any] | None = None,
 ) -> Any:
-    config = ""
-    if ingress_container is not None:
-        if (
-            api_key is not None
-            or network_namespace_pid is not None
-            or not isinstance(ingress_container, str)
-            or re.fullmatch(r"[0-9a-f]{64}", ingress_container) is None
-        ):
-            raise ValueError(
-                "ingress container must be a full hexadecimal Docker ID without "
-                "API key or namespace PID"
-            )
-        command = [
-            "docker",
-            "exec",
-            ingress_container,
-            "sh",
-            "-c",
-            'set -o pipefail; wget -q -T 15 -O - "$1" | head -c 65537',
-            "sh",
-            url,
-        ]
-    else:
-        if api_key:
-            config = _dokploy_headers(api_key)
-        command = [
-            "curl", "--silent", "--show-error",
-            *(() if probe is not None else ("--fail",)),
-            "--connect-timeout", "5", "--max-time", "15",
-            "--max-filesize", "65536", "--config", "-", url,
-        ]
-        if probe is not None:
-            command.extend(
-                [
-                    "--header", f"X-Crawl4AI-Health-Probe: {probe['probe_id']}",
-                    "--write-out",
-                    (
-                        f"{_PROBE_TIMING_MARKER}%{{response_code}}|%{{time_namelookup}}|"
-                        "%{time_connect}|%{time_appconnect}|%{time_starttransfer}|"
-                        "%{time_total}|%header{x-crawl4ai-health-probe}"
-                    ),
-                ]
-            )
-        if network_namespace_pid is not None:
-            if (
-                isinstance(network_namespace_pid, bool)
-                or not isinstance(network_namespace_pid, int)
-                or network_namespace_pid <= 0
-            ):
-                raise ValueError("network namespace PID must be a positive integer")
-            command = [
-                "nsenter",
-                f"--net=/proc/{network_namespace_pid}/ns/net",
-                *command,
+    config = _dokploy_headers(api_key) if api_key else ""
+    command = [
+        "curl", "--silent", "--show-error",
+        *(() if probe is not None else ("--fail",)),
+        "--connect-timeout", "5", "--max-time", "15",
+        "--max-filesize", "65536", "--config", "-", url,
+    ]
+    if probe is not None:
+        command.extend(
+            [
+                "--header", f"X-Crawl4AI-Health-Probe: {probe['probe_id']}",
+                "--write-out",
+                (
+                    f"{_PROBE_TIMING_MARKER}%{{response_code}}|%{{time_namelookup}}|"
+                    "%{time_connect}|%{time_appconnect}|%{time_starttransfer}|"
+                    "%{time_total}|%header{x-crawl4ai-health-probe}"
+                ),
             ]
+        )
     response = subprocess.run(
         command,
         input=config,
@@ -187,14 +149,11 @@ def _request_json(
         # Carry curl's own diagnosis: a bare "HTTP request failed" made the
         # 2026-08-31 single-sample monitor failure unattributable (connection
         # reset vs TLS vs 5xx), leaving the gate's verdict unactionable.
-        transport = "docker exec" if ingress_container is not None else "curl"
         raise CurlError(
-            f"HTTP request failed: {transport} exit {response.returncode}: "
+            f"HTTP request failed: curl exit {response.returncode}: "
             f"{(response.stderr or '').strip()[:200]}",
             response.returncode,
         )
-    if ingress_container is not None and len(response.stdout.encode()) > 65536:
-        raise ValueError("ingress health response exceeds 65536 bytes")
     if probe is not None and isinstance(probe.get("response_code"), int) and probe["response_code"] >= 400:
         # Probes run without --fail so a 503 readiness answer keeps its identity payload.
         try:
@@ -214,6 +173,7 @@ def _post_json(url: str, api_key: str, payload: dict[str, Any]) -> Any:
             "--connect-timeout", "5", "--max-time", "15",
             "--max-filesize", "65536",
             "--request", "POST", "--header", "content-type: application/json",
+            "--write-out", f"%{{stderr}}{_POST_STATUS_MARKER}%{{response_code}}",
             "--data", json.dumps(payload, separators=(",", ":")),
             "--config", "-", url,
         ],
@@ -223,9 +183,12 @@ def _post_json(url: str, api_key: str, payload: dict[str, Any]) -> Any:
         timeout=20,
     )
     if response.returncode:
+        diagnosis, _, status = (response.stderr or "").rpartition(_POST_STATUS_MARKER)
+        if response.returncode == 22 and status.isdigit():
+            raise HttpStatusError(f"HTTP request refused: status {status}", int(status), None)
         raise CurlError(
             "HTTP request failed; state is ambiguous: "
-            f"curl exit {response.returncode}: {(response.stderr or '').strip()[:200]}",
+            f"curl exit {response.returncode}: {(diagnosis or status).strip()[:200]}",
             response.returncode,
         )
     return json.loads(response.stdout) if response.stdout else None

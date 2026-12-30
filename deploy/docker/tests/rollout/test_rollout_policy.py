@@ -4,8 +4,7 @@ import subprocess
 import pytest
 
 import rollout_policy
-import rollout_tasks
-from conftest import BASELINE, CANDIDATE, REDIS_NODE, application, service_spec
+from conftest import BASELINE, CANDIDATE, application, service_spec
 
 
 def test_container_healthcheck_uses_liveness_and_public_proof_uses_readiness():
@@ -13,134 +12,6 @@ def test_container_healthcheck_uses_liveness_and_public_proof_uses_readiness():
         "CMD", "curl", "-f", "http://localhost:11235/health/live"
     ]
     assert all(url.endswith("/health") for url in rollout_policy.health_urls())
-
-
-def redis_tasks(state="Running 19 hours ago", node=None):
-    return [
-        {
-            "ID": "redis1",
-            "Name": "crawl4ai-redis.1",
-            "Node": node or REDIS_NODE,
-            "DesiredState": "Running",
-            "CurrentState": state,
-        },
-        {
-            "ID": "redis0",
-            "Name": "crawl4ai-redis.1",
-            "Node": REDIS_NODE,
-            "DesiredState": "Shutdown",
-            "CurrentState": "Shutdown 30 hours ago",
-        },
-    ]
-
-
-def redis_spec():
-    return {
-        "TaskTemplate": {
-            "ContainerSpec": {
-                "Image": "redis@sha256:redis",
-                "Command": list(rollout_policy.REDIS_COMMAND),
-                "Mounts": copy.deepcopy(rollout_policy.REDIS_MOUNTS),
-                "Healthcheck": {
-                    "Test": list(rollout_policy.REDIS_HEALTHCHECK_TEST),
-                    **copy.deepcopy(rollout_policy.REDIS_HEALTHCHECK_FLOORS),
-                },
-            },
-            "Placement": {
-                "Constraints": [f"node.hostname=={REDIS_NODE}"],
-                "MaxReplicas": 1,
-            },
-        },
-        "Mode": {"Replicated": {"Replicas": 1}},
-    }
-
-
-def test_redis_pins_encode_the_2026_08_28_incident_invariants():
-    """The drift check is only as good as what it pins, so pin the two values
-    the incident was about rather than trusting the comparison alone."""
-    assert "everysec" in rollout_policy.REDIS_COMMAND and "always" not in rollout_policy.REDIS_COMMAND
-    assert rollout_policy.REDIS_COMMAND[rollout_policy.REDIS_COMMAND.index("--appendfsync") + 1] == "everysec"
-    assert rollout_policy.REDIS_COMMAND[rollout_policy.REDIS_COMMAND.index("--appendonly") + 1] == "yes"
-    assert rollout_policy.REDIS_COMMAND[rollout_policy.REDIS_COMMAND.index("--maxmemory") + 1] == "700mb"
-    assert rollout_policy.REDIS_COMMAND[rollout_policy.REDIS_COMMAND.index("--maxmemory-policy") + 1] == "noeviction"
-    assert rollout_policy.REDIS_MOUNTS == [
-        {"Type": "volume", "Source": "crawl4ai-redis-data", "Target": "/data"}
-    ]
-    assert rollout_policy.REDIS_HEALTHCHECK_FLOORS["Retries"] >= 3
-    assert rollout_policy.REDIS_HEALTHCHECK_FLOORS["Interval"] >= 5_000_000_000
-
-
-def test_redis_proof_rejects_durability_drift(monkeypatch):
-    def check(spec=None, tasks=None):
-        monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _n: copy.deepcopy(spec or redis_spec()))
-        monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _n: copy.deepcopy(tasks or redis_tasks()))
-        rollout_tasks._verify_redis()
-
-    check()
-
-    # appendfsync=always was half of the 2026-08-28 fleet kill.
-    drifted = redis_spec()
-    command = drifted["TaskTemplate"]["ContainerSpec"]["Command"]
-    command[command.index("everysec")] = "always"
-    with pytest.raises(ValueError, match="command"):
-        check(spec=drifted)
-
-    drifted = redis_spec()
-    drifted["TaskTemplate"]["ContainerSpec"]["Mounts"] = []
-    with pytest.raises(ValueError, match="volume"):
-        check(spec=drifted)
-
-    drifted = redis_spec()
-    drifted["TaskTemplate"]["ContainerSpec"]["Healthcheck"] = {}
-    with pytest.raises(ValueError, match="healthcheck probe"):
-        check(spec=drifted)
-
-    drifted = redis_spec()
-    drifted["TaskTemplate"]["ContainerSpec"]["Healthcheck"]["Retries"] = 1
-    with pytest.raises(ValueError, match="Retries fell below"):
-        check(spec=drifted)
-
-    # Raising a floor is a safety improvement, not drift: the 2026-08-28 kill
-    # came from a healthcheck that was too tight.
-    relaxed = redis_spec()
-    relaxed["TaskTemplate"]["ContainerSpec"]["Healthcheck"]["Retries"] = 5
-    relaxed["TaskTemplate"]["ContainerSpec"]["Healthcheck"]["StartPeriod"] = 60_000_000_000
-    check(spec=relaxed)
-
-    # The pin is read from the live spec: a renamed node is not drift while
-    # its single task runs there, but a task elsewhere is.
-    renamed = redis_spec()
-    renamed["TaskTemplate"]["Placement"]["Constraints"] = ["node.hostname==node-10"]
-    check(spec=renamed, tasks=redis_tasks(node="node-10"))
-    with pytest.raises(RuntimeError, match="did not converge"):
-        check(spec=renamed)
-
-    drifted = redis_spec()
-    drifted["TaskTemplate"]["Placement"]["Constraints"] = [
-        f"node.hostname=={REDIS_NODE}", "node.labels.role==db"
-    ]
-    with pytest.raises(ValueError, match="placement"):
-        check(spec=drifted)
-
-    drifted = redis_spec()
-    drifted["TaskTemplate"]["Placement"]["Constraints"] = ["node.labels.role==db"]
-    with pytest.raises(ValueError, match="placement"):
-        check(spec=drifted)
-
-    drifted = redis_spec()
-    drifted["Mode"] = {"Replicated": {"Replicas": 2}}
-    with pytest.raises(ValueError, match="single-replica"):
-        check(spec=drifted)
-
-    with pytest.raises(RuntimeError, match="did not converge"):
-        check(tasks=redis_tasks(state="Preparing 2 seconds ago"))
-
-    with pytest.raises(RuntimeError, match="did not converge"):
-        check(tasks=redis_tasks(node="node-10"))
-
-    second = dict(redis_tasks()[0], ID="redis2", Name="crawl4ai-redis.2")
-    with pytest.raises(RuntimeError, match="did not converge"):
-        check(tasks=redis_tasks() + [second])
 
 
 def test_stop_grace_covers_the_shipped_container_drain_budget(monkeypatch):

@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 import rollout_policy
-from conftest import BASELINE, service_spec
 
 
 def test_whitespace_delay_matches_shell_empty_fallback():
@@ -47,8 +46,8 @@ def test_no_rollout_subcommand_is_usage_error():
         ("deploy", "CRAWL4AI_HEALTH_URLS", None),
         ("deploy", "CRAWL4AI_HEALTH_URLS", "https://crawler.example/health"),
         ("deploy", "CRAWL4AI_HEALTH_URLS", "https://crawler.example/health,https://crawler.example/health"),
-        ("monitor", "CRAWL4AI_HEALTH_URLS", "https://crawler.example/health,"),
-        ("evidence", "CRAWL4AI_HEALTH_URLS", ""),
+        ("recycle", "CRAWL4AI_HEALTH_URLS", "https://crawler.example/health,"),
+        ("recycle", "CRAWL4AI_HEALTH_URLS", ""),
     ],
 )
 def test_rollout_rejects_missing_configuration(subcommand, setting, configured_value):
@@ -65,7 +64,7 @@ def test_rollout_rejects_missing_configuration(subcommand, setting, configured_v
     )
 
     assert result.returncode == 1
-    public_error, *_ = result.stderr.splitlines()
+    public_error, = result.stdout.splitlines()
     assert public_error.startswith(f"rollout failure: command={subcommand} ")
     assert f'reason="{setting} ' in public_error
     assert "https://crawler.example" not in public_error

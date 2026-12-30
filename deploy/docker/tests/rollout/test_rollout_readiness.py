@@ -1,46 +1,27 @@
-import copy
 import json
 import subprocess
+from threading import Event
 
 import pytest
 
-import rollout_policy
 import rollout_http
-import rollout_tasks
-import rollout_dokploy
 import rollout_evidence
-import verify_rollout as rollout
-from conftest import CANDIDATE, INSTANCES, REVISION, application, health, task_proof
-from test_rollout_evidence import _wire_final_evidence
+from conftest import INSTANCES, REVISION, health
 
 
 def _wire_evidence_for_rows(monkeypatch, tmp_path, rows):
     path = tmp_path / "evidence.jsonl"
     path.write_text("\n".join(json.dumps(row) for row in rows) + "\n")
     monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(path))
-    monkeypatch.setenv("GITHUB_SHA", REVISION)
-    rollout_tasks._task_proof_path().write_text(json.dumps({
-        "revision": REVISION,
-        "image": CANDIDATE,
-        "baselineRevision": "baseline",
-        "placement": copy.deepcopy(rollout_policy.PLACEMENT),
-        **task_proof(),
-        "publicInstances": {url: INSTANCES[::-1] for url in rollout_policy.health_urls()},
-    }))
-    monkeypatch.setenv("DOKPLOY_URL", "https://dokploy")
-    monkeypatch.setenv("DOKPLOY_API_KEY", "key")
-    monkeypatch.setenv("APPLICATION_ID", "app")
-    monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: application(CANDIDATE, REVISION))
-    _wire_final_evidence(monkeypatch, task_proof())
+    return {"revision": REVISION, "baselineRevision": "baseline",
+            "instances": INSTANCES, "deploymentId": "new", "baselineInstances": ["previous"]}
 
 
 def _run_monitor(monkeypatch, tmp_path, total, answers):
     """Run monitor() for `total` probes; answers maps call index -> an exception to raise."""
     evidence_path = tmp_path / "monitor.jsonl"
-    stop_path = tmp_path / "stop"
+    stop = Event()
     monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(evidence_path))
-    monkeypatch.setenv("ROLLOUT_MONITOR_ARMED_PATH", str(tmp_path / "armed"))
-    monkeypatch.setenv("ROLLOUT_MONITOR_STOP_PATH", str(stop_path))
     monkeypatch.setenv("GITHUB_SHA", REVISION)
     calls = []
 
@@ -48,7 +29,7 @@ def _run_monitor(monkeypatch, tmp_path, total, answers):
         index = len(calls)
         calls.append(url)
         if index + 1 >= total:
-            stop_path.touch()
+            stop.set()
         probe["correlation_verified"] = True
         probe["echoed_probe_id"] = probe["probe_id"]
         if index in answers:
@@ -62,8 +43,8 @@ def _run_monitor(monkeypatch, tmp_path, total, answers):
         return health(INSTANCES[index % len(INSTANCES)])
 
     monkeypatch.setattr(rollout_http, "_request_json", probe)
-    monkeypatch.setattr(rollout.time, "sleep", lambda _seconds: None)
-    rollout_evidence.monitor()
+    monkeypatch.setattr(stop, "wait", lambda _seconds: None)
+    rollout_evidence.monitor(Event(), stop, REVISION)
     return [json.loads(line) for line in evidence_path.read_text().splitlines()]
 
 
@@ -80,8 +61,8 @@ def test_one_identified_503_passes_monitor_and_final_evidence(monkeypatch, tmp_p
     rows = _run_monitor(monkeypatch, tmp_path, 5730, {2000: _status(503)})
     miss = rows[2000]
     assert (miss["ok"], miss["http_status"], miss["revision"], miss["instance"]) == (False, 503, REVISION, INSTANCES[0])
-    _wire_evidence_for_rows(monkeypatch, tmp_path, rows)
-    rollout_evidence.evidence()
+    proof = _wire_evidence_for_rows(monkeypatch, tmp_path, rows)
+    rollout_evidence.evidence(proof)
     receipt = json.loads(capsys.readouterr().out)
     assert (receipt["publicSuccesses"], receipt["publicFailures"]) == (5729, 1)
 
@@ -114,10 +95,10 @@ def test_monitor_fails_scattered_503s_over_the_rate_limit(monkeypatch, tmp_path)
 
 @pytest.mark.parametrize(
     "revision, instance, message",
-    [("foreign", INSTANCES[0], "foreign revision"), (REVISION, "stranger", "unknown candidate instance")],
+    [("foreign", INSTANCES[0], "foreign revision"), (REVISION, "stranger", "unknown task instance")],
 )
 def test_final_evidence_rejects_a_503_with_foreign_identity(monkeypatch, tmp_path, revision, instance, message):
     rows = _run_monitor(monkeypatch, tmp_path, 5730, {2000: _status(503, revision=revision, instance=instance)})
-    _wire_evidence_for_rows(monkeypatch, tmp_path, rows)
+    proof = _wire_evidence_for_rows(monkeypatch, tmp_path, rows)
     with pytest.raises(RuntimeError, match=message):
-        rollout_evidence.evidence()
+        rollout_evidence.evidence(proof)

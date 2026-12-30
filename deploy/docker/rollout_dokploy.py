@@ -2,96 +2,42 @@
 
 from __future__ import annotations
 
-import subprocess
 import time
 from collections.abc import Callable
 from typing import Any
 
 import rollout_http
 import rollout_policy
-import rollout_tasks
 
 
-def _heal_stranded_record(
-    base: str,
-    api_key: str,
-    application_id: str,
-    app_name: str,
-    application: dict[str, Any],
+_TERMINAL_DEPLOYMENT_STATES = {"done", "error", "cancelled"}
+
+
+def _deployments_idle(deployments: list[dict[str, Any]]) -> bool:
+    return all(row["status"] in _TERMINAL_DEPLOYMENT_STATES for row in deployments)
+
+
+def _queue_busy(base: str, api_key: str, application_id: str) -> bool:
+    jobs = rollout_http._request_json(rollout_http._url(base, "deployment.queueList"), api_key)
+    if not isinstance(jobs, list):
+        raise ValueError("invalid Dokploy deployment queue response")
+    return any(
+        job["data"].get("applicationId") == application_id and job["state"] in {"waiting", "active"}
+        for job in jobs
+    )
+
+
+def _write_release(
+    base: str, api_key: str, application_id: str, application: dict[str, Any], image: str, revision: str,
 ) -> dict[str, Any]:
-    """Realign a record left describing an image the service never ran.
-
-    Dokploy deploys FROM the record, so a deploy must patch the record to the
-    candidate before the service can move. When anything after that fails, the
-    record is stranded on the candidate while the service still runs the
-    baseline, and the next run dies in _running_spec with "running artifact or
-    labels differ from Dokploy" - a different error than the real one, which is
-    how one failure turns into a chain of unrelated ones (2026-09-04, run
-    33852834121, which needed a manual REST repair).
-
-    The failing run must NOT repair this itself: a failed write has an ambiguous
-    outcome, and compensating for it is exactly what
-    test_deploy_does_not_compensate_for_ambiguous_write forbids. Healing belongs
-    here instead, at the start of the next run, where nothing is in flight - the
-    Swarm update is terminal and no Dokploy deployment is running - so the live
-    service is authoritative and the repair is unambiguous.
-    """
-    running = rollout_tasks._service_spec(app_name)["TaskTemplate"]["ContainerSpec"]
-    running_image = str(running.get("Image", ""))
-    if application.get("dockerImage") == running_image:
-        return application
-    running_revision = (running.get("Labels") or {}).get("otel.service.version")
-    if "@sha256:" not in running_image or not isinstance(running_revision, str):
-        raise ValueError("running service has no immutable artifact to heal from")
-    if any(
-        row.get("status") not in {"done", "error", "cancelled"}
-        for row in _deployments(base, api_key, application_id)
-    ):
-        raise RuntimeError("Crawl4AI already has a nonterminal Dokploy deployment")
-    print(
-        f"record points at {application.get('dockerImage')} but the service runs "
-        f"{running_image}; healing the record to the running artifact"
-    )
+    labels = rollout_policy._labels(revision)
     rollout_http._post_json(
-        f"{base.rstrip('/')}/api/application.update",
-        api_key,
-        {
-            "applicationId": application_id,
-            "dockerImage": running_image,
-            "labelsSwarm": rollout_policy._labels(running_revision),
-        },
+        f"{base.rstrip('/')}/api/application.update", api_key,
+        {"applicationId": application_id, "dockerImage": image, "labelsSwarm": labels,
+         "expectedDockerImage": application["dockerImage"], "expectedLabelsSwarm": application["labelsSwarm"]},
     )
-    healed = _application(base, api_key, application_id)
-    rollout_policy._policy(healed)
-    if healed.get("dockerImage") != running_image or healed.get("labelsSwarm") != rollout_policy._labels(
-        running_revision
-    ):
-        raise RuntimeError("record did not converge on the running artifact")
-    return healed
-
-
-def _ensure_rollback_source(image: str) -> None:
-    """Make sure the deploy host holds the image Dokploy will tag for rollback.
-
-    Dokploy's rollback-registry step runs `docker tag` against the *currently
-    running* service image, on the Dokploy host, before it touches the service.
-    The build can run elsewhere. If that digest is missing from the Dokploy
-    host, tagging fails before the Swarm service is updated. The deploy runner
-    shares the Dokploy Docker daemon, so pulling here gives it the exact image
-    it needs to tag.
-    """
-    present = subprocess.run(
-        ["docker", "image", "inspect", image], capture_output=True, text=True
-    )
-    if present.returncode == 0:
-        return
-    pull = subprocess.run(["docker", "pull", image], capture_output=True, text=True)
-    if pull.returncode != 0:
-        # Surface the reason: swallowing it turns an auth or manifest problem
-        # into a bare CalledProcessError with no way to tell them apart.
-        raise RuntimeError(
-            f"could not seed the rollback source {image}: {pull.stderr.strip()}"
-        )
+    # Compare against what we wrote, not a fresh snapshot that may include an operator edit.
+    return {**application, "dockerImage": image, "labelsSwarm": labels}
 
 
 def _application(base: str, api_key: str, application_id: str) -> dict[str, Any]:
@@ -124,17 +70,19 @@ def _wait_deployment(
     api_key: str,
     application_id: str,
     prior_ids: set[str],
+    deployment_id: str,
     title: str,
     description: str,
     observe_update: Callable[[], object],
+    *,
+    deadline: float,
 ) -> dict[str, Any]:
-    deadline = time.monotonic() + rollout_policy.TIMEOUT_SECONDS
-    deployment_id = None
+    admitted = False
     while time.monotonic() < deadline:
         # Swarm can start (and erase the forward spec on rollback) before the
         # provider row is readable or terminal.
-        observe_update()
         try:
+            observe_update()
             rows = _deployments(base, api_key, application_id)
         except rollout_http.CurlError:
             # The control plane returns 502 under load, and outlasting the
@@ -146,21 +94,17 @@ def _wait_deployment(
         new = [row for row in rows if row.get("deploymentId") not in prior_ids]
         if new:
             owned = new[0]
-            if len(new) != 1 or (owned.get("title"), owned.get("description")) != (title, description):
-                raise RuntimeError("deployment submission is ambiguous; no second submission is allowed")
-            row_id = owned.get("deploymentId")
-            if not isinstance(row_id, str) or not row_id or (
-                deployment_id is not None and deployment_id != row_id
+            if len(new) != 1 or (owned.get("deploymentId"), owned.get("title"), owned.get("description")) != (
+                deployment_id, title, description,
             ):
-                raise RuntimeError("matching Dokploy deployment has no stable identity")
-            if deployment_id is None:
-                deployment_id = row_id
-                deadline = time.monotonic() + rollout_policy.TIMEOUT_SECONDS
+                raise RuntimeError("deployment submission is ambiguous; no second submission is allowed")
+            if not admitted:
+                admitted = True
                 print("stock Dokploy deployment was admitted; waiting for processing", flush=True)
-            if owned.get("status") in {"done", "error", "cancelled"}:
+            if owned.get("status") in _TERMINAL_DEPLOYMENT_STATES:
                 return owned
         time.sleep(5)
-    if deployment_id is not None:
+    if admitted:
         raise TimeoutError("stock Dokploy deployment did not finish after queue admission")
     raise TimeoutError("stock Dokploy deployment was not admitted from the queue")
 

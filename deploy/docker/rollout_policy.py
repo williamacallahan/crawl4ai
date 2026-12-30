@@ -5,7 +5,9 @@ from __future__ import annotations
 import math
 import os
 import re
+from ipaddress import ip_address
 from pathlib import Path
+from socket import inet_aton
 from typing import Any
 
 import yaml
@@ -17,7 +19,8 @@ REPLICAS = 6
 PARALLELISM = 2
 # Placement needs at least three Ready eligible nodes before any rollout.
 MIN_READY_NODES = 3
-LLM_PROVIDER = yaml.safe_load(Path(__file__).with_name("config.yml").read_text())["llm"]["provider"]
+_CONFIG = yaml.safe_load(Path(__file__).with_name("config.yml").read_text())
+LLM_PROVIDER = _CONFIG["llm"]["provider"]
 HEALTHCHECK = {
     # A Redis outage must not restart every app replica and its browsers.
     "Test": ["CMD", "curl", "-f", "http://localhost:11235/health/live"],
@@ -53,44 +56,8 @@ TIMEOUT_SECONDS = 4_000
 PUBLIC_PROOF_ATTEMPTS = REPLICAS * 8
 
 
-# Crawl4AI's durable job queue and task state live in this one external Redis.
-# Nothing in the deploy path proved its wiring, so a lost volume, an unpinned
-# or duplicated replica, or a reintroduced appendfsync=always would first
-# surface as a production incident. The service name comes from CRAWL4AI_REDIS_SERVICE.
-
-
-# everysec, never always: appendfsync=always was half of the 2026-08-28 fleet
-# kill, stalling every crawl behind Redis. Pinned so a console edit cannot
-# reintroduce it silently.
-# noeviction: nothing Crawl4AI stores may disappear early (unpolled results,
-# the LLM permit, archive.org pacing). Enqueue admission refuses work before
-# maxmemory, and a write past it answers 503. 700mb sits inside the 2 GiB
-# container limit with room for an AOF-rewrite fork to copy every page. The
-# normal-client output buffer cap stops a stalled reader of 4 MiB results from
-# growing memory without bound.
-REDIS_COMMAND = [
-    "redis-server",
-    "--dir", "/data",
-    "--appendonly", "yes",
-    "--appendfsync", "everysec",
-    "--loglevel", "notice",
-    "--maxmemory", "700mb",
-    "--maxmemory-policy", "noeviction",
-    "--client-output-buffer-limit", "normal", "64mb", "32mb", "60",
-]
-REDIS_MOUNTS = [{"Type": "volume", "Source": "crawl4ai-redis-data", "Target": "/data"}]
-REDIS_HEALTHCHECK_TEST = ["CMD", "redis-cli", "ping"]
-
-
-# Floors, not equalities. The 2026-08-28 kill came from a healthcheck that was
-# too tight, so raising Retries or StartPeriod is a safety improvement and must
-# not read as drift. Only the probe itself is bidirectional.
-REDIS_HEALTHCHECK_FLOORS = {
-    "Interval": 5_000_000_000,
-    "Timeout": 1_000_000_000,
-    "StartPeriod": 10_000_000_000,
-    "Retries": 3,
-}
+def immutable_image(image: object) -> bool:
+    return isinstance(image, str) and re.fullmatch(r"[^\s@]+@sha256:[0-9a-f]{64}", image) is not None
 
 
 def llm_base_url() -> str:
@@ -111,13 +78,6 @@ def health_urls() -> tuple[str, ...]:
 
 MIN_REDIS_SENTINELS = 3
 _MASKED_SECRET_VALUES = frozenset({"[redacted]", "********", "REDACTED"})
-
-
-def redis_service() -> str:
-    service = os.environ.get("CRAWL4AI_REDIS_SERVICE", "").strip()
-    if not service:
-        raise ValueError("CRAWL4AI_REDIS_SERVICE is required")
-    return service
 
 
 def parse_sentinel_endpoints(raw: str) -> tuple[tuple[str, int], ...]:
@@ -149,44 +109,62 @@ def parse_sentinel_endpoints(raw: str) -> tuple[tuple[str, int], ...]:
     return tuple(endpoints)
 
 
-def uses_redis_sentinel(environment: Any) -> bool:
-    values = _environment_values(environment)
-    return bool(
-        values.get("REDIS_SENTINELS", "").strip()
-        or values.get("REDIS_SENTINEL_MASTER", "").strip()
-    )
+def _external_redis_host(host: str) -> bool:
+    try:
+        address = ip_address(host.removeprefix("[").removesuffix("]"))
+    except ValueError:
+        # The resolver also accepts shortened and nondecimal IPv4 literals.
+        try:
+            address = ip_address(inet_aton(host))
+        except OSError:
+            name = host.lower().rstrip(".")
+            return bool(re.fullmatch(r"[a-z0-9_-]+(?:\.[a-z0-9_-]+)*", name)) and not (
+                name == "localhost" or name.endswith(".localhost")
+            )
+    address = getattr(address, "ipv4_mapped", None) or address
+    return not (address.is_loopback or address.is_unspecified)
 
 
-def _verify_redis_environment(environment: Any) -> tuple[tuple[str, int], ...] | None:
+RedisTarget = tuple[str, int, int] | tuple[frozenset[tuple[str, int]], str, int]
+
+
+def redis_target(environment: str | list[str]) -> RedisTarget:
     values = _environment_values(environment)
+    defaults = _CONFIG["redis"]
+    raw_db = values.get("REDIS_DB", "")
+    try:
+        database = int(raw_db or defaults["db"])
+    except ValueError as exc:
+        raise ValueError("REDIS_DB must be a nonnegative integer") from exc
+    if database < 0 or raw_db != raw_db.strip():
+        raise ValueError("REDIS_DB must be a nonnegative integer")
+
     raw_sentinels = values.get("REDIS_SENTINELS", "").strip()
     master_name = values.get("REDIS_SENTINEL_MASTER", "").strip()
+    redis_host = values.get("REDIS_HOST", "")
     if not raw_sentinels and not master_name:
-        return None
+        if not _external_redis_host(redis_host):
+            raise ValueError("Crawl4AI requires a shared Redis target: configure Sentinel or an external REDIS_HOST")
+        try:
+            port = int(values.get("REDIS_PORT") or defaults["port"])
+        except ValueError as exc:
+            raise ValueError("REDIS_PORT must be a valid port") from exc
+        if not 1 <= port <= 65535:
+            raise ValueError("REDIS_PORT must be a valid port")
+        return redis_host, port, database
     if not raw_sentinels or not master_name:
         raise ValueError("REDIS_SENTINELS and REDIS_SENTINEL_MASTER must be set together")
-    endpoints = parse_sentinel_endpoints(raw_sentinels)
-    if len(set(endpoints)) < MIN_REDIS_SENTINELS:
-        raise ValueError(
-            "REDIS_SENTINELS must list at least three distinct host:port endpoints"
-        )
-    redis_host = values.get("REDIS_HOST", "").strip()
+    endpoints = frozenset(parse_sentinel_endpoints(raw_sentinels))
+    if len(endpoints) < MIN_REDIS_SENTINELS:
+        raise ValueError("REDIS_SENTINELS must list at least three distinct host:port endpoints")
+    if not all(_external_redis_host(host) for host, _ in endpoints):
+        raise ValueError("REDIS_SENTINELS must name external hosts for a shared Redis target")
     if redis_host and redis_host not in {"localhost", "127.0.0.1", "::1"}:
         raise ValueError("REDIS_HOST must not be set alongside REDIS_SENTINELS")
     password = values.get("REDIS_PASSWORD", "").strip()
     if not password or password in _MASKED_SECRET_VALUES:
         raise ValueError("REDIS_PASSWORD is missing or masked")
-    raw_db = values.get("REDIS_DB", "")
-    if raw_db != "":
-        if raw_db != raw_db.strip():
-            raise ValueError("REDIS_DB must be a nonnegative integer")
-        try:
-            db = int(raw_db)
-        except ValueError as exc:
-            raise ValueError("REDIS_DB must be a nonnegative integer") from exc
-        if db < 0:
-            raise ValueError("REDIS_DB must be a nonnegative integer")
-    return endpoints
+    return endpoints, master_name, database
 
 
 def placement_capacity(ready_nodes: int, placement: dict[str, Any]) -> float:
@@ -206,32 +184,46 @@ def _labels(revision: str) -> dict[str, str]:
     }
 
 
+_REDIS_KEYS = {
+    "REDIS_SENTINELS", "REDIS_SENTINEL_MASTER", "REDIS_HOST", "REDIS_PORT", "REDIS_DB",
+    "REDIS_USERNAME", "REDIS_PASSWORD", "REDIS_SENTINEL_USERNAME", "REDIS_SENTINEL_PASSWORD",
+}
+_PROTECTED_KEYS = _REDIS_KEYS | {"LLM_PROVIDER", "LLM_BASE_URL", "LLM_API_KEY"}
+_SAVED_REDIS_KEY = re.compile(r"[\s\ufeff]*(?:export[\s\ufeff]+)?(REDIS_[A-Z_]+)(?=[\s\ufeff=:]|$)")
+_SAVED_QUOTED_VALUE = re.compile(
+    r"""^[\s\ufeff]*(?:export[\s\ufeff]+)?[A-Za-z0-9_.-]+[\s\ufeff]*(?:=|:[\s\ufeff]+)[\s\ufeff]*"""
+    r"""(['"`])(?:\\\1|(?!\1).)*\1""", re.MULTILINE | re.DOTALL,
+)
+
+
 def _environment_values(environment: Any) -> dict[str, str]:
-    if isinstance(environment, str):
-        lines = environment.splitlines()
-    elif isinstance(environment, list) and all(
-        isinstance(line, str) for line in environment
-    ):
+    saved = isinstance(environment, str)
+    if saved:
+        text = environment.replace("\r\n", "\n").replace("\r", "\n")
+        # A Redis-looking line inside someone else's quoted value is not an assignment.
+        for quoted in _SAVED_QUOTED_VALUE.finditer(text):
+            if any((match := _SAVED_REDIS_KEY.match(line)) and match[1] in _REDIS_KEYS
+                   for line in quoted[0].split("\n")[1:]):
+                raise ValueError("saved Redis settings must be outside quoted values on a plain KEY=value line")
+        lines = text.split("\n")
+    elif isinstance(environment, list) and all(isinstance(line, str) for line in environment):
         lines = environment
     else:
         raise ValueError("Crawl4AI environment is not configured")
     values = {}
-    protected = {
-        "LLM_PROVIDER",
-        "LLM_BASE_URL",
-        "LLM_API_KEY",
-        "REDIS_SENTINELS",
-        "REDIS_SENTINEL_MASTER",
-        "REDIS_HOST",
-        "REDIS_PORT",
-        "REDIS_DB",
-        "REDIS_USERNAME",
-        "REDIS_PASSWORD",
-    }
     for line in lines:
         key, separator, value = line.partition("=")
+        if saved:
+            # Dokploy accepts export, whitespace and quoting. Refuse those spellings
+            # for protected Redis settings rather than interpreting them differently.
+            spelling = _SAVED_REDIS_KEY.match(line)
+            if spelling and spelling[1] in _REDIS_KEYS and (
+                key != spelling[1] or not separator or value != value.strip()
+                or value.startswith(("'", '"', "`")) or "#" in value or "\ufeff" in value
+            ):
+                raise ValueError(f"{spelling[1]} must use a plain KEY=value line in the saved environment")
         if separator:
-            if key in protected and key in values:
+            if key in _PROTECTED_KEYS and key in values:
                 raise ValueError(f"duplicate {key}")
             values[key] = value
     return values
@@ -339,11 +331,11 @@ def _drain_budget_ns(environment: Any) -> int:
     return max(int(value) for value in stop_waits) * 1_000_000_000 + math.ceil(drain * 1_000_000_000)
 
 
-def _policy(application: dict[str, Any]) -> None:
+def _policy(application: dict[str, Any]) -> RedisTarget:
     if application.get("sourceType") != "docker":
         raise ValueError("Crawl4AI must remain a stock Dokploy Docker-image app")
     _verify_llm_environment(application.get("env"))
-    _verify_redis_environment(application.get("env"))
+    target = redis_target(application.get("env") or "")
     if application.get("replicas") != REPLICAS:
         raise ValueError(f"Crawl4AI must keep {REPLICAS} replicas")
     if application.get("healthCheckSwarm") != HEALTHCHECK:
@@ -369,6 +361,7 @@ def _policy(application: dict[str, Any]) -> None:
     ):
         if application.get(field) != expected:
             raise ValueError(f"Crawl4AI {field} drifted")
+    return target
 
 
 def _running_spec(
@@ -387,7 +380,7 @@ def _running_spec(
     ):
         raise ValueError("running artifact or labels differ from Dokploy")
     _verify_llm_environment(container.get("Env"))
-    _verify_redis_environment(container.get("Env"))
+    redis_target(container.get("Env") or [])
     if container.get("Healthcheck") != HEALTHCHECK:
         raise ValueError("running healthcheck drifted")
     if task.get("Placement") not in placements:

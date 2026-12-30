@@ -810,6 +810,14 @@ docker run -d \
   crawl4ai:latest
 ```
 
+### Production rollouts
+
+The GitHub Actions deploy and six-hour recycle jobs share one queue on the Linux x64 runner pool. Neither job needs a local Docker daemon. Both use Dokploy to read Swarm and submit at most one deployment per GitHub run attempt, with the expected image and labels checked when Dokploy accepts the request and again when its worker starts. Recycle uses the running digest and revision without editing the application record. Both jobs require Sentinel or an explicitly configured external Redis host. Save Redis settings as plain `KEY=value` lines. Both jobs verify that the saved and running targets match the original running target. Dokploy does not guard environment edits at worker start, so a queued edit can still be applied and fail the final proof. The running Dokploy fork archives the **current Swarm image**, independently of pulling the candidate. Its archive host can inspect the registry manifest when a local pull fails, then publish the rollback manifest with Buildx. If Dokploy cannot read or archive the running image, it fails before updating Swarm.
+
+Each job checks the Dokploy queue as well as deployment rows. It waits for fleet maintenance before reading capacity, tasks, and routing, and repeats those checks if maintenance is held again before submission. This is not a lock: maintenance can start between the last check and the moment Swarm reports an update. The rollout samples public health throughout. Before final proof, even on a rerun of an already deployed digest, the job waits for running predecessors on Ready nodes to drain. It then verifies that both routes reach every running replica at the expected revision with API and Redis ready. A monitor request started during final proof may not reach a predecessor. The separately installed Swarm observer still samples its local overlay for diagnostics.
+
+For the one-time migration from the former dedicated runner, inspect in-flight runs of **both** workflows before pushing or dispatching the new revision. Let any running rollout finish. Reconcile any queued or pending old-revision deploy and recycle runs through the approved stale-job procedure, or wait for them to reach a terminal state. A workflow edit does not change jobs already queued; the old deploy can hold the build workflow's queue, and the old recycle does not hold the new shared rollout queue. Confirm no old mutating job can still start, then verify that the first new deploy is assigned to the shared runner pool.
+
 ### Production Configuration
 
 **`config.yml` Key Settings:**

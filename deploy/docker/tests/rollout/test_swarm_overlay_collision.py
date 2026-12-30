@@ -1,7 +1,6 @@
 import pytest
 
 import rollout_http
-import rollout_tasks
 import swarm_observer as observer
 from conftest import OVERLAY_TARGET, REVISION, health, overlay_answer
 from swarm_overlay_collision import count_overlay_ip_collisions
@@ -91,26 +90,26 @@ def test_unreachable_task_without_collision_keeps_collision_zero_and_census_ok(m
         )
     ]
     monkeypatch.setattr(
-        rollout_tasks.subprocess, "run", lambda cmd, **_kw: overlay_answer(cmd, network)
+        observer.subprocess, "run", lambda cmd, **_kw: overlay_answer(cmd, network)
     )
     monkeypatch.setattr(
-        rollout_tasks, "_service_spec", lambda _svc: {"Mode": {"Replicated": {"Replicas": 2}}}
+        observer, "_service_spec", lambda _svc: {"Mode": {"Replicated": {"Replicas": 2}}}
     )
-    monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
+    monkeypatch.setattr(observer, "_verify_ingress_host", lambda: 4321)
     monkeypatch.setattr(observer, "_verify_ingress_namespace", lambda _pid: None)
-    monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _svc: rows)
+    monkeypatch.setattr(observer, "_service_tasks", lambda _svc: rows)
     runtimes = {
         "task-0": {"container": "c0", "labels": {"otel.service.version": REVISION}, "addresses": {"10.0.3.10"}},
         "task-1": {"container": "c1", "labels": {"otel.service.version": REVISION}, "addresses": {"10.0.3.11"}},
     }
-    monkeypatch.setattr(rollout_tasks, "_task_runtime", lambda tid, _nid: runtimes[tid])
+    monkeypatch.setattr(observer, "_task_runtime", lambda tid, _nid: runtimes[tid])
 
-    def probe(url, *, network_namespace_pid):
+    def probe(url, network_namespace_pid):
         if "10.0.3.11" in url:
             raise rollout_http.CurlError("refused", 7)
         return health("c0", revision=REVISION)
 
-    monkeypatch.setattr(rollout_http, "_request_json", probe)
+    monkeypatch.setattr(observer, "_request_ingress_health", probe)
     monkeypatch.setattr(observer, "_public_coverage", lambda _direct, _dl: 1)
     monkeypatch.setattr(
         observer, "_fdb_comparison", lambda *_args: observer.NetworkDbFdbComparison.CONSISTENT

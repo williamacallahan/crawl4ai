@@ -9,10 +9,9 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
+from threading import Event
 from typing import Any
 
-import rollout_withdrawals as withdrawals
-import rollout_dokploy
 import rollout_http
 import rollout_policy
 import rollout_tasks
@@ -58,16 +57,14 @@ def assess_samples(samples: list[dict[str, Any]]) -> tuple[int, int]:
     return len(samples) - misses, misses
 
 
-def monitor() -> None:
+def monitor(armed: Event, stop: Event, revision: str | None) -> None:
     health_urls = rollout_policy.health_urls()
     evidence = Path(os.environ["ROLLOUT_MONITOR_PATH"])
-    armed = Path(os.environ["ROLLOUT_MONITOR_ARMED_PATH"])
-    stop = Path(os.environ["ROLLOUT_MONITOR_STOP_PATH"])
     evidence.parent.mkdir(parents=True, exist_ok=True)
     samples: list[dict[str, Any]] = []
     first_round = True
-    with evidence.open("a") as output:
-        while not stop.exists():
+    with evidence.open("w", encoding="utf-8") as output:
+        while not stop.is_set():
             for url in health_urls:
                 probe_id = str(uuid.uuid4())
                 started_at = time.time()
@@ -76,7 +73,7 @@ def monitor() -> None:
                 try:
                     health = rollout_http._request_json(f"{url}?rollout={probe_id}", probe=probe)
                     if (
-                        health.get("revision") == os.environ.get("GITHUB_SHA")
+                        health.get("revision") == revision
                         and not probe.get("correlation_verified")
                     ):
                         probe.setdefault("correlation_error", "candidate probe echo missing")
@@ -91,7 +88,7 @@ def monitor() -> None:
                     }
                 except rollout_http.HttpStatusError as error:
                     payload = error.payload if isinstance(error.payload, dict) else {}
-                    if payload.get("revision") == os.environ.get("GITHUB_SHA") and not probe.get("correlation_verified"):
+                    if payload.get("revision") == revision and not probe.get("correlation_verified"):
                         probe.setdefault("correlation_error", "candidate probe echo missing")
                     sample = {
                         "ok": False,
@@ -120,6 +117,7 @@ def monitor() -> None:
                 sample.update({
                     "url": url,
                     "started_at": started_at,
+                    "started_monotonic": started_monotonic,
                     "timestamp": time.time(),
                     "elapsed_ms": round((time.monotonic() - started_monotonic) * 1_000, 3),
                     **probe,
@@ -130,106 +128,42 @@ def monitor() -> None:
             if first_round:
                 if any(not row["ok"] for row in samples):
                     raise RuntimeError("public rollout baseline is not ready")
-                armed.touch()
+                armed.set()
                 first_round = False
-            time.sleep(0.5)
+            stop.wait(0.5)
     assess_samples(samples)
 
 
-def evidence() -> None:
+def evidence(proof: dict[str, Any]) -> None:
     health_urls = set(rollout_policy.health_urls())
-    rollout_policy.llm_base_url()
     rows = [
         json.loads(line)
-        for line in Path(os.environ["ROLLOUT_MONITOR_PATH"])
-        .read_text()
-        .splitlines()
-        if line
+        for line in Path(os.environ["ROLLOUT_MONITOR_PATH"]).read_text(encoding="utf-8").splitlines()
     ]
     if not rows:
-        raise RuntimeError("public rollout evidence contains a failure")
+        raise RuntimeError("public rollout evidence contains no samples")
     successes, misses = assess_samples(rows)
-    revision = os.environ["GITHUB_SHA"]
-    task_proof = json.loads(rollout_tasks._task_proof_path().read_text())
-    expected = set(task_proof.get("instances", []))
-    public_instances = task_proof.get("publicInstances") or {}
-    baseline_revision = task_proof.get("baselineRevision")
-    if (
-        task_proof.get("revision") != revision
-        or not isinstance(baseline_revision, str)
-        or not baseline_revision
-        or len(expected) != rollout_policy.REPLICAS
-    ):
-        raise RuntimeError("authoritative task proof does not match the candidate")
-    if set(public_instances) != health_urls or any(
-        set(public_instances.get(url, [])) != expected for url in health_urls
-    ):
-        raise RuntimeError("each public domain must observe every authoritative task")
-    base = os.environ["DOKPLOY_URL"]
-    api_key = os.environ["DOKPLOY_API_KEY"]
-    application_id = os.environ["APPLICATION_ID"]
-    application = rollout_dokploy._application(base, api_key, application_id)
-    rollout_policy._policy(application)
-    image = str(task_proof.get("image", ""))
-    placement = task_proof.get("placement")
-    if not rollout_dokploy._record_converged(application, image, revision, placement):
-        raise RuntimeError("candidate metadata changed before final evidence")
-    app_name = str(application["appName"])
-    rollout_policy._running_spec(
-        rollout_tasks._service_spec(app_name), image, rollout_policy._labels(revision), placements=(placement,)
-    )
-    rollout_tasks.verify_route(base, api_key, application_id, app_name)
-    eligibility = rollout_tasks._eligible_nodes()
-    recorded_task_proof = {
-        key: task_proof.get(key) for key in ("tasks", "nodes", "instances")
-    }
-    # The proof file's baselineRevision records whether this run was a no-op
-    # rerun (candidate already the baseline, so baselineRevision == revision)
-    # or a real start-first rollout (a different baseline). Only a real rollout
-    # owes the strict converged proof; a no-op re-proves the live SHA in place.
-    converged = task_proof.get("rolloutSubmitted", baseline_revision != revision)
-    if converged:
-        journal = task_proof.get("withdrawals")
-        if not isinstance(journal, dict):
-            raise RuntimeError("real rollout has no exact withdrawal journal")
-        current_census = withdrawals.census(app_name)
-        withdrawals.validate(journal, app_name, task_proof.get("baselineTasks"), current_census)
-        if (
-            sorted(task["task"][:12] for task in current_census) != sorted(task_proof["tasks"])
-            or sorted(task["container"][:12] for task in current_census) != sorted(task_proof["instances"])
-            or set(withdrawals.ready_nodes()) != set(journal["nodes"])
-        ):
-            raise RuntimeError("saved withdrawal journal differs from the candidate census")
-    if rollout_tasks._verify_tasks(
-        app_name, image, revision, eligibility, converged, placement
-    ) != recorded_task_proof:
-        raise RuntimeError("Crawl4AI task census changed before final evidence")
-    current_public_instances = rollout_tasks._verify_public(revision, sorted(expected))
-    rollout_tasks.verify_route(base, api_key, application_id, app_name)
-    if rollout_tasks._verify_tasks(
-        app_name, image, revision, eligibility, converged, placement
-    ) != recorded_task_proof:
-        raise RuntimeError("Crawl4AI task census changed during final evidence")
+    revision, baseline = proof["revision"], proof["baselineRevision"]
+    expected = set(proof["instances"])
+    predecessors = set(proof["baselineInstances"])
     observed_urls = set()
     for row in rows:
         observed_revision = row.get("revision")
-        if observed_revision not in {baseline_revision, revision}:
+        instance = row.get("instance")
+        if observed_revision not in {baseline, revision}:
             raise RuntimeError("public rollout evidence contains a foreign revision")
-        if observed_revision != revision:
+        if observed_revision == baseline and instance in predecessors and (baseline != revision or instance not in expected):
+            # A recycle serves the same revision from both task generations.
+            if row["started_monotonic"] >= proof["finalProofStarted"]:
+                raise RuntimeError("public rollout monitor reached a predecessor after final proof started")
             continue
-        if row.get("instance") not in expected:
-            raise RuntimeError("public rollout evidence contains an unknown candidate instance")
-        if row.get("ok"):
+        if proof["deploymentId"] is None and observed_revision == revision and row["started_monotonic"] < proof["finalProofStarted"]:
+            # A rerun submits nothing; until the last predecessor drained, ingress could still reach it.
+            continue
+        if observed_revision != revision or instance not in expected:
+            raise RuntimeError("public rollout evidence contains an unknown task instance")
+        if row.get("ok") and row.get("correlation_verified"):
             observed_urls.add(row.get("url"))
     if not health_urls <= observed_urls:
-        raise RuntimeError("each public domain must observe the candidate revision")
-    print(
-        json.dumps(
-            {
-                "publicSuccesses": successes,
-                "publicFailures": misses,
-                "publicInstances": current_public_instances,
-            },
-            separators=(",", ":"),
-        )
-    )
+        raise RuntimeError("each public domain must observe the candidate revision in the rollout monitor")
+    print(json.dumps({"publicSuccesses": successes, "publicFailures": misses, **proof}), flush=True)

@@ -1,494 +1,353 @@
 import copy
 import json
+from types import SimpleNamespace
 
 import pytest
 
-import rollout_policy
-import rollout_http
-import rollout_tasks
 import rollout_dokploy
+import rollout_http
+import rollout_policy
+import rollout_tasks
 import verify_rollout as rollout
-from conftest import BASELINE, CANDIDATE, ELIGIBLE_NODES, INSTANCES, REDIS_NODE, REVISION, _deploy_env, application, health, service_spec, task_proof
+from conftest import BASELINE, CANDIDATE, ELIGIBLE_NODES, REVISION, _deploy_env, application
+from fake_dokploy import NEW_DEPLOYMENT, Dokploy
 
 
-PRIOR_UPDATE_STARTED = "2026-10-21T10:00:00.123456789Z"
-CURRENT_UPDATE_STARTED = "2026-10-21T10:00:01.123456789Z"
-
-
-@pytest.mark.parametrize("placement", rollout_policy.PLACEMENTS)
-def test_deploy_uses_only_stock_update_and_deploy(monkeypatch, tmp_path, capsys, placement):
-    state = application(placement=placement)
-    posts = []
-    events = []
-    deployments = [{"deploymentId": "old", "status": "done"}]
-
-    def post(url, _key, payload):
-        posts.append((url, payload))
-        events.append(url.rsplit("/", 1)[-1])
-        if url.endswith("application.update"):
-            state["dockerImage"] = payload["dockerImage"]
-            state["labelsSwarm"] = payload["labelsSwarm"]
-            state["placementSwarm"] = payload["placementSwarm"]
-
+@pytest.fixture
+def provider(monkeypatch, tmp_path):
     _deploy_env(monkeypatch)
-    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
     monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(tmp_path / "monitor.jsonl"))
-    monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: copy.deepcopy(state))
-    monkeypatch.setattr(
-        rollout_dokploy,
-        "_deployments",
-        lambda *_args: copy.deepcopy(deployments),
-    )
-    monkeypatch.setattr(rollout_http, "_post_json", post)
-    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", CURRENT_UPDATE_STARTED if state["dockerImage"] == CANDIDATE else PRIOR_UPDATE_STARTED))
-    monkeypatch.setattr(rollout_tasks, "_update_snapshot", lambda _name: ("completed", CURRENT_UPDATE_STARTED, "new"))
-    monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
-    monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec(state["dockerImage"], state["labelsSwarm"]["otel.service.version"], placement))
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: events.append("verify_redis"))
-    monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
-    monkeypatch.setattr(
-        rollout_dokploy,
-        "_wait_deployment",
-        lambda *_args: {"deploymentId": "new", "status": "done"},
-    )
-    monkeypatch.setattr(
-        rollout_tasks,
-        "_verify_tasks",
-        lambda *_args: task_proof(),
-    )
-    monkeypatch.setattr(
-        rollout_tasks,
-        "_verify_public",
-        lambda _revision, instances: {url: instances for url in rollout_policy.health_urls()},
-    )
-    monkeypatch.setattr(
-        rollout_http,
-        "_request_json",
-        lambda url, *_args: health(revision="baseline" if "baseline=" in url else REVISION),
-    )
-    rollout.deploy()
-    receipt = json.loads(capsys.readouterr().out)
-    assert receipt["publicInstances"] == {
-        url: INSTANCES for url in rollout_policy.health_urls()
-    }
-    # The Redis proof must precede the first write, not merely happen.
-    assert events == ["verify_redis", "application.update", "application.deploy"]
-    assert [url.rsplit("/", 1)[-1] for url, _ in posts] == [
-        "application.update",
-        "application.deploy",
-    ]
-    assert "idempotencyKey" not in posts[1][1]
-    assert posts[0][1]["placementSwarm"] == placement
-    assert "expectedDockerImage" not in posts[0][1]
-    proof = json.loads(rollout_tasks._task_proof_path().read_text())
-    assert proof["instances"] == INSTANCES
-    assert set(proof["publicInstances"]) == set(rollout_policy.health_urls())
-    assert proof["placement"] == placement
+    dokploy = Dokploy()
+    monkeypatch.setattr(rollout_http, "_request_json", dokploy.get)
+    monkeypatch.setattr(rollout_http, "_post_json", dokploy.post)
+    clock = SimpleNamespace(monotonic=lambda: dokploy.clock, sleep=dokploy.sleep)
+    clock.time = clock.monotonic
+    monkeypatch.setattr(rollout, "time", clock)
+    monkeypatch.setattr(rollout_dokploy, "time", clock)
+    monkeypatch.setattr(rollout_tasks, "time", clock)
+    monkeypatch.setattr(rollout.rollout_evidence, "time", clock)
+    monkeypatch.setenv("ROLLOUT_JOB_STARTED_AT", "0")
+    return dokploy
 
-    state = application(placement=placement)
-    posts.clear()
-    events.clear()
-    deployments[:] = [{"deploymentId": "running", "status": "running"}]
-    with pytest.raises(RuntimeError, match="nonterminal Dokploy deployment"):
-        rollout.deploy()
-    assert not posts
 
-    state = application(placement=placement)
-    posts.clear()
-    events.clear()
-    deployments[:] = [{"deploymentId": "old", "status": "done"}]
-    # One slot is rescheduled onto another node between the census reads.
-    rescheduled = task_proof(sorted(ELIGIBLE_NODES)[1:rollout_policy.REPLICAS + 1])
-    rescheduled["tasks"][-1] = "replacement"
-    rescheduled["instances"][-1] = "replacement-instance"
-    proofs = iter([
-        task_proof(tag="old"),
-        task_proof(tag="old"),
-        task_proof(),
-        rescheduled,
+@pytest.mark.parametrize("recycle", [False, True])
+def test_command_monitors_past_startup_deadline(provider, capsys, recycle):
+    provider.outcome = "slow"
+    rollout._run(recycle=recycle)
+    proof = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert proof["deploymentId"] == NEW_DEPLOYMENT
+    assert provider.clock == 90
+    assert set(proof["instances"]).isdisjoint(proof["baselineInstances"])
+
+
+@pytest.mark.parametrize("recycle", [False, True])
+def test_command_refuses_a_mutation_when_the_job_is_already_old(provider, recycle):
+    provider.clock = 600
+    with pytest.raises(TimeoutError, match="budget expired before submission"):
+        rollout._run(recycle=recycle)
+    assert not provider.posts
+
+
+def test_next_runner_does_not_replace_an_accepted_job_without_a_deployment_row(provider):
+    provider.queue = [{"id": "queued-first", "state": "waiting", "data": {"applicationId": "app"}}]
+    with pytest.raises(RuntimeError, match="cannot recycle"):
+        provider.deploy(recycle=True)
+    assert not provider.posts
+
+    def finish_first_job():
+        assert not provider.posts
+        provider.queue.clear()
+        provider.app = application(CANDIDATE, REVISION)
+        provider.spec = provider._service(CANDIDATE, REVISION, "first", "first-start", 2)
+        provider.rows.insert(0, {"deploymentId": "first", "status": "done"})
+
+    provider.after_sleep = finish_first_job
+    assert provider.deploy()["deploymentId"] is None
+    assert not provider.posts
+
+
+def test_record_edit_during_baseline_proof_aborts_before_healing_or_writing(provider):
+    provider.app.update(dockerImage=CANDIDATE)
+    placement = {**rollout_policy.PLACEMENT, "MaxReplicas": 1}
+    provider.during_baseline = lambda: provider.app.update(placementSwarm=placement)
+    with pytest.raises(RuntimeError, match="metadata changed"):
+        provider.deploy()
+    assert not provider.posts
+    assert provider.app["placementSwarm"] == placement
+
+
+@pytest.mark.parametrize("stranded", [False, True])
+def test_provider_compare_and_set_preserves_release_changed_at_write_boundary(provider, stranded):
+    if stranded:
+        provider.app["dockerImage"] = CANDIDATE
+    operator_labels = rollout_policy._labels("operator")
+    provider.before_update = lambda: provider.app.update(labelsSwarm=operator_labels)
+    with pytest.raises(rollout_http.CurlError, match="metadata no longer matches"):
+        provider.deploy()
+    assert provider.app["labelsSwarm"] == operator_labels
+    assert all(operation != "application.deploy" for operation, _ in provider.posts)
+
+
+def test_queue_is_rechecked_after_staging_the_candidate(provider):
+    job = {"id": "another-job", "state": "active", "data": {"applicationId": "app"}}
+    provider.before_update = lambda: provider.queue.append(job)
+    with pytest.raises(TimeoutError, match="prior Crawl4AI deployment"):
+        provider.deploy()
+    assert [operation for operation, _ in provider.posts] == ["application.update"]
+
+
+@pytest.mark.parametrize("staged", ["REDIS_DB=2", ""])
+def test_recycle_does_not_apply_staged_redis_database_or_remove_sentinel(provider, staged):
+    sentinel = (
+        "REDIS_SENTINELS=sentinel-a:26379,sentinel-b:26379,sentinel-c:26379\n"
+        "REDIS_SENTINEL_MASTER=crawler\nREDIS_PASSWORD=secret\n"
+    )
+    running_env = provider.spec["Spec"]["TaskTemplate"]["ContainerSpec"]["Env"]
+    running_env.pop()
+    running_env.extend((sentinel + "REDIS_DB=1").splitlines())
+    if staged:
+        provider.app["env"] = provider.app["env"].rsplit("\n", 1)[0] + "\n" + sentinel + staged
+    with pytest.raises(RuntimeError, match="Redis target differs"):
+        provider.deploy(recycle=True)
+    assert not provider.posts
+
+
+@pytest.mark.parametrize("drains", [False, True])
+@pytest.mark.parametrize("rerun", [False, True])
+def test_final_census_waits_for_a_running_predecessor(provider, drains, rerun):
+    if rerun:
+        provider.app = application(CANDIDATE, REVISION)
+        provider.spec = provider._service(CANDIDATE, REVISION, "old", "old-start", 2)
+        provider.predecessor = {"ID": "previous-task", "ServiceID": "service-id",
+                                "Status": {"State": "running"}}
+    provider.predecessor_until = 10 if drains else 1000
+    if drains:
+        proof = provider.deploy()
+        assert (proof["deploymentId"] is None) == rerun
+        assert proof["finalProofStarted"] == provider.clock == 10
+    else:
+        with pytest.raises(TimeoutError, match="predecessor tasks did not drain"):
+            provider.deploy()
+        assert not rollout_tasks._task_proof_path().exists()
+    if rerun:
+        assert not provider.posts
+
+
+def test_a_refused_submission_fails_at_once_instead_of_waiting_for_a_row(provider):
+    provider.refused = True
+    with pytest.raises(RuntimeError, match="changed before submission"):
+        provider.deploy()
+    assert provider.clock == 0
+    assert [operation for operation, _ in provider.posts] == ["application.update", "application.deploy"]
+
+
+@pytest.mark.parametrize("recycle", [False, True])
+def test_worker_refuses_an_intervening_image_edit(provider, recycle):
+    provider.before_worker = lambda: provider.app.update(dockerImage=BASELINE if not recycle else CANDIDATE)
+    with pytest.raises(rollout.RolloutStateError, match="ended in error"):
+        provider.deploy(recycle=recycle)
+    assert provider.spec["UpdateStatus"]["StartedAt"] == "old-start"
+    assert not rollout_tasks._task_proof_path().exists()
+
+
+@pytest.mark.parametrize("host", ["", "REDIS_HOST=localhost\n"])
+def test_deploy_refuses_to_lose_shared_redis_when_sentinel_settings_are_removed(provider, host):
+    provider.app["env"] = provider.app["env"].rsplit("\n", 1)[0] + "\n" + host + "REDIS_PASSWORD=fixture"
+    running_env = provider.spec["Spec"]["TaskTemplate"]["ContainerSpec"]["Env"]
+    running_env.pop()
+    running_env.extend([
+        "REDIS_SENTINELS=sentinel-a:26379,sentinel-b:26379,sentinel-c:26379",
+        "REDIS_SENTINEL_MASTER=crawler", "REDIS_PASSWORD=fixture",
     ])
-    monkeypatch.setattr(rollout_tasks, "_verify_tasks", lambda *_args: next(proofs))
-    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", CURRENT_UPDATE_STARTED if state["dockerImage"] == CANDIDATE else PRIOR_UPDATE_STARTED))
-    with pytest.raises(RuntimeError, match="task census changed"):
-        rollout.deploy()
+    with pytest.raises(ValueError, match="shared Redis target"):
+        provider.deploy()
+    assert not provider.posts
 
 
-def test_deploy_proves_an_already_deployed_candidate_without_resubmitting(
-    monkeypatch, tmp_path, capsys
-):
-    # Dokploy makes no spec change for an image the record already carries, so
-    # it opens no deployment row: a rerun that resubmits waits out the whole
-    # admission timeout on a row that never appears.
-    candidate = "registry.example/crawl4ai@sha256:candidate"
-    state = application(image=candidate, revision=REVISION)
-    _deploy_env(monkeypatch)
-    monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(tmp_path / "monitor.jsonl"))
-    monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: copy.deepcopy(state))
-    monkeypatch.setattr(
-        rollout_dokploy, "_deployments", lambda *_args: [{"deploymentId": "old", "status": "done"}]
-    )
-    monkeypatch.setattr(rollout_http, "_post_json", lambda *_args: pytest.fail("no write may happen"))
-    monkeypatch.setattr(
-        rollout_dokploy, "_wait_deployment", lambda *_args: pytest.fail("no deployment may be submitted")
-    )
-    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", PRIOR_UPDATE_STARTED))
-    monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
-    monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec(candidate, REVISION))
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
-    monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
-    monkeypatch.setattr(
-        rollout_tasks,
-        "_verify_tasks",
-        lambda *_args: task_proof(),
-    )
-    monkeypatch.setattr(
-        rollout_tasks,
-        "_verify_public",
-        lambda _revision, instances: {url: instances for url in rollout_policy.health_urls()},
-    )
-    monkeypatch.setattr(rollout_http, "_request_json", lambda *_args: health(revision=REVISION))
-
-    rollout.deploy()
-
-    receipt = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert receipt["deploymentId"] is None
-    assert receipt["image"] == candidate
-    assert receipt["revision"] == REVISION
-    assert receipt["publicInstances"] == {
-        url: INSTANCES for url in rollout_policy.health_urls()
-    }
+@pytest.mark.parametrize("recycle", [False, True])
+def test_final_proof_rejects_redis_db_changed_by_the_queued_worker(provider, recycle):
+    provider.app["env"] += "\nREDIS_DB=1"
+    provider.spec["Spec"]["TaskTemplate"]["ContainerSpec"]["Env"].append("REDIS_DB=1")
+    provider.before_worker = lambda: provider.app.update(env=provider.app["env"].replace("REDIS_DB=1", "REDIS_DB=2"))
+    with pytest.raises(RuntimeError, match="Redis target differs"):
+        provider.deploy(recycle=recycle)
+    assert "REDIS_DB=2" in provider.spec["Spec"]["TaskTemplate"]["ContainerSpec"]["Env"]
+    assert not rollout_tasks._task_proof_path().exists()
 
 
-@pytest.mark.parametrize("down_node", ["node-3", "node-2"])
-def test_deploy_proves_an_already_deployed_candidate_with_a_non_redis_spare_down(
-    monkeypatch, tmp_path, capsys, down_node
-):
-    # A rerun of a revision that is already live performs no start-first
-    # rollout: it submits no update, starts no replacement, and retires no
-    # predecessor, so it needs no spare overlap slot. With a one-per-node cap,
-    # exactly REPLICAS Ready eligible nodes, and the down node a non-Redis
-    # spare (so the Redis node still passes), the no-op rerun must prove it
-    # in place rather than abort under the start-first spare gate. Regression
-    # for the no-op rerun path added in f43ef89, whose spare gate ran above
-    # the branch.
-    candidate = "registry.example/crawl4ai@sha256:candidate"
-    placement = rollout_policy._CAPPED_PLACEMENT
-    state = application(image=candidate, revision=REVISION, placement=placement)
-    ready = frozenset(sorted(ELIGIBLE_NODES - {down_node})[:rollout_policy.REPLICAS])
-    _deploy_env(monkeypatch)
-    monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(tmp_path / "monitor.jsonl"))
-    monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: copy.deepcopy(state))
-    monkeypatch.setattr(
-        rollout_dokploy, "_deployments", lambda *_args: [{"deploymentId": "old", "status": "done"}]
-    )
-    monkeypatch.setattr(rollout_http, "_post_json", lambda *_args: pytest.fail("no write may happen"))
-    monkeypatch.setattr(
-        rollout_dokploy, "_wait_deployment", lambda *_args: pytest.fail("no deployment may be submitted")
-    )
-    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", PRIOR_UPDATE_STARTED))
-    monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ready))
-    monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec(candidate, REVISION, placement))
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
-    monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
-    monkeypatch.setattr(
-        rollout_tasks,
-        "_verify_tasks",
-        lambda *_args: task_proof(ready),
-    )
-    monkeypatch.setattr(
-        rollout_tasks,
-        "_verify_public",
-        lambda _revision, instances: {url: instances for url in rollout_policy.health_urls()},
-    )
-    monkeypatch.setattr(rollout_http, "_request_json", lambda *_args: health(revision=REVISION))
-
-    rollout.deploy()
-
-    assert len(ready) == rollout_policy.REPLICAS
-    assert down_node not in ready and REDIS_NODE in ready
-    assert rollout_policy.placement_capacity(len(ready), placement) < (
-        rollout_policy.REPLICAS + rollout_policy.PARALLELISM
-    )
-    receipt = json.loads(capsys.readouterr().out.splitlines()[-1])
-    assert receipt["deploymentId"] is None
-    assert receipt["image"] == candidate
-    assert receipt["revision"] == REVISION
-    assert receipt["publicInstances"] == {
-        url: INSTANCES for url in rollout_policy.health_urls()
-    }
-
-
-def test_deploy_real_rollout_passes_strict_converged_to_the_candidate_proof(
-    monkeypatch, tmp_path
-):
-    # A real start-first rollout performs the withdrawals the converged proof
-    # exists to check, so its candidate proof must stay strict
-    # (converged=True) while only the baseline proof stays lenient.
-    calls = []
-
-    def spy(_app, image, _revision, _ready, converged=True, placement=rollout_policy.PLACEMENT):
-        calls.append((image, converged))
-        return task_proof()
-
-    state = application()  # baseline running; candidate not yet deployed
-    _deploy_env(monkeypatch)
-    monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(tmp_path / "monitor.jsonl"))
-    monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: copy.deepcopy(state))
-    monkeypatch.setattr(
-        rollout_dokploy, "_deployments", lambda *_args: [{"deploymentId": "old", "status": "done"}]
-    )
-
-    def post(url, _key, payload):
-        if url.endswith("application.update"):
-            state["dockerImage"] = payload["dockerImage"]
-            state["labelsSwarm"] = payload["labelsSwarm"]
-            state["placementSwarm"] = payload["placementSwarm"]
-
-    monkeypatch.setattr(rollout_http, "_post_json", post)
-    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", CURRENT_UPDATE_STARTED if state["dockerImage"] == CANDIDATE else PRIOR_UPDATE_STARTED))
-    monkeypatch.setattr(rollout_tasks, "_update_snapshot", lambda _name: ("completed", CURRENT_UPDATE_STARTED, "new"))
-    monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
-    monkeypatch.setattr(
-        rollout_tasks, "_service_spec",
-        lambda _name: service_spec(state["dockerImage"], state["labelsSwarm"]["otel.service.version"]),
-    )
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
-    monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
-    monkeypatch.setattr(rollout_dokploy, "_wait_deployment", lambda *_args: {"deploymentId": "new", "status": "done"})
-    monkeypatch.setattr(rollout_tasks, "_verify_tasks", spy)
-    monkeypatch.setattr(
-        rollout_tasks,
-        "_verify_public",
-        lambda _revision, instances: {url: instances for url in rollout_policy.health_urls()},
-    )
-    monkeypatch.setattr(
-        rollout_http, "_request_json",
-        lambda url, *_args: health(revision="baseline" if "baseline=" in url else REVISION),
-    )
-
-    rollout.deploy()
-
-    # The baseline proof (image == BASELINE) stays lenient; every candidate
-    # proof (image == CANDIDATE) the rollout takes for itself stays strict.
-    assert calls[0] == (BASELINE, False), calls
-    assert all(converged is (image == CANDIDATE) for image, converged in calls), calls
-
-
-@pytest.mark.parametrize("fail_on", [1, 2])
-def test_deploy_does_not_compensate_for_ambiguous_write(monkeypatch, tmp_path, fail_on):
-    monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(tmp_path / "monitor.jsonl"))
-    monkeypatch.setenv("DOKPLOY_URL", "https://dokploy")
-    monkeypatch.setenv("DOKPLOY_API_KEY", "key")
-    monkeypatch.setenv("APPLICATION_ID", "app")
-    monkeypatch.setenv("IMAGE", "registry.example/crawl4ai")
-    monkeypatch.setenv("IMAGE_DIGEST", "sha256:candidate")
-    monkeypatch.setenv("GITHUB_SHA", REVISION)
-    monkeypatch.setenv("GITHUB_RUN_ID", "1")
-    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "1")
-    state = application()
-    monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: copy.deepcopy(state))
-    monkeypatch.setattr(rollout_dokploy, "_deployments", lambda *_args: [])
-    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", PRIOR_UPDATE_STARTED))
-    monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
-    monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec())
-    monkeypatch.setattr(rollout_dokploy, "_ensure_rollback_source", lambda _image: None)
-    monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
-    monkeypatch.setattr(rollout_tasks, "_verify_tasks", lambda *_args: {})
-    monkeypatch.setattr(
-        rollout_http,
-        "_request_json",
-        lambda _url, *_args: health(revision="baseline"),
-    )
-    calls = []
-
-    def fail(url, _key, payload):
-        calls.append(url)
-        if url.endswith("application.update"):
-            state["dockerImage"] = payload["dockerImage"]
-            state["labelsSwarm"] = payload["labelsSwarm"]
-            state["placementSwarm"] = payload["placementSwarm"]
-        if len(calls) == fail_on:
-            raise RuntimeError("HTTP request failed; state is ambiguous")
-
-    monkeypatch.setattr(rollout_http, "_post_json", fail)
-    with pytest.raises(RuntimeError, match="ambiguous"):
-        rollout.deploy()
-    assert len(calls) == fail_on
-
-
-def _deploy_until_capacity_gate(monkeypatch, capsys, placement, ready_count):
-    """Run deploy() with ready_count Ready nodes; return the gate failure or None if it passed."""
-    _deploy_env(monkeypatch)
-    ready = frozenset(sorted(ELIGIBLE_NODES)[:ready_count])
-    monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: application(placement=placement))
-    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", PRIOR_UPDATE_STARTED))
-    monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec(placement=placement))
-    monkeypatch.setattr(rollout_http, "_post_json", lambda *_args: pytest.fail("no write may happen"))
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
-    monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
-    monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ready))
-    monkeypatch.setattr(
-        rollout_tasks, "_verify_tasks",
-        lambda *_args: (_ for _ in ()).throw(SystemExit("capacity gate passed")),
-    )
-    monkeypatch.setattr(rollout.sys, "argv", ["verify_rollout.py", "deploy"])
-    try:
-        rollout.main()
-    except SystemExit as passed:
-        assert str(passed) == "capacity gate passed"
-        return None
-    except RuntimeError as failure:
-        # The message names nodes, so the public line carries only its class.
-        assert capsys.readouterr().err == (
-            "rollout failure: command=deploy check=_deploy error=RuntimeError\n"
-        )
-        return str(failure)
-    pytest.fail("deploy() must stop at the capacity gate or the baseline proof")
-
-
-@pytest.mark.parametrize("placement", rollout_policy.PLACEMENTS)
-@pytest.mark.parametrize("ready_count", range(len(ELIGIBLE_NODES) + 1))
-def test_deploy_capacity_follows_placement(monkeypatch, capsys, placement, ready_count):
-    failure = _deploy_until_capacity_gate(monkeypatch, capsys, placement, ready_count)
-    capacity = rollout_policy.placement_capacity(ready_count, placement)
-    if capacity < rollout_policy.REPLICAS:
-        assert failure.startswith("not enough Ready eligible nodes to place every replica")
-    elif capacity < rollout_policy.REPLICAS + rollout_policy.PARALLELISM:
-        assert failure.startswith("start-first needs a spare eligible node")
-    else:
-        assert failure is None
-
-
-def _spread_capped(max_replicas):
-    return next(
-        placement for placement in rollout_policy.PLACEMENTS
-        if placement.get("MaxReplicas") == max_replicas and placement.get("Preferences")
-    )
-
-
-# Six replicas in start-first batches of two need eight placement slots.
-@pytest.mark.parametrize(("max_replicas", "ready_count", "expected"), [
-    (3, 3, None),
-    (2, 3, "start-first needs a spare eligible node"),
-    (2, 4, None),
-    (3, 1, "not enough Ready eligible nodes to place every replica"),
-    (1, 5, "not enough Ready eligible nodes to place every replica"),
-    (1, 7, "start-first needs a spare eligible node"),
-    (1, 8, None),
+@pytest.mark.parametrize("saved", [
+    "REDIS_DB=1\nREDIS_DB = 2", "REDIS_DB=1\nexport REDIS_DB=2", "REDIS_DB=1\nREDIS_DB: 2",
+    'REDIS_DB="1"', 'UNRELATED="line one\nREDIS_DB=1\nline three"',
 ])
-def test_deploy_capped_capacity_counts_slots_per_node(
-    monkeypatch, capsys, max_replicas, ready_count, expected
-):
-    failure = _deploy_until_capacity_gate(
-        monkeypatch, capsys, _spread_capped(max_replicas), ready_count
-    )
-    if expected is None:
-        assert failure is None
+def test_recycle_rejects_nonplain_saved_redis_assignment_before_submission(provider, saved):
+    provider.app["env"] += "\n" + saved
+    provider.spec["Spec"]["TaskTemplate"]["ContainerSpec"]["Env"].append("REDIS_DB=1")
+    with pytest.raises(ValueError, match="plain KEY=value"):
+        provider.deploy(recycle=True)
+    assert not provider.posts
+
+
+def test_deploy_writes_candidate_and_proves_all_new_replicas(provider):
+    proof = provider.deploy()
+    assert [path for path, _ in provider.posts] == ["application.update", "application.deploy"]
+    assert provider.app["dockerImage"] == proof["image"] == CANDIDATE
+    assert proof["deploymentId"] == NEW_DEPLOYMENT
+    assert proof["revision"] == REVISION
+    assert set(proof["baselineInstances"]).isdisjoint(proof["instances"])
+    assert {url: sorted(instances) for url, instances in proof["publicInstances"].items()} == {
+        url: proof["instances"] for url in rollout_policy.health_urls()
+    }
+    assert json.loads(rollout_tasks._task_proof_path().read_text()) == proof
+
+
+def test_recycle_uses_running_revision_and_never_edits_record(provider, monkeypatch):
+    monkeypatch.delenv("IMAGE")
+    monkeypatch.delenv("IMAGE_DIGEST")
+    app_before = copy.deepcopy(provider.app)
+    proof = provider.deploy(recycle=True)
+    assert provider.app == app_before
+    assert [path for path, _ in provider.posts] == ["application.deploy"]
+    assert (proof["image"], proof["revision"], proof["deploymentId"]) == (BASELINE, "baseline", NEW_DEPLOYMENT)
+    assert set(proof["baselineInstances"]).isdisjoint(proof["instances"])
+
+
+def test_noop_deploy_proves_already_running_candidate_at_the_cli(provider, capsys):
+    provider.app = application(CANDIDATE, REVISION)
+    provider.spec = provider._service(CANDIDATE, REVISION, "old", "old-start", 1)
+    rollout._run(recycle=False)
+    proof = json.loads(capsys.readouterr().out)
+    assert proof["publicFailures"] == 0
+    assert len(proof["instances"]) == rollout_policy.REPLICAS
+    assert proof["deploymentId"] is None
+    assert not provider.posts
+
+
+def test_deploy_heals_stranded_metadata_but_recycle_refuses_it(provider):
+    provider.app.update(dockerImage=CANDIDATE, labelsSwarm=rollout_policy._labels(REVISION))
+    with pytest.raises(RuntimeError, match="application record differs"):
+        provider.deploy(recycle=True)
+    assert not provider.posts
+    provider.deploy()
+    assert [payload.get("dockerImage") for _, payload in provider.posts] == [BASELINE, CANDIDATE, None]
+
+
+def test_deploy_does_not_compensate_for_an_uncertain_record_write(provider):
+    provider.update_error = True
+    with pytest.raises(rollout_http.CurlError, match="uncertain update"):
+        provider.deploy()
+    assert [path for path, _ in provider.posts] == ["application.update"]
+
+
+@pytest.mark.parametrize("outcome", ["completed", "no-row"])
+def test_uncertain_deploy_reply_is_reconciled_without_replaying(provider, outcome):
+    provider.lost_response = True
+    provider.outcome = outcome
+    if outcome == "completed":
+        assert provider.deploy()["deploymentId"] == NEW_DEPLOYMENT
     else:
-        assert failure.startswith(expected)
+        with pytest.raises(TimeoutError, match="not admitted"):
+            provider.deploy()
+    assert [path for path, _ in provider.posts] == ["application.update", "application.deploy"]
 
 
-@pytest.mark.parametrize("placement", [rollout_policy.PLACEMENT, rollout_policy._SPREAD_PLACEMENT])
-def test_deploy_uncapped_placement_still_needs_three_ready_nodes(monkeypatch, capsys, placement):
-    # Without a per-node cap Swarm could stack every replica on one node.
-    assert _deploy_until_capacity_gate(monkeypatch, capsys, placement, 2).startswith(
-        "not enough Ready eligible nodes to place every replica"
-    )
-    assert _deploy_until_capacity_gate(monkeypatch, capsys, placement, 3) is None
+@pytest.mark.parametrize("outcome", ["paused", "rollback_paused", "rollback_completed", "stale", "foreign", "changed-start"])
+def test_recycle_rejects_bad_or_unattributed_swarm_terminal_state(provider, outcome):
+    provider.outcome = outcome
+    expected = {
+        "paused": (rollout.RolloutStateError, "paused"),
+        "rollback_paused": (rollout.RolloutStateError, "rollback_paused"),
+        "rollback_completed": (rollout.RolloutStateError, "rollback_completed"),
+        "stale": (TimeoutError, "did not reach completed"),
+        "foreign": (RuntimeError, "did not match"),
+        "changed-start": (RuntimeError, "did not match"),
+    }[outcome]
+    with pytest.raises(expected[0], match=expected[1]):
+        provider.deploy(recycle=True)
+    assert not rollout_tasks._task_proof_path().exists()
+    assert [path for path, _ in provider.posts] == ["application.deploy"]
 
 
-def test_main_keeps_the_original_failure_when_its_summary_fails(monkeypatch, capsys):
-    _deploy_env(monkeypatch)
-
-    def application_failure(*_args):
-        raise ValueError("application lookup failed")
-
-    monkeypatch.setattr(rollout_dokploy, "_application", application_failure)
-    monkeypatch.setattr(
-        rollout, "_public_failure", lambda *_args: (_ for _ in ()).throw(OSError("unreadable"))
-    )
-    monkeypatch.setattr(rollout.sys, "argv", ["verify_rollout.py", "deploy"])
-    with pytest.raises(ValueError, match="application lookup failed"):
-        rollout.main()
-    assert capsys.readouterr().err == "rollout failure: command=deploy error=ValueError\n"
+@pytest.mark.parametrize("recycle", [False, True])
+def test_held_maintenance_config_times_out_without_writing(provider, recycle):
+    provider.active_config = True
+    with pytest.raises(TimeoutError, match="maintenance did not release"):
+        provider.deploy(recycle=recycle)
+    assert provider.clock == 30
+    assert not provider.posts
 
 
-def test_deploy_rejects_a_reintroduced_cap_once_the_record_converged(monkeypatch):
-    # Record already migrated to the capless shape; a capped LIVE spec is
-    # drift, not transition residue.
-    _deploy_env(monkeypatch)
-    spec = service_spec()
-    spec["TaskTemplate"]["Placement"] = copy.deepcopy(rollout_policy._CAPPED_PLACEMENT)
-    monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: application())
-    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", PRIOR_UPDATE_STARTED))
-    monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: spec)
-    monkeypatch.setattr(rollout_http, "_post_json", lambda *_args: pytest.fail("no write may happen"))
-    with pytest.raises(ValueError, match="running placement drifted"):
-        rollout.deploy()
+def test_maintenance_admitted_after_candidate_write_delays_submission(provider):
+    provider.wait_for_maintenance_after_update = True
+    proof = provider.deploy()
+    assert proof["deploymentId"] == NEW_DEPLOYMENT
+    assert provider.clock == 5
 
 
-def test_deploy_accepts_capped_live_spec_when_record_matches(monkeypatch):
-    _deploy_env(monkeypatch)
-    state = application()
-    state["placementSwarm"] = copy.deepcopy(rollout_policy._CAPPED_PLACEMENT)
-    spec = service_spec()
-    spec["TaskTemplate"]["Placement"] = copy.deepcopy(rollout_policy._CAPPED_PLACEMENT)
-    monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: copy.deepcopy(state))
-    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", PRIOR_UPDATE_STARTED))
-    monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: spec)
-    monkeypatch.setattr(rollout_http, "_post_json", lambda *_args: pytest.fail("no write may happen"))
-    monkeypatch.setattr(
-        rollout_tasks, "_verify_redis", lambda *_args: (_ for _ in ()).throw(SystemExit("baseline spec accepted"))
-    )
-    with pytest.raises(SystemExit, match="baseline spec accepted"):
-        rollout.deploy()
+def test_released_maintenance_requires_fresh_spare_capacity_before_submission(provider):
+    provider.app["placementSwarm"] = rollout_policy._CAPPED_PLACEMENT
+    provider.spec = provider._service(BASELINE, "baseline", "old", "old-start", 1)
+
+    def hold_maintenance():
+        provider.active_config = True
+
+        def finish_drain():
+            provider.ready.remove(max(ELIGIBLE_NODES))
+            provider.active_config = False
+
+        provider.after_sleep = finish_drain
+
+    provider.during_admission_route = hold_maintenance
+    with pytest.raises(RuntimeError, match="lacks spare Ready eligible slots"):
+        provider.deploy()
+    assert [operation for operation, _ in provider.posts] == ["application.update"]
+    assert provider.spec["Version"]["Index"] == 1
 
 
-def test_deploy_waits_for_draining_predecessor_and_fails_at_deadline(monkeypatch, tmp_path, capsys):
-    state = application()
-    _deploy_env(monkeypatch)
-    monkeypatch.setenv("ROLLOUT_MONITOR_PATH", str(tmp_path / "monitor.jsonl"))
-    monkeypatch.setattr(rollout_dokploy, "_application", lambda *_args: copy.deepcopy(state))
-    monkeypatch.setattr(rollout_dokploy, "_deployments", lambda *_args: [{"deploymentId": "old", "status": "done"}])
+@pytest.mark.parametrize("using_rows", [False, True])
+def test_recycle_refuses_active_updates_and_deploy_waits_for_them(provider, using_rows):
+    if using_rows:
+        lifecycle, key, active, idle = provider.rows[0], "status", "running", "done"
+    else:
+        lifecycle, key, active, idle = provider.spec["UpdateStatus"], "State", "updating", "completed"
+    lifecycle[key] = active
+    with pytest.raises(RuntimeError, match="cannot recycle"):
+        provider.deploy(recycle=True)
+    assert not provider.posts
+    provider.after_sleep = lambda: lifecycle.update({key: idle})
+    assert provider.deploy()["deploymentId"] == NEW_DEPLOYMENT
+    assert provider.clock == 5
 
-    def post(url, _key, payload):
-        if url.endswith("application.update"):
-            state.update(dockerImage=payload["dockerImage"], labelsSwarm=payload["labelsSwarm"], placementSwarm=payload["placementSwarm"])
 
-    monkeypatch.setattr(rollout_http, "_post_json", post)
-    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _name: ("completed", CURRENT_UPDATE_STARTED if state["dockerImage"] == CANDIDATE else PRIOR_UPDATE_STARTED))
-    monkeypatch.setattr(rollout_tasks, "_update_snapshot", lambda _name: ("completed", CURRENT_UPDATE_STARTED, "new"))
-    monkeypatch.setattr(rollout_tasks, "_eligible_nodes", lambda: (ELIGIBLE_NODES, ELIGIBLE_NODES))
-    monkeypatch.setattr(rollout_tasks, "_service_spec", lambda _name: service_spec(state["dockerImage"], state["labelsSwarm"]["otel.service.version"]))
-    monkeypatch.setattr(rollout_tasks, "_verify_redis", lambda *_args: None)
-    monkeypatch.setattr(rollout_tasks, "verify_route", lambda *_args: None)
-    monkeypatch.setattr(rollout_dokploy, "_wait_deployment", lambda *_args: {"deploymentId": "new", "status": "done"})
-    monkeypatch.setattr(rollout_tasks, "_verify_public", lambda _rev, instances: {url: instances for url in rollout_policy.health_urls()})
-    monkeypatch.setattr(rollout_http, "_request_json", lambda url, *_args: health(revision="baseline" if "baseline=" in url else REVISION))
+@pytest.mark.parametrize("capped", [False, True])
+def test_capacity_refuses_unready_or_unlabelled_replacements(provider, capped):
+    if capped:
+        provider.app["placementSwarm"] = {**rollout_policy.PLACEMENT, "MaxReplicas": 1}
+        provider.spec = provider._service(BASELINE, "baseline", "old", "old-start", 1)
+        provider.ready.discard(max(ELIGIBLE_NODES))
+    else:
+        provider.ready = set(sorted(ELIGIBLE_NODES)[:rollout_policy.MIN_READY_NODES])
+        provider.labeled.remove(min(ELIGIBLE_NODES))
+    with pytest.raises(RuntimeError, match="lacks Ready eligible slots"):
+        provider.deploy()
+    assert not provider.posts
 
-    attempts, sleeps = {"count": 0}, []
 
-    def fake_verify_tasks(_app, image, _rev, _elig, _conv=True, _pl=rollout_policy.PLACEMENT):
-        if image == CANDIDATE:
-            attempts["count"] += 1
-            if attempts["count"] == 1:
-                raise rollout_tasks.PredecessorDrainPendingError("Swarm task history contradicts the start-first rollout")
-        return task_proof()
+@pytest.mark.parametrize("drift, message", [
+    (lambda task: task["Status"].update(State="starting"), "did not converge"),
+    (lambda task: task.update(ServiceID="foreign-service"), "did not converge"),
+    (lambda task: task["Spec"]["ContainerSpec"].update(Image=CANDIDATE), "identity drifted"),
+    (lambda task: task["Spec"]["ContainerSpec"]["Labels"].update({"dokploy.deployment.id": "foreign"}), "identity drifted"),
+    (lambda task: task.update(Slot=2), "identities are not unique"),
+])
+def test_dokploy_task_identity_is_authoritative_for_ingress_proof(provider, drift, message):
+    provider.task_drift = drift
+    with pytest.raises(RuntimeError, match=message):
+        provider.deploy()
+    assert not provider.posts
 
-    monkeypatch.setattr(rollout_tasks, "_verify_tasks", fake_verify_tasks)
-    monkeypatch.setattr(rollout.time, "sleep", sleeps.append)
-    rollout.deploy()
-    assert attempts["count"] == 3 and sleeps == [5]
-    capsys.readouterr()
 
-    state = application()
-    clock = {"now": 0.0}
-    monkeypatch.setattr(rollout.time, "monotonic", lambda: clock["now"])
-    monkeypatch.setattr(rollout.time, "sleep", lambda _s: clock.__setitem__("now", clock["now"] + 500.0))
-    monkeypatch.setattr(
-        rollout_tasks, "_verify_tasks",
-        lambda _a, img, *_args: (_ for _ in ()).throw(rollout_tasks.PredecessorDrainPendingError("draining")) if img == CANDIDATE else task_proof(),
-    )
-    with pytest.raises(rollout_tasks.PredecessorDrainPendingError):
-        rollout.deploy()
+def test_baseline_must_be_reachable_through_public_ingress_on_every_replica(provider):
+    provider.healthy_slots -= 1
+    with pytest.raises(RuntimeError, match="did not observe every authoritative task"):
+        provider.deploy()
+    assert not provider.posts

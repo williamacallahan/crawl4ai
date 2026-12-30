@@ -7,7 +7,6 @@ import pytest
 import swarm_observer as observer
 import rollout_policy
 import rollout_http
-import rollout_tasks
 from conftest import REVISION, health
 
 
@@ -18,12 +17,12 @@ DESIRED_TASKS = 3
 @pytest.fixture(autouse=True)
 def service_spec(monkeypatch):
     monkeypatch.setattr(
-        rollout_tasks, "_service_spec",
+        observer, "_service_spec",
         lambda _service: {"Mode": {"Replicated": {"Replicas": DESIRED_TASKS}}},
     )
 
 
-def test_sample_reuses_rollout_task_and_health_owners(monkeypatch):
+def test_sample_compares_local_task_readiness_with_public_coverage(monkeypatch):
     rows = [
         {
             "ID": f"task-{index}",
@@ -41,16 +40,16 @@ def test_sample_reuses_rollout_task_and_health_owners(monkeypatch):
         }
         for index in range(3)
     }
-    monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
+    monkeypatch.setattr(observer, "_verify_ingress_host", lambda: 4321)
     namespace_probe = []
     monkeypatch.setattr(
         observer,
         "_verify_ingress_namespace",
         lambda pid: namespace_probe.append(pid),
     )
-    monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
+    monkeypatch.setattr(observer, "_service_tasks", lambda _service: rows)
     monkeypatch.setattr(
-        rollout_tasks,
+        observer,
         "_service_overlay_network",
         lambda _service: {
             "Id": "network",
@@ -68,13 +67,13 @@ def test_sample_reuses_rollout_task_and_health_owners(monkeypatch):
         },
     )
     monkeypatch.setattr(
-        rollout_tasks,
+        observer,
         "_task_runtime",
         lambda task_id, _network: runtimes[task_id],
     )
     direct_probe = []
 
-    def direct_health(url, *, network_namespace_pid):
+    def direct_health(url, network_namespace_pid):
         direct_probe.append((url, network_namespace_pid))
         return health(
             next(
@@ -85,7 +84,7 @@ def test_sample_reuses_rollout_task_and_health_owners(monkeypatch):
             revision=REVISION,
         )
 
-    monkeypatch.setattr(rollout_http, "_request_json", direct_health)
+    monkeypatch.setattr(observer, "_request_ingress_health", direct_health)
     monkeypatch.setattr(observer, "_public_coverage", lambda _direct, _deadline: 2)
     monkeypatch.setattr(
         observer,
@@ -113,12 +112,12 @@ def test_sample_rejects_a_task_census_change(monkeypatch):
     ]
     after = [{**before[0], "ID": "task-after"}]
     calls = iter((before, after))
-    monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: None)
+    monkeypatch.setattr(observer, "_verify_ingress_host", lambda: None)
     monkeypatch.setattr(observer, "_verify_ingress_namespace", lambda _pid: None)
     monkeypatch.setattr(
-        rollout_tasks, "_service_tasks", lambda _service: next(calls)
+        observer, "_service_tasks", lambda _service: next(calls)
     )
-    monkeypatch.setattr(rollout_tasks, "_service_overlay_network", lambda _service: {"Id": "network"})
+    monkeypatch.setattr(observer, "_service_overlay_network", lambda _service: {"Id": "network"})
 
     with pytest.raises(RuntimeError, match="task census changed"):
         observer.sample("crawl4ai")
@@ -160,7 +159,7 @@ def test_verify_ingress_namespace_raises_loudly_with_the_denial_reason(monkeypat
 def test_sample_fails_loudly_when_it_cannot_enter_the_ingress_namespace(monkeypatch):
     # Before the preflight, a systemic nsenter denial raised CurlError per task
     # and was swallowed by the loop. Fail before probing individual tasks.
-    monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
+    monkeypatch.setattr(observer, "_verify_ingress_host", lambda: 4321)
 
     def run(command, **_kwargs):
         assert command == ["nsenter", "--net=/proc/4321/ns/net", "/bin/true"], command
@@ -202,10 +201,10 @@ def test_sampling_failure_does_not_report_bogus_zero_coverage_for_a_healthy_flee
     monkeypatch.setenv("CRAWL4AI_SWARM_SERVICE", "crawl4ai")
     monkeypatch.setenv("CRAWL4AI_OBSERVER_STATE_PATH", str(tmp_path / "state"))
     monkeypatch.setenv("CRAWL4AI_OBSERVER_METRICS_PATH", str(tmp_path / "metrics"))
-    monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
-    monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
-    monkeypatch.setattr(rollout_tasks, "_service_overlay_network", lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
-    monkeypatch.setattr(rollout_tasks, "_task_runtime", lambda task_id, _network: runtimes[task_id])
+    monkeypatch.setattr(observer, "_verify_ingress_host", lambda: 4321)
+    monkeypatch.setattr(observer, "_service_tasks", lambda _service: rows)
+    monkeypatch.setattr(observer, "_service_overlay_network", lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
+    monkeypatch.setattr(observer, "_task_runtime", lambda task_id, _network: runtimes[task_id])
     monkeypatch.setattr(
         observer.subprocess, "run",
         lambda command, **_kwargs: subprocess.CompletedProcess(command, 1, "", "nsenter: cannot open '/proc/4321/ns/net': Permission denied"),
@@ -250,21 +249,21 @@ def test_sample_still_swallows_a_per_task_health_failure(monkeypatch):
         }
         for index in range(3)
     }
-    monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
+    monkeypatch.setattr(observer, "_verify_ingress_host", lambda: 4321)
     monkeypatch.setattr(observer, "_verify_ingress_namespace", lambda _pid: None)
-    monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
+    monkeypatch.setattr(observer, "_service_tasks", lambda _service: rows)
     monkeypatch.setattr(
-        rollout_tasks,
+        observer,
         "_service_overlay_network",
         lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}},
     )
     monkeypatch.setattr(
-        rollout_tasks,
+        observer,
         "_task_runtime",
         lambda task_id, _network: runtimes[task_id],
     )
 
-    def direct_health(url, *, network_namespace_pid):
+    def direct_health(url, network_namespace_pid):
         if "10.0.1.10" in url:
             raise rollout_http.CurlError(
                 "HTTP request failed: curl exit 7: Connection refused", 7
@@ -274,7 +273,7 @@ def test_sample_still_swallows_a_per_task_health_failure(monkeypatch):
         )
         return health(runtime["container"], revision=REVISION)
 
-    monkeypatch.setattr(rollout_http, "_request_json", direct_health)
+    monkeypatch.setattr(observer, "_request_ingress_health", direct_health)
     monkeypatch.setattr(observer, "_public_coverage", lambda _direct, _deadline: 2)
     monkeypatch.setattr(
         observer,
@@ -416,20 +415,20 @@ def test_sample_reports_start_first_overlap_as_incomplete(monkeypatch, update_st
         }
         for i in range(4)
     }
-    monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
+    monkeypatch.setattr(observer, "_verify_ingress_host", lambda: 4321)
     monkeypatch.setattr(observer, "_verify_ingress_namespace", lambda _pid: None)
-    monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
-    monkeypatch.setattr(rollout_tasks, "_update_state", lambda _service: (update_state, ""))
-    monkeypatch.setattr(rollout_tasks, "_service_overlay_network", lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
-    monkeypatch.setattr(rollout_tasks, "_task_runtime", lambda task_id, _net: runtimes[task_id])
+    monkeypatch.setattr(observer, "_service_tasks", lambda _service: rows)
+    monkeypatch.setattr(observer, "_update_state", lambda _service: update_state)
+    monkeypatch.setattr(observer, "_service_overlay_network", lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
+    monkeypatch.setattr(observer, "_task_runtime", lambda task_id, _net: runtimes[task_id])
 
-    def direct_health(url, *, network_namespace_pid):
+    def direct_health(url, network_namespace_pid):
         if "10.0.1.13" in url:
             raise rollout_http.CurlError("HTTP request failed: curl exit 7", 7)
         rt = next(r for r in runtimes.values() if next(iter(r["addresses"])) in url)
         return health(rt["container"], revision=REVISION)
 
-    monkeypatch.setattr(rollout_http, "_request_json", direct_health)
+    monkeypatch.setattr(observer, "_request_ingress_health", direct_health)
     monkeypatch.setattr(observer, "_public_coverage", lambda _direct, _deadline: DESIRED_TASKS)
     monkeypatch.setattr(observer, "_fdb_comparison", lambda *_args: observer.NetworkDbFdbComparison.MISSING)
 
@@ -457,20 +456,20 @@ def test_sample_parallelizes_direct_health_probes_and_logs_structured_failure(mo
         for i in range(3)
     }
     barrier = threading.Barrier(3, timeout=2.0)
-    monkeypatch.setattr(rollout_tasks, "_verify_ingress_host", lambda: 4321)
+    monkeypatch.setattr(observer, "_verify_ingress_host", lambda: 4321)
     monkeypatch.setattr(observer, "_verify_ingress_namespace", lambda _pid: None)
-    monkeypatch.setattr(rollout_tasks, "_service_tasks", lambda _service: rows)
-    monkeypatch.setattr(rollout_tasks, "_service_overlay_network", lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
-    monkeypatch.setattr(rollout_tasks, "_task_runtime", lambda task_id, _net: runtimes[task_id])
+    monkeypatch.setattr(observer, "_service_tasks", lambda _service: rows)
+    monkeypatch.setattr(observer, "_service_overlay_network", lambda _service: {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}})
+    monkeypatch.setattr(observer, "_task_runtime", lambda task_id, _net: runtimes[task_id])
 
-    def concurrent_health(url, *, network_namespace_pid):
+    def concurrent_health(url, network_namespace_pid):
         barrier.wait()
         if "10.0.1.10" in url:
             raise rollout_http.CurlError("HTTP request failed: curl exit 7: Connection refused", 7)
         rt = next(r for r in runtimes.values() if next(iter(r["addresses"])) in url)
         return health(rt["container"], revision=REVISION)
 
-    monkeypatch.setattr(rollout_http, "_request_json", concurrent_health)
+    monkeypatch.setattr(observer, "_request_ingress_health", concurrent_health)
     monkeypatch.setattr(observer, "_public_coverage", lambda _direct, _deadline: 2)
     monkeypatch.setattr(observer, "_fdb_comparison", lambda *_args: observer.NetworkDbFdbComparison.INCONCLUSIVE)
 
