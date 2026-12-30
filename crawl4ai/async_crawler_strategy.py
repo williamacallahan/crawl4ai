@@ -49,12 +49,19 @@ from .browser_budget import page_deadline, within_page_budget
 from .config import SCREENSHOT_HEIGHT_TRESHOLD
 from .js_snippet import load_js_script
 from .models import AsyncCrawlResponse
+from .picture_slots import page_without_ad_slots
 from .picture_stream import active_preview
 from .picture_quotes import QuoteCapture
 from .robots_navigation import RobotsNavigation
 from .ssl_certificate import SSLCertificate
 from .user_agent_generator import UAGen, ValidUAGenerator
 from .utils import RobotsParser, RobotsPolicyRefusal
+
+
+# What a page that is still loading leaves of its crawl's time for its picture.
+_PICTURE_RESERVE_S = 2.0
+# What a picture that can be done without leaves for closing the page, so the crawl still ends in time.
+_CLOSE_RESERVE_S = 1.0
 
 
 def _encode_screenshot_bytes(
@@ -349,7 +356,11 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         load_timeout_ms: int = 5000,
         paint_timeout_s: float = 2.0,
     ) -> None:
-        """Wait for load state, web fonts, and double-rAF paint commit before capture."""
+        """Wait for load state, web fonts, and double-rAF paint commit before capture.
+
+        A page that never finishes loading leaves time for its picture, instead
+        of failing a crawl that already has its HTML.
+        """
         deadline = page_deadline.get()
 
         def _remaining() -> Optional[float]:
@@ -363,7 +374,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 bounded_ms = (
                     load_timeout_ms
                     if remaining is None
-                    else max(50, min(load_timeout_ms, int(remaining * 1000)))
+                    else max(50, min(load_timeout_ms, int((remaining - _PICTURE_RESERVE_S) * 1000)))
                 )
                 wait_fn = getattr(page, "wait_for_load_state", None)
                 if callable(wait_fn):
@@ -893,6 +904,9 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         """
         config.url = url
         preview = active_preview.get()
+        # Its reader sees the page as it loads. A stopped one was left by an earlier request.
+        is_watched = preview is not None and preview.write is not None
+        undisturbed = preview.undisturbed if preview is not None else contextlib.nullcontext
         response_headers = {}
         execution_result = None
         status_code = None
@@ -1039,7 +1053,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 ):
                     document_response = navigation_response
                     if preview is not None and execution_session is not None:
-                        preview.navigate(execution_session, document_response)
+                        preview.navigate(execution_session, document_response, hide_ads=self.browser_config.avoid_ads,
+                                         hide_consent=config.remove_consent_popups)
                 navigation_response = None
 
         def on_document_request_failed(request):
@@ -1686,7 +1701,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                         await page.wait_for_load_state("domcontentloaded", timeout=5)
                     except PlaywrightTimeoutError:
                         pass
-                    await self.adapter.evaluate(page, update_image_dimensions_js)
+                    async with undisturbed():
+                        await self.adapter.evaluate(page, update_image_dimensions_js)
                 except Exception as e:
                     self._raise_if_page_crashed(page)
                     self.logger.error(
@@ -1703,11 +1719,13 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
 
             # Handle CMP/consent popup removal (before generic overlay removal)
             if config.remove_consent_popups:
-                await self.remove_consent_popups(page)
+                async with undisturbed():
+                    await self.remove_consent_popups(page)
 
             # Handle overlay removal
             if config.remove_overlay_elements:
-                await self.remove_overlay_elements(page)
+                async with undisturbed():
+                    await self.remove_overlay_elements(page)
 
             # --- Phase 5: HTML capture ---
             telemetry["phase"] = "html_capture"
@@ -1774,10 +1792,12 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             if config.pdf or config.capture_mhtml or config.screenshot:
                 telemetry["phase"] = "export"
             if config.pdf:
-                pdf_data = await self.export_pdf(page)
+                async with undisturbed():
+                    pdf_data = await self.export_pdf(page)
 
             if config.capture_mhtml:
-                mhtml_data = await self.capture_mhtml(page)
+                async with undisturbed():
+                    mhtml_data = await self.capture_mhtml(page)
 
             if config.screenshot:
                 if config.screenshot_wait_for:
@@ -1786,15 +1806,23 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     preview.stop()
                 if config.screenshot_quotes and execution_session:
                     quote_capture = QuoteCapture(execution_session, config.screenshot_quotes)
-                screenshot_data = await self.take_screenshot(
-                    page, quote_capture=quote_capture,
-                    screenshot_height_threshold=config.screenshot_height_threshold,
-                    force_viewport_screenshot=config.force_viewport_screenshot,
-                    scan_full_page=config.scan_full_page,
-                    scroll_delay=config.scroll_delay,
-                    screenshot_format=config.screenshot_format,
-                    screenshot_quality=config.screenshot_quality,
-                )
+                # The page and its early picture are good without this one, so running out of time here costs only it.
+                is_pictured = preview is not None and is_watched and preview.reason == 'sent'
+                deadline = page_deadline.get() if is_pictured else None
+                with contextlib.suppress(TimeoutError):
+                    async with asyncio.timeout_at(deadline and deadline - _CLOSE_RESERVE_S), undisturbed():
+                        screenshot_data = await self.take_screenshot(
+                            page, quote_capture=quote_capture,
+                            screenshot_height_threshold=config.screenshot_height_threshold,
+                            force_viewport_screenshot=config.force_viewport_screenshot,
+                            scan_full_page=config.scan_full_page,
+                            scroll_delay=config.scroll_delay,
+                            hide_ads=self.browser_config.avoid_ads,
+                            hide_consent=config.remove_consent_popups,
+                            skip_covered=is_watched,  # A notice would only take the page away again.
+                            screenshot_format=config.screenshot_format,
+                            screenshot_quality=config.screenshot_quality,
+                        )
 
             if screenshot_data or pdf_data or mhtml_data:
                 self.logger.info(
@@ -2504,10 +2532,13 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         screenshot_quality = kwargs.get('screenshot_quality', 85)
 
         async def _capture_naive():
-            if screenshot_format == 'png' and not kwargs.get('quote_capture'):
+            if screenshot_format == 'png' and not kwargs.get('quote_capture') and not kwargs.get('hide_ads'):
                 return await self.take_screenshot_naive(page)
             return await self.take_screenshot_naive(
                 page, quote_capture=kwargs.get('quote_capture'),
+                hide_ads=kwargs.get('hide_ads', False),
+                hide_consent=kwargs.get('hide_consent', False),
+                skip_covered=kwargs.get('skip_covered', False),
                 screenshot_format=screenshot_format,
                 screenshot_quality=screenshot_quality,
             )
@@ -2521,8 +2552,14 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         if not need_scroll:
             # Page is short enough, just take a screenshot
             return await _capture_naive()
-        else:
-            # Page is too long, try to take a full-page screenshot
+        # Page is too long, try to take a full-page screenshot
+        if not kwargs.get('hide_ads'):
+            return await self.take_screenshot_scroller(page, **kwargs)
+        await self._wait_for_paint_settle(page, wait_for_load=True)
+        kwargs['is_settled'] = True
+        async with page_without_ad_slots(page, consent=kwargs.get('hide_consent', False)) as covered:
+            if covered and kwargs.get('skip_covered'):
+                return None
             return await self.take_screenshot_scroller(page, **kwargs)
 
     async def take_screenshot_scroller(self, page: Page, **kwargs) -> Optional[str]:
@@ -2540,7 +2577,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             Optional[str]: The base64-encoded screenshot, or None when capture failed
         """
         try:
-            await self._wait_for_paint_settle(page, wait_for_load=True)
+            if not kwargs.get('is_settled'):
+                await self._wait_for_paint_settle(page, wait_for_load=True)
             # Save original viewport so we can restore it after capture
             original_viewport = page.viewport_size
 
@@ -2662,6 +2700,9 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         screenshot_format: str = "png",
         screenshot_quality: int = 85,
         quote_capture: QuoteCapture | None = None,
+        hide_ads: bool = False,
+        hide_consent: bool = False,
+        skip_covered: bool = False,
     ) -> Optional[str]:
         """
         Takes a screenshot of the current page.
@@ -2673,13 +2714,19 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             page (Page): The Playwright page instance
             screenshot_format (str): Target output format ('png' or 'webp')
             screenshot_quality (int): Compression quality (1-100) for 'webp'
+            hide_ads (bool): Leave out the room kept for blocked ads
+            hide_consent (bool): With hide_ads, leave out cookie notices that opened late
+            skip_covered (bool): With hide_ads, take none while a notice the page insists on covers it
 
         Returns:
-            Optional[str]: Base64-encoded screenshot, or None when capture failed
+            Optional[str]: Base64-encoded screenshot, or None when capture failed or was skipped
         """
         try:
             await self._wait_for_paint_settle(page, wait_for_load=True)
-            screenshot = await quote_capture.screenshot(page) if quote_capture else await page.screenshot(full_page=False)
+            async with page_without_ad_slots(page, consent=hide_consent) if hide_ads else contextlib.nullcontext(False) as covered:
+                if covered and skip_covered:
+                    return None
+                screenshot = await quote_capture.screenshot(page) if quote_capture else await page.screenshot(full_page=False)
             if screenshot_format == "webp":
                 return await asyncio.to_thread(
                     _encode_screenshot_bytes,

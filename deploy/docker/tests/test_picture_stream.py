@@ -73,6 +73,12 @@ async def site(monkeypatch, server_module, page_budget):
                 '<script>scrollTo(0, 1000)</script>',
             '/consent': PAGE + '<dialog open style="position:fixed;inset:0;width:100%;height:100%;margin:0">'
                 '<button onclick="this.remove()">Accept cookies</button></dialog>',
+            '/endless': PAGE + '<img src="/wait">',
+            '/slot': '<div class="ad-slot" style="height:1000px"></div>' + PAGE,
+            '/insists': PAGE + '''<script>fetch('/next').then(() => document.body.insertAdjacentHTML('beforeend',
+                '<div id="landed" style="position:fixed;inset:0;background:white">Please allow ads. <a>Contact support</a></div>'))</script>''',
+            '/partly': PAGE + '<div style="position:fixed;inset:150px 0 0;background:white">Please allow ads.</div>',
+            '/loading': '<main><h1>Loading</h1></main>',
             '/override': '<script>window.getComputedStyle=()=>({opacity:1});'
                 'Document.prototype.elementFromPoint=()=>document.body</script>'
                 '<main style="opacity:0"><h1>Invisible title</h1></main>',
@@ -212,7 +218,60 @@ async def test_result_invalidates_preview(server_module, site, path):
     assert result.get('preview_void') is True
 
 
-@pytest.mark.parametrize('path', ['/consent', '/override', '/splash', '/filter', '/white', '/modern', '/mask', '/clip'])
+async def test_ad_slots_leave_both_pictures_but_not_the_page_text(server_module, site):
+    first, result, _ = map(json.loads, await stream(server_module.app, site[0] + '/slot', config={
+        'screenshot': True, 'force_viewport_screenshot': True, 'screenshot_format': 'webp',
+    }))
+    assert first['type'] == 'preview' and result['html'].count('style=') == 1
+    for picture in (first['image_base64'], result['screenshot']):
+        with Image.open(BytesIO(b64decode(picture))) as image:
+            # The heading stands where the slot was.
+            assert min(image.convert('L').crop((0, 0, 640, 120)).tobytes()) < 100
+
+
+@pytest.mark.parametrize('stalls', ['load', 'screenshot'])
+async def test_a_slow_finished_picture_does_not_cost_the_early_one(server_module, site, monkeypatch, stalls):
+    from crawl4ai.async_crawler_strategy import AsyncPlaywrightCrawlerStrategy
+
+    if stalls == 'screenshot':
+        async def never(*_args, **_kwargs):
+            await asyncio.Event().wait()
+        monkeypatch.setattr(AsyncPlaywrightCrawlerStrategy, 'take_screenshot_naive', never)
+    first, result, end = map(json.loads, await stream(server_module.app, site[0] + '/endless', config={
+        'wait_until': 'domcontentloaded', 'page_timeout': 5000, 'max_retries': 0,
+        'screenshot': True, 'force_viewport_screenshot': True, 'screenshot_only_payload': True,
+    }))
+    assert first['type'] == 'preview' and end == {'status': 'completed'}
+    assert result['success'], result.get('error_message')
+    assert 'preview_void' not in result and (result['screenshot'] is None) is (stalls == 'screenshot')
+
+
+async def test_an_early_picture_that_hangs_does_not_hold_up_the_crawl(server_module, site, monkeypatch):
+    from contextlib import asynccontextmanager
+    from crawl4ai import picture_stream
+
+    @asynccontextmanager
+    async def never(*_args, **_kwargs):
+        await asyncio.Event().wait()
+        yield False
+    monkeypatch.setattr(picture_stream, 'ad_slots_hidden', never)
+    monkeypatch.setattr(picture_stream, '_CAPTURE_S', 60)
+    result, end = map(json.loads, await stream(server_module.app, site[0] + '/plain', config={
+        'wait_until': 'domcontentloaded', 'page_timeout': 3000, 'max_retries': 0, 'delay_before_return_html': .3,
+        'screenshot': True, 'force_viewport_screenshot': True,
+    }))
+    assert end == {'status': 'completed'} and result['success'] and result['screenshot']
+
+
+async def test_a_notice_the_page_insists_on_is_not_sent_as_its_picture(server_module, site):
+    first, result, _ = map(json.loads, await stream(server_module.app, site[0] + '/insists', preview_seen=site[2], config={
+        'screenshot': True, 'force_viewport_screenshot': True, 'wait_for': 'css:#landed', 'wait_for_timeout': 6000,
+    }))
+    assert first['type'] == 'preview' and 'preview_void' not in result
+    assert result['success'] and result['screenshot'] is None
+
+
+@pytest.mark.parametrize('path', ['/consent', '/partly', '/loading', '/override', '/splash', '/filter', '/white', '/modern', '/mask', '/clip'])
 async def test_no_preview_for_unpainted_or_covered_text(server_module, site, path):
     result, end = map(json.loads, await stream(server_module.app, site[0] + path))
     assert end == {'status': 'completed'}

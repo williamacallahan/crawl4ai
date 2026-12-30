@@ -17,9 +17,10 @@ async def isolated_world(session: CDPSession) -> int:
     return world['executionContextId']
 
 
-async def evaluate(session: CDPSession, world: int, expression: str):
+async def evaluate(session: CDPSession, world: int, expression: str, *, timeout_ms: int | None = None):
     reply = await session.send('Runtime.evaluate', {
         'expression': expression, 'contextId': world, 'returnByValue': True,
+        **({'timeout': timeout_ms} if timeout_ms else {}),
     })
     if 'exceptionDetails' in reply:
         raise RuntimeError('Document measurement failed')

@@ -226,6 +226,7 @@ RUN --mount=type=bind,source=.,target=/tmp/project \
         deploy/docker/tests/test_picture_stream.py \
         tests/regression/test_picture_frame_geometry.py \
         tests/regression/test_picture_quotes.py \
+        tests/regression/test_hide_ad_slots.py \
         tests/regression/test_reg_browser.py \
         tests/regression/test_reg_deep_crawl.py \
         tests/test_body_visibility_clobbered.py \

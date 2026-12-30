@@ -93,6 +93,13 @@ async def test_preview_distinguishes_splashes_from_backgrounds():
             if (isinstance(verdict, list) and verdict[0] == 'eligible') != (name in painted):
                 failures[name] = verdict
         assert not failures
+        # A site's menu can hold more nodes than are read for words; the headline after it is still found.
+        menu = '<nav>' + '<div><a>Reviews</a></div>' * 1500 + '</nav>'
+        await page.evaluate('html => document.body.innerHTML = html', f'<div style="height:60px;overflow:hidden">{menu}</div>{main}')
+        verdict = await evaluate(session, world, check)
+        assert isinstance(verdict, list) and verdict[0] == 'eligible' and verdict[2] * 900 > 40
+        await page.evaluate("document.querySelector('h1').style.opacity = .5")
+        assert await evaluate(session, world, check) == 'heading_fade'
         await page.evaluate('''() => {
             performance.now = () => 0;
             document.body.innerHTML = '<h1>Visible words</h1>' + '<i></i>'.repeat(20000);

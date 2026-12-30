@@ -114,7 +114,7 @@ class BrowserConfig:
     - `light_mode=True` turns off certain background features for performance.
 
 13.⠀**`avoid_ads`** & **`avoid_css`**
-    - `avoid_ads=True` blocks requests to common ad and tracker domains (Google Analytics, DoubleClick, Facebook, Hotjar, etc.) at the browser context level. Reduces network overhead and memory usage.
+    - `avoid_ads=True` blocks requests to common ad and tracker domains (Google Analytics, DoubleClick, Facebook, Hotjar, etc.) at the browser context level. Reduces network overhead and memory usage. Screenshots taken with it leave out the empty room kept for those ads and any notice about blocking them that a visitor may close; HTML, markdown, PDF and MHTML are unchanged.
     - `avoid_css=True` blocks loading of CSS files (`.css`, `.less`, `.scss`, `.sass`), useful when you only need text content and want faster, leaner crawls.
     - Both default to `False` (opt-in). Can be combined with each other and with `text_mode`.
 
