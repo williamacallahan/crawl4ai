@@ -243,3 +243,129 @@ def test_sample_attributes_tasks_to_the_services_own_overlay_network(monkeypatch
 
     assert snapshot == observer.CoverageSnapshot(1, 1, 1, 1)
     assert set(attached_to) == {OVERLAY_TARGET}
+
+
+def test_probe_public_route_tolerates_single_transient_error(monkeypatch, caplog):
+    direct = {"aaaaaaaaaaaa1111": REVISION, "bbbbbbbbbbbb2222": REVISION}
+    responses = iter([
+        observer.rollout_http.CurlError("reset", 56),
+        health("aaaaaaaaaaaa1111", revision=REVISION),
+        health("bbbbbbbbbbbb2222", revision=REVISION),
+    ])
+
+    def fake_request(_url):
+        item = next(responses)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(observer.rollout_http, "_request_json", fake_request)
+    monkeypatch.setattr(rollout_policy, "PUBLIC_PROOF_ATTEMPTS", 5)
+
+    with caplog.at_level("WARNING", logger="swarm_observer"):
+        seen = observer._probe_public_route(
+            (0, "https://crawler.example/health"), direct, observer.time.monotonic() + 10
+        )
+
+    assert seen == set(direct)
+    assert not any("public coverage incomplete" in rec.getMessage() for rec in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("sequence", "expected_attempts", "expected_errors", "expected_seen"),
+    [
+        (
+            [
+                observer.rollout_http.CurlError("reset", 56),
+                observer.rollout_http.CurlError("timeout", 28),
+                health("aaaaaaaaaaaa1111", revision=REVISION),
+            ],
+            2,
+            2,
+            set(),
+        ),
+        (
+            [
+                observer.rollout_http.CurlError("reset", 56),
+                health("aaaaaaaaaaaa1111", revision=REVISION),
+                observer.rollout_http.CurlError("reset", 56),
+                health("aaaaaaaaaaaa1111", revision=REVISION),
+                observer.rollout_http.CurlError("reset", 56),
+                health("bbbbbbbbbbbb2222", revision=REVISION),
+            ],
+            5,
+            3,
+            {"aaaaaaaaaaaa1111"},
+        ),
+    ],
+)
+def test_probe_public_route_stops_on_consecutive_or_excessive_errors(
+    monkeypatch, caplog, sequence, expected_attempts, expected_errors, expected_seen
+):
+    direct = {"aaaaaaaaaaaa1111": REVISION, "bbbbbbbbbbbb2222": REVISION}
+    calls = 0
+
+    def fake_request(_url):
+        nonlocal calls
+        item = sequence[calls]
+        calls += 1
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr(observer.rollout_http, "_request_json", fake_request)
+    monkeypatch.setattr(rollout_policy, "PUBLIC_PROOF_ATTEMPTS", 8)
+
+    with caplog.at_level("WARNING", logger="swarm_observer"):
+        seen = observer._probe_public_route(
+            (1, "https://crawler-alt.example/health"), direct, observer.time.monotonic() + 10
+        )
+
+    assert seen == expected_seen
+    assert calls == expected_attempts
+    warnings = [rec.getMessage() for rec in caplog.records if "public coverage incomplete" in rec.getMessage()]
+    assert len(warnings) == 1
+    assert f"route=1 seen={len(expected_seen)}/2 attempts={expected_attempts}" in warnings[0]
+    assert f"probe_errors={expected_errors}" in warnings[0]
+    assert "bbbbbbbbbbbb" in warnings[0]
+    assert "rejected_reasons=none" in warnings[0]
+
+
+def test_probe_public_route_logs_rejected_reasons_and_short_missing_ids(monkeypatch, caplog):
+    missing_full = "cccccccccccc9999"
+    direct = {"aaaaaaaaaaaa1111": REVISION, missing_full: REVISION}
+    responses = [
+        health("aaaaaaaaaaaa1111", revision=REVISION),
+        health("unknown000000000", revision=REVISION),
+        health(missing_full, revision="b" * 40),
+        {"instance": missing_full, "revision": REVISION, "status": "ok", "components": {"api": "ready", "redis": "down"}},
+        {"instance": missing_full, "revision": REVISION, "status": "ok", "components": None},
+    ]
+    calls = 0
+
+    def fake_request(_url):
+        nonlocal calls
+        payload = responses[calls]
+        calls += 1
+        return payload
+
+    monkeypatch.setattr(observer.rollout_http, "_request_json", fake_request)
+    monkeypatch.setattr(rollout_policy, "PUBLIC_PROOF_ATTEMPTS", len(responses))
+
+    with caplog.at_level("WARNING", logger="swarm_observer"):
+        seen = observer._probe_public_route(
+            (0, "https://crawler.example/health"), direct, observer.time.monotonic() + 10
+        )
+
+    assert seen == {"aaaaaaaaaaaa1111"}
+    warnings = [rec.getMessage() for rec in caplog.records if "public coverage incomplete" in rec.getMessage()]
+    assert len(warnings) == 1
+    message = warnings[0]
+    assert "route=0 seen=1/2 attempts=5" in message
+    assert "missing=cccccccccccc" in message
+    assert missing_full not in message
+    assert "probe_errors=0" in message
+    assert (
+        "rejected_reasons=component_not_ready:1,invalid_payload:1,revision_mismatch:1,unknown_instance:1"
+        in message
+    )

@@ -35,6 +35,7 @@ DEFAULT_STATE_PATH = "/var/lib/crawl4ai-swarm-observer/episode.state"
 DEFAULT_METRICS_PATH = "/var/lib/crawl4ai-swarm-observer/metrics.prom"
 SAMPLE_DEADLINE_SECONDS = 45.0
 _MAX_DIRECT_PROBE_WORKERS = 8
+_MAX_TRANSIENT_PROBE_ERRORS = 2
 _LOG_TOKEN_RE = re.compile(r"[^A-Za-z0-9_.:-]+")
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -178,26 +179,40 @@ def _probe_public_route(
 ) -> set[str]:
     route_index, url = route_item
     seen: set[str] = set()
-    attempts = (
-        max(rollout_policy.PUBLIC_PROOF_ATTEMPTS, len(direct_instance) * 8)
-        if len(direct_instance) > rollout_policy.REPLICAS
-        else rollout_policy.PUBLIC_PROOF_ATTEMPTS
-    )
+    rejected_reasons: dict[str, int] = {}
+    probe_errors = consecutive_errors = attempts_made = 0
+    attempts = max(rollout_policy.PUBLIC_PROOF_ATTEMPTS, len(direct_instance) * 8) if len(direct_instance) > rollout_policy.REPLICAS else rollout_policy.PUBLIC_PROOF_ATTEMPTS
     for _ in range(attempts):
         if time.monotonic() >= deadline:
             raise TimeoutError("coverage sampling deadline expired")
+        attempts_made += 1
         try:
             health = rollout_http._request_json(f"{url}?observer={uuid.uuid4()}")
         except Exception as error:
-            logger.warning("crawl4ai public health probe failed: route=%s reason=%s", route_index, type(error).__name__)
-            break
+            probe_errors += 1
+            consecutive_errors += 1
+            logger.warning("crawl4ai public health probe failed: route=%s attempt=%s reason=%s", route_index, attempts_made, type(error).__name__)
+            if probe_errors > _MAX_TRANSIENT_PROBE_ERRORS or consecutive_errors >= _MAX_TRANSIENT_PROBE_ERRORS:
+                break
+            continue
+        consecutive_errors = 0
         instance = str(health.get("instance", "")) if isinstance(health, dict) else ""
-        if instance in direct_instance and rollout_tasks._exact_health(
-            health, direct_instance[instance]
-        ):
+        if isinstance(health, dict) and isinstance(health.get("components", {}), dict) and instance in direct_instance and rollout_tasks._exact_health(health, direct_instance[instance]):
             seen.add(instance)
+        else:
+            reason = (
+                "invalid_payload" if not isinstance(health, dict) or not instance or not isinstance(health.get("components", {}), dict)
+                else "unknown_instance" if instance not in direct_instance
+                else "revision_mismatch" if health.get("revision") != direct_instance[instance]
+                else "component_not_ready"
+            )
+            rejected_reasons[reason] = rejected_reasons.get(reason, 0) + 1
         if len(seen) == len(direct_instance):
             break
+    if len(seen) < len(direct_instance):
+        missing = ",".join(sorted(_LOG_TOKEN_RE.sub("", inst[:12]) for inst in direct_instance if inst not in seen))
+        rejected = ",".join(f"{k}:{v}" for k, v in sorted(rejected_reasons.items())) or "none"
+        logger.warning("crawl4ai public coverage incomplete: route=%s seen=%s/%s attempts=%s missing=%s probe_errors=%s rejected_reasons=%s", route_index, len(seen), len(direct_instance), attempts_made, missing, probe_errors, rejected)
     return seen
 
 
