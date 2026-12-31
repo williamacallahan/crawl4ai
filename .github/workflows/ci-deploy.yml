@@ -222,6 +222,17 @@ jobs:
           : "${IMAGE_REGISTRY:?set the IMAGE_REGISTRY secret}"
           printf '%s' "$REGISTRY_PASS" | docker login "$IMAGE_REGISTRY" -u "$REGISTRY_USER" --password-stdin
 
+      # Both ARM64 targets share this builder, but later jobs do not inherit its cache.
+      - name: Create ARM64 job builder
+        id: arm-builder
+        if: matrix.arch == 'arm64'
+        run: |
+          export BUILDX_CONFIG="$RUNNER_TEMP/arm-buildx"
+          builder="crawl4ai-arm64-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          docker buildx create --name "$builder" --driver docker-container \
+            --driver-opt memory=5g,cpu-period=100000,cpu-quota=200000,restart-policy=no
+          printf 'BUILDX_CONFIG=%s\nBUILDX_BUILDER=%s\n' "$BUILDX_CONFIG" "$builder" >> "$GITHUB_ENV"
+
       # --provenance/--sbom off: with attestations the result is an OCI index,
       # and `docker manifest create` refuses to nest one index inside another,
       # which silently drops the arch from the final list.
@@ -233,23 +244,15 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           reclaim_build_disk() {
-            if [ "$ARCH" = arm64 ]; then
-              # The ARM64 runner's 51G root disk needs repo-image cleanup;
-              # X64 may be the Dokploy host and must retain its rollback source.
-              docker images --filter=reference="${IMAGE}:*" --format '{{.ID}}' \
-                | xargs -r docker rmi || true
-              # Prior exports can leave untagged images outside the reference
-              # filter. Only prune stale, dangling Crawl4AI source images;
-              # Docker preserves every image still used by a container.
-              docker image prune -f --filter label=c4ai.version \
-                --filter label=org.opencontainers.image.revision --filter until=10m
-            fi
             docker builder prune -af --filter until=10m || true
             df -h /
           }
-          trap reclaim_build_disk EXIT
-          # Reclaim before Chromium export; the EXIT trap repeats after the build.
-          reclaim_build_disk
+          if [ "$ARCH" = amd64 ]; then
+            trap reclaim_build_disk EXIT
+            reclaim_build_disk
+          else
+            : "${BUILDX_BUILDER:?ARM64 requires its job builder}"
+          fi
 
           # Read the version from the package instead of hardcoding it. A literal
           # here goes stale on every release bump and silently mislabels the image.
@@ -268,6 +271,10 @@ jobs:
           # Docker owns layer-transfer retries; surface its terminal failure.
           docker buildx build "${build_args[@]}" --target runtime --push \
             -t "${IMAGE}:${GIT_SHA}-${ARCH}" .
+
+      - name: Release ARM64 job cache
+        if: always() && steps.arm-builder.outcome == 'success'
+        run: docker buildx rm "${BUILDX_BUILDER:?missing ARM64 job builder}"
 
       # The runners are long-lived and shared; without this the Nexus credential
       # stays in ~/.docker/config.json for whatever job lands here next.
