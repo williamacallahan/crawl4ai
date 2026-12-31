@@ -1154,41 +1154,29 @@ def test_ci_build_reclaims_repo_images_only_on_arm64():
     workflow = yaml.safe_load(
         (REPO_ROOT / ".github" / "workflows" / "ci-deploy.yml").read_text()
     )
-    build_script = next(
-        step["run"]
-        for step in workflow["jobs"]["build"]["steps"]
-        if step.get("name") == "Build and push ${{ matrix.arch }}"
-    )
+    steps = {step.get("name"): step for step in workflow["jobs"]["build"]["steps"]}
+    create_step = steps["Create ARM64 job builder"]
+    assert create_step["if"] == "matrix.arch == 'arm64'"
+    assert "docker buildx create" in create_step["run"]
+    assert "--driver docker-container" in create_step["run"]
+    assert "BUILDX_BUILDER=" in create_step["run"]
+    release_step = steps["Release ARM64 job cache"]
+    assert release_step["if"] == "always() && steps.arm-builder.outcome == 'success'"
+    assert 'docker buildx rm "${BUILDX_BUILDER:?missing ARM64 job builder}"' in release_step["run"]
 
+    build_script = steps["Build and push ${{ matrix.arch }}"]["run"]
     assert "reclaim_build_disk()" in build_script
-    arm64_guard = 'if [ "$ARCH" = arm64 ]; then'
-    arm64_cleanup = build_script.split(arm64_guard, maxsplit=1)[1]
-    arm64_cleanup = arm64_cleanup.split("\n  fi", maxsplit=1)[0]
-    assert build_script.count("trap reclaim_build_disk EXIT") == 1
-    assert build_script.count("reclaim_build_disk\n") == 1
-    assert build_script.count('docker images --filter=reference="${IMAGE}:*"') == 1
-    assert arm64_cleanup.count('docker images --filter=reference="${IMAGE}:*"') == 1
-    assert build_script.count("docker image prune") == 1
-    assert arm64_cleanup.count("docker image prune -f --filter label=c4ai.version") == 1
-    assert (
-        "--filter label=org.opencontainers.image.revision --filter until=10m"
-        in arm64_cleanup
-    )
-    assert "docker image prune -af" not in build_script
-    assert "docker image prune --all" not in build_script
-    assert "docker container prune" not in build_script
-    assert "docker volume prune" not in build_script
-    assert "docker builder prune" not in arm64_cleanup
-    assert build_script.index("reclaim_build_disk\n") < build_script.index(
-        "docker buildx build"
-    )
     assert "docker builder prune -af --filter until=10m" in build_script
-    assert "docker system prune" not in build_script
+    amd64_block = build_script.split('if [ "$ARCH" = amd64 ]; then', maxsplit=1)[1]
+    amd64_branch, rest = amd64_block.split("\nelse\n", maxsplit=1)
+    assert amd64_branch.count("trap reclaim_build_disk EXIT") == 1
+    assert amd64_branch.splitlines().count("  reclaim_build_disk") == 1
+    assert build_script.index("reclaim_build_disk\n") < build_script.index("docker buildx build")
+    assert ': "${BUILDX_BUILDER:?ARM64 requires its job builder}"' in rest.split("\nfi", maxsplit=1)[0]
+    for banned in ("docker image prune", "docker container prune", "docker volume prune", "docker system prune", "docker push ", "--load", "for attempt in"):
+        assert banned not in build_script
     assert build_script.count("--target browser-tests --output type=cacheonly") == 1
     assert build_script.count("--target runtime --push") == 1
-    assert "docker push " not in build_script
-    assert "--load" not in build_script
-    assert "for attempt in" not in build_script
 
 
 def test_coolify_keeps_external_durable_redis_without_client_only_password():
