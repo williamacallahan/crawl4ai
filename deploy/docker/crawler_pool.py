@@ -1233,7 +1233,48 @@ def _watch_renderers(crawler: AsyncWebCrawler, now: float) -> set[tuple[int, flo
     # Only a restart returns browser/GPU/utility/zygote growth (the permanent browser has
     # no idle TTL). Renderers are left out, or one heavy page would drain a fresh browser.
     tree_limit_bytes = WATCHDOG.browser_rss_mb * 1024 * 1024
-    if tree_rss_bytes > tree_limit_bytes and not getattr(manager, "_pool_recycle_pending", False):
+    kill_limit_bytes = WATCHDOG.browser_rss_kill_mb * 1024 * 1024
+    if tree_rss_bytes > kill_limit_bytes:
+        already_recorded = any(
+            kill.browser_pid == browser_pid and kill.renderer_pid == browser_pid
+            for kill in manager.renderer_kills
+        )
+        for victim in (browser_process, *descendants):
+            try:
+                victim.kill()  # psutil sends SIGKILL on the supported Linux image.
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            except OSError as error:
+                if error.errno in (errno.EMFILE, errno.ENFILE):
+                    logger.warning(
+                        "Renderer watchdog skipped killing browser_pid=%s due to fd exhaustion errno=%s (%s)",
+                        browser_pid,
+                        error.errno,
+                        errno.errorcode.get(error.errno, "unknown"),
+                    )
+                    continue
+                raise
+        if not already_recorded:
+            RENDERER_KILLS["rss"] += 1
+            RENDERER_KILL_METRIC.labels(reason="rss").inc()
+            logger.warning(
+                "Killed browser process tree pid=%s: non-renderer rss_bytes=%s > %s",
+                browser_pid,
+                tree_rss_bytes,
+                kill_limit_bytes,
+            )
+            manager.renderer_kills.append(RendererKill(
+                killed_at=now,
+                reason="rss",
+                renderer_pid=browser_pid,
+                browser_pid=browser_pid,
+                rss_bytes=tree_rss_bytes,
+                rss_limit_bytes=kill_limit_bytes,
+            ))
+        if not getattr(manager, "_pool_recycle_pending", False):
+            BROWSER_RECYCLE_METRIC.labels(reason="browser_tree_rss").inc()
+            manager.request_pool_recycle("browser process tree rss limit")
+    elif tree_rss_bytes > tree_limit_bytes and not getattr(manager, "_pool_recycle_pending", False):
         logger.warning("Recycling browser pid=%s: non-renderer rss_bytes=%s > %s",
                        browser_pid, tree_rss_bytes, tree_limit_bytes)
         BROWSER_RECYCLE_METRIC.labels(reason="browser_tree_rss").inc()

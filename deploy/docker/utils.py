@@ -354,6 +354,7 @@ class BrowserWatchdogSettings:
     renderer_cpu_seconds: float = 65.0
     renderer_rss_mb: int = 1152
     browser_rss_mb: int = 600
+    browser_rss_kill_mb: int = 2048
     browser_probe_timeout_seconds: float = 5.0
     consecutive_failure_limit: int = 3
     renderer_crash_limit: int = 2

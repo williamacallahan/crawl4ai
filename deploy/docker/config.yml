@@ -178,6 +178,11 @@ crawler:
       # ~52-60, network ~73-87, zygote ~57-87), so this leaves ~210 MiB of
       # growth before the browser drains and restarts, permanent included.
       browser_rss_mb: 600
+      # Hard ceiling for non-renderer RSS (browser, GPU, utility, zygote).
+      # Polite drains wait for active pages, so a ballooning main browser
+      # process is SIGKILLed here with renderer_memory_limit well below the
+      # 4 GiB container memory limit.
+      browser_rss_kill_mb: 2048
       browser_probe_timeout_seconds: 5.0
       consecutive_failure_limit: 3
       # Recycle after N unexpected renderer crashes on a live browser even if

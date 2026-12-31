@@ -401,7 +401,9 @@ def test_non_renderer_rss_over_cap_drains_and_restarts(
 
 @pytest.mark.parametrize("field,value", [
     ("renderer_cpu_cores", True), ("renderer_cpu_seconds", 0),
-    ("renderer_rss_mb", 1.5), ("consecutive_failure_limit", -1),
+    ("renderer_rss_mb", 1.5), ("browser_rss_kill_mb", 0),
+    ("browser_rss_kill_mb", 1.5), ("browser_rss_kill_mb", True),
+    ("consecutive_failure_limit", -1),
     ("interval_seconds", float("inf")), ("browser_probe_timeout_seconds", "5"),
 ])
 def test_watchdog_settings_reject_invalid_values(field, value):
@@ -412,6 +414,7 @@ def test_watchdog_settings_reject_invalid_values(field, value):
 
 def test_server_resource_settings_and_defaults():
     assert BrowserWatchdogSettings.from_config({}).renderer_rss_mb == 1152
+    assert BrowserWatchdogSettings.from_config({}).browser_rss_kill_mb == 2048
     assert CrawlResourceSettings.from_config({}).max_iframes == 20
     with pytest.raises(ValueError, match="max_iframes"):
         CrawlResourceSettings.from_config({"crawler": {"base_config": {"max_iframes": 0}}})

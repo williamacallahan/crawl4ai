@@ -1208,8 +1208,30 @@ class BrowserManager:
         if len(candidates) != 1:
             return None
         kill = candidates[0]
-        self.renderer_kills.remove(kill)
+        # Keep browser-wide watchdog kills visible so every in-flight page reports the limit.
+        if kill.renderer_pid != kill.browser_pid:
+            self.renderer_kills.remove(kill)
         return kill
+
+    def active_browser_kill(
+        self,
+        browser_pid: Optional[int],
+        *,
+        now: Optional[float] = None,
+        window: float = 120.0,
+    ) -> Optional[RendererKill]:
+        """Return a recent browser-wide watchdog kill for ``browser_pid``."""
+        if browser_pid is None:
+            return None
+        current = time.monotonic() if now is None else now
+        for kill in reversed(self.renderer_kills):
+            if (
+                kill.browser_pid == browser_pid
+                and kill.renderer_pid == browser_pid
+                and 0 <= current - kill.killed_at <= window
+            ):
+                return kill
+        return None
 
     def record_target_crash(
         self,
