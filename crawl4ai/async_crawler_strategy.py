@@ -369,14 +369,18 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
 
     def _raise_if_page_crashed(self, page: BrowserPage) -> None:
         crash_errors = getattr(self, "_page_crash_errors", None)
-        if not isinstance(crash_errors, dict):
-            return
-        try:
-            error = crash_errors.get(page)
-        except TypeError:
-            return
-        if error is not None:
-            raise error
+        if isinstance(crash_errors, dict):
+            try:
+                error = crash_errors.get(page)
+            except TypeError:
+                error = None
+            if error is not None:
+                raise error
+        manager = getattr(self, "browser_manager", None)
+        if isinstance(manager, BrowserManager):
+            kill = manager.active_browser_kill(manager.browser_pid)
+            if kill is not None:
+                raise RendererResourceLimitError(kill)
 
     _PAINT_SETTLE_JS = """
         () => new Promise(resolve => {
@@ -2014,16 +2018,33 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                          or (cancelled and deadline is not None
                              and asyncio.get_running_loop().time() >= deadline))
             crashed = renderer_crashed or cdp_target_crash is not None
-            if page is not None and not crashed and (timed_out or cancelled):
+            effective_browser_pid = (
+                browser_pid if browser_pid is not None
+                else getattr(self.browser_manager, "browser_pid", None)
+            )
+            browser_kill = (
+                self.browser_manager.active_browser_kill(effective_browser_pid)
+                if isinstance(self.browser_manager, BrowserManager) else None
+            )
+            if renderer_kill is None and browser_kill is not None:
+                renderer_kill = browser_kill
+            closed = (
+                "target closed" in failure
+                or "targetclosed" in failure
+                or "has been closed" in failure
+            )
+            if page is not None and not crashed and browser_kill is None and (timed_out or cancelled):
                 await self._terminate_page(page, config.page_termination_timeout, execution_session)
             # Only faults of the browser itself count toward replacing it: a
             # batch of slow or dead target sites times out together, and
             # counting those recycled healthy browsers under live crawls.
-            if crashed or "target closed" in failure or "targetclosed" in failure or "has been closed" in failure:
+            if crashed or closed:
                 if renderer_kill is None:
                     self.browser_manager.consecutive_failures += 1
             if crashed:
-                crash_info = await _resolve_crash_telemetry(allow_yield=not cancelled)
+                crash_info = await _resolve_crash_telemetry(
+                    allow_yield=(not cancelled and browser_kill is None)
+                )
                 if renderer_kill is not None:
                     if isinstance(error, RendererResourceLimitError) and error.telemetry is crash_info:
                         _attach_failure_telemetry(error, {**telemetry, "hop": "renderer"})
@@ -2037,11 +2058,16 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 err = RendererCrashError("Target page crashed", telemetry=crash_info)
                 _attach_failure_telemetry(err, {**telemetry, "hop": "renderer"})
                 raise err from error
-            closed = (
-                "target closed" in failure
-                or "targetclosed" in failure
-                or "has been closed" in failure
-            )
+            if isinstance(error, RendererResourceLimitError):
+                if error.telemetry is None:
+                    error.telemetry = await _resolve_crash_telemetry(allow_yield=False)
+                _attach_failure_telemetry(error, {**telemetry, "hop": "renderer"})
+                raise
+            if browser_kill is not None and (closed or timed_out or cancelled):
+                crash_info = await _resolve_crash_telemetry(allow_yield=False)
+                err = RendererResourceLimitError(browser_kill, telemetry=crash_info)
+                _attach_failure_telemetry(err, {**telemetry, "hop": "renderer"})
+                raise err from error
             if closed and self.browser_manager.tearing_down:
                 # The pool is deliberately draining this browser (a renderer
                 # kill, a resource-driven recycle, or teardown), so a page,
