@@ -8,8 +8,6 @@ that saves non-HTML responses to disk and populates downloaded_files.
 import os
 import sys
 import asyncio
-import tempfile
-import shutil
 import json
 import socket
 
@@ -21,7 +19,7 @@ parent_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, parent_dir)
 
 from crawl4ai.async_crawler_strategy import AsyncHTTPCrawlerStrategy
-from crawl4ai.async_configs import HTTPCrawlerConfig, CrawlerRunConfig
+from crawl4ai.async_configs import HTTPCrawlerConfig
 
 
 # ---------------------------------------------------------------------------
@@ -128,8 +126,8 @@ class _TestServer:
 
 async def _crawl(server, path, downloads_dir=None):
     config = HTTPCrawlerConfig(downloads_path=downloads_dir)
-    strategy = AsyncHTTPCrawlerStrategy(browser_config=config)
-    return await strategy.crawl(server.url(path))
+    async with AsyncHTTPCrawlerStrategy(browser_config=config) as strategy:
+        return await strategy.crawl(server.url(path))
 
 
 # ---------------------------------------------------------------------------
@@ -155,7 +153,7 @@ class TestHTMLPassthrough:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
 
 class TestTextFileDownloads:
@@ -182,7 +180,7 @@ class TestTextFileDownloads:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
     def test_csv_without_disposition(self, tmp_path):
         async def _test():
@@ -200,7 +198,7 @@ class TestTextFileDownloads:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
     def test_json_download(self, tmp_path):
         async def _test():
@@ -218,7 +216,7 @@ class TestTextFileDownloads:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
     def test_plain_text(self, tmp_path):
         async def _test():
@@ -234,7 +232,7 @@ class TestTextFileDownloads:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
     def test_xml_download(self, tmp_path):
         async def _test():
@@ -250,7 +248,7 @@ class TestTextFileDownloads:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
     def test_csv_filename_from_url(self, tmp_path):
         async def _test():
@@ -266,7 +264,7 @@ class TestTextFileDownloads:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
 
 class TestBinaryFileDownloads:
@@ -292,7 +290,7 @@ class TestBinaryFileDownloads:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
     def test_binary_no_filename(self, tmp_path):
         async def _test():
@@ -311,7 +309,7 @@ class TestBinaryFileDownloads:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
 
 class TestEdgeCases:
@@ -332,7 +330,7 @@ class TestEdgeCases:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
     def test_default_downloads_path(self, tmp_path):
         async def _test():
@@ -351,7 +349,7 @@ class TestEdgeCases:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
     def test_response_headers_contain_content_type(self, tmp_path):
         async def _test():
@@ -365,7 +363,7 @@ class TestEdgeCases:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
     def test_status_code_preserved(self, tmp_path):
         async def _test():
@@ -379,7 +377,7 @@ class TestEdgeCases:
             finally:
                 await srv.stop()
 
-        asyncio.get_event_loop().run_until_complete(_test())
+        asyncio.run(_test())
 
 
 class TestDetectionHelpers:

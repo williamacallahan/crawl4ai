@@ -628,6 +628,9 @@ def format_renderer_crash_fields(
 class CorrelatedError(str):
     """Client-safe detail paired with its private log correlation id and telemetry."""
 
+    correlation_id: str | None
+    failure_telemetry: Mapping[str, str | int] | None
+
     def __new__(
         cls,
         detail: str,
@@ -1166,7 +1169,7 @@ def resolve_job_exception_telemetry(
     status_code = getattr(error, "status_code", None)
     err_ft = getattr(error, "failure_telemetry", None)
     err_crash = getattr(error, "telemetry", None)
-    if hasattr(err_crash, "to_dict"):
+    if err_crash is not None and hasattr(err_crash, "to_dict"):
         err_crash = err_crash.to_dict()
     override = RETRY_BUDGET_EXHAUSTED if (is_last_attempt and retryable) else None
     return resolve_failure_telemetry(
@@ -1321,11 +1324,14 @@ def public_crawl_error(
     )
 
 
-def datetime_handler(obj: any) -> Optional[str]:
+def datetime_handler(timestamp: object) -> str:
     """Handle datetime serialization for JSON."""
-    if hasattr(obj, 'isoformat'):
-        return obj.isoformat()
-    raise TypeError(f"Object of type {type(obj)} is not JSON serializable")
+    isoformat = getattr(timestamp, "isoformat", None)
+    if callable(isoformat):
+        encoded = isoformat()
+        if isinstance(encoded, str):
+            return encoded
+    raise TypeError(f"Object of type {type(timestamp)} is not JSON serializable")
 
 def should_cleanup_task(created_at: str, ttl_seconds: int = 3600) -> bool:
     """Return whether ``created_at`` is older than ``ttl_seconds``.

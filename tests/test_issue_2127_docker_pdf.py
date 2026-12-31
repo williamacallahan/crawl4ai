@@ -1,11 +1,7 @@
 import importlib
+import tomllib
 from pathlib import Path
 from unittest.mock import AsyncMock
-
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10
-    import tomli as tomllib
 
 import pytest
 from packaging.requirements import Requirement

@@ -12,13 +12,11 @@ from fastapi import HTTPException
 ROOT = Path(__file__).resolve().parent.parent
 
 def _crawler_config_payload(with_pdf_strategy):
-    params = {"cache_mode": "bypass"}
-    if with_pdf_strategy:
-        params["scraping_strategy"] = {
-            "type": "PDFContentScrapingStrategy",
-            "params": {},
-        }
-    return {"type": "CrawlerRunConfig", "params": params}
+    strategy = {"type": "PDFContentScrapingStrategy", "params": {}}
+    return {
+        "type": "CrawlerRunConfig",
+        "params": {"cache_mode": "bypass", **({"scraping_strategy": strategy} if with_pdf_strategy else {})},
+    }
 
 
 @pytest.fixture
@@ -169,7 +167,7 @@ def redirect_server():
                 self.end_headers()
                 self.wfile.write(pdf_bytes)
 
-        def log_message(self, *args):
+        def log_message(self, format: str, *args: object) -> None:
             pass
 
     with socket.socket() as s:

@@ -14,7 +14,19 @@ from abc import ABC, abstractmethod
 from functools import partial
 from io import BytesIO
 from types import MappingProxyType
-from typing import Any, AsyncGenerator, Callable, Dict, Final, List, Optional, Union
+from typing import (
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    Dict,
+    Final,
+    List,
+    Literal,
+    Optional,
+    Union,
+    cast,
+)
 from urllib.parse import quote, urldefrag, urlparse
 
 import aiofiles
@@ -22,7 +34,23 @@ import aiohttp
 import chardet
 from aiohttp.client import ClientTimeout
 from PIL import Image
-from playwright.async_api import Error, Page
+from patchright.async_api import BrowserContext as PatchrightContext
+from patchright.async_api import Download as PatchrightDownload
+from patchright.async_api import Frame as PatchrightFrame
+from patchright.async_api import Page as PatchrightPage
+from patchright.async_api import Request as PatchrightRequest
+from patchright.async_api import Response as PatchrightResponse
+from playwright.async_api import (
+    BrowserContext,
+    CDPSession,
+    Download,
+    Error,
+    Frame,
+    Page,
+    Request,
+    Response,
+    ViewportSize,
+)
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from .async_configs import (
@@ -56,6 +84,32 @@ from .robots_navigation import RobotsNavigation
 from .ssl_certificate import SSLCertificate
 from .user_agent_generator import UAGen, ValidUAGenerator
 from .utils import RobotsParser, RobotsPolicyRefusal
+
+
+BrowserPage = Page | PatchrightPage
+BrowserRequest = Request | PatchrightRequest
+BrowserResponse = Response | PatchrightResponse
+BrowserDownload = Download | PatchrightDownload
+BrowserFrame = Frame | PatchrightFrame
+BrowserHook = Callable[..., object]
+
+
+async def _new_page_cdp_session(
+    context: BrowserContext | PatchrightContext, page: BrowserPage
+) -> CDPSession:
+    # The allocator returns a page and context from the same driver. The two
+    # generated APIs expose the same CDP send, event, and detach interface, but
+    # Python's type checker cannot correlate the separately typed arguments.
+    attach = cast(Callable[[BrowserPage], Awaitable[CDPSession]], context.new_cdp_session)
+    return await attach(page)
+
+
+def _navigation_wait_until(
+    wait_until: str | None,
+) -> Literal['commit', 'domcontentloaded', 'load', 'networkidle'] | None:
+    if wait_until is None or wait_until in ('commit', 'domcontentloaded', 'load', 'networkidle'):
+        return wait_until
+    raise Error("Unsupported navigation wait condition")
 
 
 # What a page that is still loading leaves of its crawl's time for its picture.
@@ -189,7 +243,7 @@ def _attach_failure_telemetry(
     if status_code is not None and snapshot.get("status_code") is None:
         snapshot["status_code"] = status_code
     try:
-        error.failure_telemetry = snapshot  # type: ignore[attr-defined]
+        setattr(error, "failure_telemetry", snapshot)
     except (AttributeError, TypeError):
         pass
 
@@ -202,10 +256,11 @@ def _interrupted_step(error: BaseException) -> str:
     """
     package = os.path.dirname(os.path.abspath(__file__))
     budget = os.path.join(package, "browser_budget.py")
-    chain = []
-    while error is not None and error not in chain:
-        chain.append(error)
-        error = error.__cause__ or error.__context__
+    chain: list[BaseException] = []
+    current: BaseException | None = error
+    while current is not None and current not in chain:
+        chain.append(current)
+        current = current.__cause__ or current.__context__
     # The cancellation is what the expired budget delivered into the step.
     cancellations = [e for e in chain if isinstance(e, asyncio.CancelledError)]
     for exception in cancellations[:1] + list(reversed(chain)):
@@ -260,7 +315,11 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
     """
 
     def __init__(
-        self, browser_config: BrowserConfig = None, logger: AsyncLogger = None, browser_adapter: BrowserAdapter = None, **kwargs
+        self,
+        browser_config: BrowserConfig | None = None,
+        logger: AsyncLogger | None = None,
+        browser_adapter: BrowserAdapter | None = None,
+        **kwargs,
     ):
         """
         Initialize the AsyncPlaywrightCrawlerStrategy with a browser configuration.
@@ -289,7 +348,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         self._page_crash_errors = {}
 
         # Initialize hooks system
-        self.hooks = {
+        self.hooks: dict[str, BrowserHook | None] = {
             "on_browser_created": None,
             "on_page_context_created": None,
             "on_user_agent_updated": None,
@@ -308,7 +367,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             use_undetected=isinstance(self.adapter, UndetectedAdapter)
         )
 
-    def _raise_if_page_crashed(self, page: Page) -> None:
+    def _raise_if_page_crashed(self, page: BrowserPage) -> None:
         crash_errors = getattr(self, "_page_crash_errors", None)
         if not isinstance(crash_errors, dict):
             return
@@ -350,7 +409,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
 
     async def _wait_for_paint_settle(
         self,
-        page: Page,
+        page: BrowserPage,
         *,
         wait_for_load: bool = True,
         load_timeout_ms: int = 5000,
@@ -447,7 +506,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         )
         await self.browser_manager.kill_session(session_id)
 
-    def set_hook(self, hook_type: str, hook: Callable):
+    def set_hook(self, hook_type: str, hook: BrowserHook) -> None:
         """
         Set a hook function for a specific hook type. Following are list of hook types:
         - on_browser_created: Called when a new browser instance is created.
@@ -531,7 +590,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         self.browser_config.headers.update(headers)
         self._custom_headers_set = True
 
-    async def smart_wait(self, page: Page, wait_for: str, timeout: float = 30000):
+    async def smart_wait(self, page: BrowserPage, wait_for: str, timeout: float = 30000):
         """
         Wait for a condition in a smart way. This functions works as below:
 
@@ -596,7 +655,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                             )
 
     async def csp_compliant_wait(
-        self, page: Page, user_wait_function: str, timeout: float = 30000
+        self, page: BrowserPage, user_wait_function: str, timeout: float = 30000
     ):
         """
         Wait for a condition in a CSP-compliant way.
@@ -641,7 +700,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             # For timeout or other cases, just return False
             return False
 
-    async def process_iframes(self, page, max_iframes: int = 20):
+    async def process_iframes(self, page: BrowserPage, max_iframes: int = 20) -> BrowserPage:
         """
         Process iframes on a page. This function will extract the content of each iframe and replace it with a div containing the extracted content.
 
@@ -849,7 +908,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             page_deadline.reset(token)
 
     @staticmethod
-    async def _settled_content(page: Page) -> str:
+    async def _settled_content(page: BrowserPage) -> str:
         """Read the document a navigation in progress settles on.
 
         Site script can navigate after the readiness checks pass; Chromium then
@@ -868,13 +927,15 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     raise
             await within_page_budget(page.wait_for_load_state("domcontentloaded"))
 
-    async def _terminate_page(self, page: Page, timeout: float, session=None) -> None:
+    async def _terminate_page(
+        self, page: BrowserPage, timeout: float, session: CDPSession | None = None
+    ) -> None:
         """Interrupt through a session attached before site JavaScript can wedge it."""
         if getattr(self.browser_config, "browser_type", None) != "chromium":
             return
         try:
             async def terminate():
-                target = session or await page.context.new_cdp_session(page)
+                target = session or await _new_page_cdp_session(page.context, page)
                 await target.send("Runtime.terminateExecution")
             await asyncio.wait_for(terminate(), timeout)
         except asyncio.TimeoutError:
@@ -937,21 +998,18 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         # client hint therefore live only in these locals, threaded into
         # ``get_page`` and the page headers below; writing them back to the
         # shared config would leak them into every later crawl that sets none.
-        ua_changed = False
         override_ua = None
-        override_hint = None
         if not self.browser_config.use_persistent_context:
             user_agent_to_override = config.user_agent
             if user_agent_to_override:
                 override_ua = user_agent_to_override
-                ua_changed = True
             elif config.magic or config.user_agent_mode == "random":
                 override_ua = ValidUAGenerator().generate(
                     **(config.user_agent_generator_config or {})
                 )
-                ua_changed = True
-        if ua_changed:
-            override_hint = UAGen.generate_client_hints(override_ua)
+        override_hint = (
+            UAGen.generate_client_hints(override_ua) if override_ua is not None else None
+        )
 
         if robots_parser is not None and (
             self.browser_config.browser_type != "chromium"
@@ -967,9 +1025,17 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             telemetry["phase"] = "robots_check"
             _attach_failure_telemetry(refusal, telemetry)
             raise refusal
-        page = None
-        context = None
-        execution_session = None
+        page: BrowserPage | None = None
+        execution_session: CDPSession | None = None
+        network_listeners: list[tuple[
+            str,
+            Callable[[BrowserRequest], Awaitable[None]] | Callable[[BrowserResponse], Awaitable[None]],
+        ]] = []
+        handle_console: Callable[..., object] | None = None
+        handle_error: Callable[..., object] | None = None
+        console_capture_started = False
+        download_listener: Callable[[BrowserDownload], None] | None = None
+        inflight_downloads: set[asyncio.Task[None]] = set()
         robots_navigation = None
         renderer_crashed = False
         browser_pid = None
@@ -1038,12 +1104,16 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             )
             return crash_telemetry
 
-        def on_document_response(response):
+        def on_document_response(response: BrowserResponse) -> None:
             nonlocal navigation_response
-            if response.request.is_navigation_request() and response.frame == page.main_frame:
+            if (
+                page is not None
+                and response.request.is_navigation_request()
+                and response.frame == page.main_frame
+            ):
                 navigation_response = response
 
-        def on_document_commit(frame):
+        def on_document_commit(frame: BrowserFrame) -> None:
             nonlocal document_response, navigation_response
             if page is None or frame != page.main_frame:
                 return
@@ -1057,11 +1127,17 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 ):
                     document_response = navigation_response
                     if preview is not None and execution_session is not None:
-                        preview.navigate(execution_session, document_response, hide_ads=self.browser_config.avoid_ads,
-                                         hide_consent=config.remove_consent_popups)
+                        # Both drivers supply the same ok, headers, and url properties used by Preview.
+                        preview.navigate(
+                            execution_session, cast(Response, document_response),
+                            hide_ads=self.browser_config.avoid_ads,
+                            hide_consent=config.remove_consent_popups,
+                        )
                 navigation_response = None
 
-        def on_document_request_failed(request):
+        def on_document_request_failed(request: BrowserRequest) -> None:
+            if page is None:
+                return
             try:
                 is_nav = request.is_navigation_request()
                 frame = request.frame
@@ -1085,7 +1161,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     telemetry["redirect_hops"] = hops
                 telemetry.setdefault("hop", "target")
 
-        def on_crash(crashed_page):
+        def on_crash(crashed_page: BrowserPage) -> None:
             nonlocal renderer_crashed, crashed_at, crash_cleanup, renderer_kill
             renderer_crashed = True
             crashed_at = time.monotonic()
@@ -1115,13 +1191,15 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             # distinct cached contexts). This closes the concurrent
             # cross-crawl UA-leak at the context-creation surface; the locals
             # captured above close the page-level set_extra_http_headers race.
-            # When ``ua_changed`` is False, ``override_ua`` / ``override_hint``
-            # are ``None`` and ``get_page`` falls back to ``self.config``.
-            page, context = await self.browser_manager.get_page(
+            # With no override, get_page falls back to the browser config.
+            page, allocated_context = await self.browser_manager.get_page(
                 crawlerRunConfig=config,
-                user_agent=override_ua if ua_changed else None,
-                browser_hint=override_hint if ua_changed else None,
+                user_agent=override_ua,
+                browser_hint=override_hint,
             )
+            # A successful allocation returns the context that owns this page,
+            # not the Browser value held by default_context in unmanaged mode.
+            context = cast(BrowserContext | PatchrightContext, allocated_context)
             browser_pid = self.browser_manager.browser_pid
 
             # Playwright evaluate promises can remain pending after SIGKILL.
@@ -1133,7 +1211,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             # Attaching CDP to an already-busy renderer can itself hang. Attach
             # while this page is still blank, before hooks/navigation run JS.
             if getattr(self.browser_config, "browser_type", None) == "chromium":
-                execution_session = await within_page_budget(context.new_cdp_session(page))
+                execution_session = await within_page_budget(_new_page_cdp_session(context, page))
                 if execution_session is not None:
                     on_fn = getattr(execution_session, "on", None)
                     if callable(on_fn) and not inspect.iscoroutinefunction(on_fn):
@@ -1147,9 +1225,9 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             # context creation reach the wire. Per-crawl UA locals are applied
             # last so a concurrent crawl cannot overwrite this crawl's values.
             configured_headers = getattr(self.browser_config, "headers", {})
-            if ua_changed or getattr(self, "_custom_headers_set", False):
+            if override_ua is not None or getattr(self, "_custom_headers_set", False):
                 combined_headers = dict(configured_headers)
-                if ua_changed:
+                if override_ua is not None and override_hint is not None:
                     combined_headers = merge_headers(
                         combined_headers,
                         {"User-Agent": override_ua, "sec-ch-ua": override_hint},
@@ -1195,7 +1273,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             if config.override_navigator or config.simulate_user or config.magic:
                 if not getattr(context, '_crawl4ai_nav_overrider_injected', False):
                     await context.add_init_script(load_js_script("navigator_overrider"))
-                    context._crawl4ai_nav_overrider_injected = True
+                    setattr(context, "_crawl4ai_nav_overrider_injected", True)
 
             # Force-open closed shadow roots — same guard against duplication
             if config.flatten_shadow_dom:
@@ -1206,14 +1284,14 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                             return _origAttachShadow.call(this, {...init, mode: 'open'});
                         };
                     """)
-                    context._crawl4ai_shadow_dom_injected = True
+                    setattr(context, "_crawl4ai_shadow_dom_injected", True)
 
             # Call hook after page creation
             await self.execute_hook("on_page_context_created", page, context=context, config=config)
 
             # Network Request Capturing
             if config.capture_network_requests:
-                async def handle_request_capture(request):
+                async def handle_request_capture(request: BrowserRequest) -> None:
                     try:
                         post_data_str = None
                         try:
@@ -1243,7 +1321,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                             self.logger.warning(f"Error capturing request details for {request.url}: {e}", tag="CAPTURE")
                         captured_requests.append({"event_type": "request_capture_error", "url": request.url, "error": str(e), "timestamp": time.time()})
 
-                async def handle_response_capture(response):
+                async def handle_response_capture(response: BrowserResponse) -> None:
                     try:
                         try:
                             # body = await response.body()
@@ -1273,7 +1351,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                             self.logger.warning(f"Error capturing response details for {response.url}: {e}", tag="CAPTURE")
                         captured_requests.append({"event_type": "response_capture_error", "url": response.url, "error": str(e), "timestamp": time.time()})
 
-                async def handle_request_failed_capture(request):
+                async def handle_request_failed_capture(request: BrowserRequest) -> None:
                      try:
                         captured_requests.append({
                             "event_type": "request_failed",
@@ -1289,13 +1367,15 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                         captured_requests.append({"event_type": "request_failed_capture_error", "url": request.url, "error": str(e), "timestamp": time.time()})
 
                 page.on("request", handle_request_capture)
+                network_listeners.append(("request", handle_request_capture))
                 page.on("response", handle_response_capture)
+                network_listeners.append(("response", handle_response_capture))
                 page.on("requestfailed", handle_request_failed_capture)
+                network_listeners.append(("requestfailed", handle_request_failed_capture))
 
             # Console Message Capturing
-            handle_console = None
-            handle_error = None
             if config.capture_console_messages:
+                console_capture_started = True
                 # Set up console capture using adapter
                 handle_console = await self.adapter.setup_console_capture(page, captured_console)
                 handle_error = await self.adapter.setup_error_capture(page, captured_console)
@@ -1317,21 +1397,14 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             # so any download still in flight at crawl boundary can be
             # cancelled / awaited before the next crawl resets
             # `self._downloaded_files`.
-            handle_download = None
-            _inflight_downloads: set = set()
             if self.browser_config.accept_downloads:
-                async def _on_download(download):
-                    try:
-                        await self._handle_download(download)
-                    finally:
-                        _inflight_downloads.discard(asyncio.current_task())
-
-                def handle_download(download):
-                    task = asyncio.create_task(_on_download(download))
-                    _inflight_downloads.add(task)
-                    task.add_done_callback(_inflight_downloads.discard)
+                def handle_download(download: BrowserDownload) -> None:
+                    task = asyncio.create_task(self._handle_download(download))
+                    inflight_downloads.add(task)
+                    task.add_done_callback(inflight_downloads.discard)
 
                 page.on("download", handle_download)
+                download_listener = handle_download
 
             # Handle page navigation and content loading
             if not config.js_only:
@@ -1352,7 +1425,9 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                         # raw:// or raw:
                         html_content = url[6:] if url.startswith("raw://") else url[4:]
 
-                    await page.set_content(html_content, wait_until=config.wait_until)
+                    await page.set_content(
+                        html_content, wait_until=_navigation_wait_until(config.wait_until)
+                    )
                     response = None
                     # For raw: URLs, only use base_url if provided; don't fall back to the raw HTML string
                     redirected_url = config.base_url
@@ -1374,7 +1449,9 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
 
                         telemetry["phase"] = "navigation"
                         response = await page.goto(
-                            url, wait_until=config.wait_until, timeout=config.page_timeout
+                            url,
+                            wait_until=_navigation_wait_until(config.wait_until),
+                            timeout=config.page_timeout,
                         )
                         redirected_url = response.url if response else page.url
                         redirected_status_code = response.status if response else None
@@ -1585,7 +1662,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     )
 
                     scale = min(target_width / page_width, target_height / page_height)
-                    cdp = await page.context.new_cdp_session(page)
+                    cdp = await _new_page_cdp_session(page.context, page)
                     await cdp.send(
                         "Emulation.setDeviceMetricsOverride",
                         {
@@ -1719,7 +1796,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             if config.process_iframes or config.remove_consent_popups or config.remove_overlay_elements:
                 telemetry["phase"] = "dom_processing"
             if config.process_iframes:
-                page = await within_page_budget(self.process_iframes(page, config.max_iframes))
+                await within_page_budget(self.process_iframes(page, config.max_iframes))
 
             # Handle CMP/consent popup removal (before generic overlay removal)
             if config.remove_consent_popups:
@@ -1836,7 +1913,8 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 )
 
             # Define delayed content getter
-            async def get_delayed_content(delay: float = 5.0) -> str:
+            async def get_delayed_content(delay: float | None = None) -> str:
+                delay = 5.0 if delay is None else delay
                 self.logger.info(
                     message="Waiting for {delay} seconds before retrieving content for {url}",
                     tag="INFO",
@@ -1883,11 +1961,11 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 )
                 raise err
             self.browser_manager.consecutive_failures = 0
+            assert status_code is not None, "Navigation did not supply a status code"
             response_failure_telemetry = None
             if not html or not html.strip():
                 response_failure_telemetry = {**telemetry, "phase": "html_capture"}
-                if status_code is not None:
-                    response_failure_telemetry["status_code"] = status_code
+                response_failure_telemetry["status_code"] = status_code
             elif any(
                 telemetry.get(key) is not None
                 for key in ("redirect_hops", "failed_request_url", "requestfailed_error")
@@ -2000,11 +2078,9 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                             pass
                     if crash_cleanup is not None:
                         await asyncio.shield(crash_cleanup)
-                    if config.capture_network_requests:
-                        page.remove_listener("request", handle_request_capture)
-                        page.remove_listener("response", handle_response_capture)
-                        page.remove_listener("requestfailed", handle_request_failed_capture)
-                    if config.capture_console_messages:
+                    for event, listener in network_listeners:
+                        page.remove_listener(event, listener)
+                    if console_capture_started:
                         final_messages = await asyncio.wait_for(
                             self.adapter.cleanup_console_capture(page, handle_console, handle_error),
                             PAGE_CLOSE_SECONDS,
@@ -2015,13 +2091,13 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     # this, the handler (a fresh closure per crawl) would
                     # accumulate on a reused page, firing N times on the Nth
                     # crawl and leaking closures for the lifetime of the page.
-                    if self.browser_config.accept_downloads and handle_download is not None:
-                        page.remove_listener("download", handle_download)
-                        for task in list(_inflight_downloads):
+                    if download_listener is not None:
+                        page.remove_listener("download", download_listener)
+                        for task in list(inflight_downloads):
                             task.cancel()
-                        if _inflight_downloads:
+                        if inflight_downloads:
                             await asyncio.wait_for(
-                                asyncio.gather(*_inflight_downloads, return_exceptions=True),
+                                asyncio.gather(*inflight_downloads, return_exceptions=True),
                                 PAGE_CLOSE_SECONDS,
                             )
                 except asyncio.CancelledError:
@@ -2049,8 +2125,9 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 if cleanup_cancelled:
                     raise asyncio.CancelledError
 
-    # async def _handle_full_page_scan(self, page: Page, scroll_delay: float = 0.1):
-    async def _handle_full_page_scan(self, page: Page, scroll_delay: float = 0.1, max_scroll_steps: Optional[int] = None):
+    async def _handle_full_page_scan(
+        self, page: BrowserPage, scroll_delay: float = 0.1, max_scroll_steps: int | None = None
+    ):
         """
         Helper method to handle full page scanning.
 
@@ -2075,14 +2152,14 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         try:
             viewport_size = page.viewport_size
             if viewport_size is None:
-                await page.set_viewport_size(
-                    {"width": self.browser_config.viewport_width, "height": self.browser_config.viewport_height}
-                )
-                viewport_size = page.viewport_size
+                default_viewport: ViewportSize = {
+                    "width": self.browser_config.viewport_width,
+                    "height": self.browser_config.viewport_height,
+                }
+                await page.set_viewport_size(default_viewport)
+                viewport_size = default_viewport
 
-            viewport_height = viewport_size.get(
-                "height", self.browser_config.viewport_height
-            )
+            viewport_height = viewport_size.get("height", self.browser_config.viewport_height)
             current_position = viewport_height
 
             # await page.evaluate(f"window.scrollTo(0, {current_position})")
@@ -2132,7 +2209,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             # await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
             await self.safe_scroll(page, 0, total_height)
 
-    async def _handle_virtual_scroll(self, page: Page, config: "VirtualScrollConfig"):
+    async def _handle_virtual_scroll(self, page: BrowserPage, config: "VirtualScrollConfig"):
         """
         Handle virtual scroll containers (e.g., Twitter-like feeds) by capturing
         content at different scroll positions and merging unique elements.
@@ -2301,7 +2378,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             )
             # Continue with normal flow even if virtual scroll fails
 
-    async def _handle_download(self, download):
+    async def _handle_download(self, download: BrowserDownload) -> None:
         """
         Handle file downloads.
 
@@ -2354,7 +2431,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 params={"error": str(e)},
             )
 
-    async def remove_overlay_elements(self, page: Page) -> None:
+    async def remove_overlay_elements(self, page: BrowserPage) -> None:
         """
         Removes popup overlays, modals, cookie notices, and other intrusive elements from the page.
 
@@ -2389,7 +2466,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 params={"error": str(e)},
             )
 
-    async def remove_consent_popups(self, page: Page) -> None:
+    async def remove_consent_popups(self, page: BrowserPage) -> None:
         """
         Removes GDPR/cookie consent popups from known CMP providers (OneTrust, Cookiebot,
         TrustArc, Quantcast, Didomi, Usercentrics, Sourcepoint, Klaro, Osano, Iubenda,
@@ -2433,7 +2510,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 params={"error": str(e)},
             )
 
-    async def export_pdf(self, page: Page) -> bytes:
+    async def export_pdf(self, page: BrowserPage) -> bytes:
         """
         Exports the current page as a PDF.
 
@@ -2446,7 +2523,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         pdf_data = await page.pdf(print_background=True)
         return pdf_data
         
-    async def capture_mhtml(self, page: Page) -> Optional[str]:
+    async def capture_mhtml(self, page: BrowserPage) -> Optional[str]:
         """
         Captures the current page as MHTML using CDP.
         
@@ -2489,7 +2566,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                     )
             
             # Create a new CDP session
-            cdp_session = await page.context.new_cdp_session(page)
+            cdp_session = await _new_page_cdp_session(page.context, page)
             
             # Call Page.captureSnapshot with format "mhtml"
             result = await cdp_session.send("Page.captureSnapshot", {"format": "mhtml"})
@@ -2518,7 +2595,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 except Exception:
                     pass
 
-    async def take_screenshot(self, page, **kwargs) -> Optional[str]:
+    async def take_screenshot(self, page: BrowserPage, **kwargs) -> Optional[str]:
         """
         Take a screenshot of the current page.
 
@@ -2561,12 +2638,13 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             return await self.take_screenshot_scroller(page, **kwargs)
         await self._wait_for_paint_settle(page, wait_for_load=True)
         kwargs['is_settled'] = True
-        async with page_without_ad_slots(page, consent=kwargs.get('hide_consent', False)) as covered:
+        # The ad-slot helper uses the owning context to attach CDP for either driver.
+        async with page_without_ad_slots(cast(Page, page), consent=kwargs.get('hide_consent', False)) as covered:
             if covered and kwargs.get('skip_covered'):
                 return None
             return await self.take_screenshot_scroller(page, **kwargs)
 
-    async def take_screenshot_scroller(self, page: Page, **kwargs) -> Optional[str]:
+    async def take_screenshot_scroller(self, page: BrowserPage, **kwargs) -> Optional[str]:
         """
         Attempt to set a large viewport and take a full-page screenshot.
         If still too large, segment the page as before.
@@ -2585,12 +2663,14 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
                 await self._wait_for_paint_settle(page, wait_for_load=True)
             # Save original viewport so we can restore it after capture
             original_viewport = page.viewport_size
+            if original_viewport is None:
+                raise Error("Cannot restore an unset viewport after a scrolling screenshot")
 
             # Content wider than the layout viewport (a sideways carousel) would
             # otherwise set the capture width, and an endless page its height.
             # These bounds cap the renderer surface and the stitched image in memory.
             dimensions = await self.get_page_dimensions(page)
-            layout_width = (original_viewport or {}).get("width") or self.browser_config.viewport_width
+            layout_width = original_viewport["width"] or self.browser_config.viewport_width
             page_width = min(dimensions["width"], layout_width)
 
             # Freeze element dimensions before viewport change to prevent
@@ -2626,8 +2706,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             # Page still too long, segment approach
             scroll_delay = kwargs.get("scroll_delay", 0.2)
             segments = []
-            viewport_size = page.viewport_size
-            viewport_height = viewport_size["height"]
+            viewport_height = large_viewport_height
 
             num_segments = (page_height // viewport_height) + 1
             for i in range(num_segments):
@@ -2700,7 +2779,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
 
     async def take_screenshot_naive(
         self,
-        page: Page,
+        page: BrowserPage,
         screenshot_format: str = "png",
         screenshot_quality: int = 85,
         quote_capture: QuoteCapture | None = None,
@@ -2727,10 +2806,12 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         """
         try:
             await self._wait_for_paint_settle(page, wait_for_load=True)
-            async with page_without_ad_slots(page, consent=hide_consent) if hide_ads else contextlib.nullcontext(False) as covered:
+            # The picture helpers use only the shared CDP and screenshot operations.
+            picture_page = cast(Page, page)
+            async with page_without_ad_slots(picture_page, consent=hide_consent) if hide_ads else contextlib.nullcontext(False) as covered:
                 if covered and skip_covered:
                     return None
-                screenshot = await quote_capture.screenshot(page) if quote_capture else await page.screenshot(full_page=False)
+                screenshot = await quote_capture.screenshot(picture_page) if quote_capture else await page.screenshot(full_page=False)
             if screenshot_format == "webp":
                 return await asyncio.to_thread(
                     _encode_screenshot_bytes,
@@ -2752,7 +2833,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         #     await page.close()
 
     async def robust_execute_user_script(
-        self, page: Page, js_code: Union[str, List[str]]
+        self, page: BrowserPage, js_code: Union[str, List[str]]
     ) -> Dict[str, Any]:
         """
         Executes user-provided JavaScript code with proper error handling and context,
@@ -2915,7 +2996,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         """
         return await self.adapter.evaluate(page, BODY_VISIBLE_JS)
 
-    async def safe_scroll(self, page: Page, x: int, y: int, delay: float = 0.1):
+    async def safe_scroll(self, page: BrowserPage, x: int, y: int, delay: float = 0.1):
         """
         Safely scroll the page with rendering time.
 
@@ -2929,7 +3010,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             await page.wait_for_timeout(delay * 1000)
         return result
 
-    async def csp_scroll_to(self, page: Page, x: int, y: int) -> Dict[str, Any]:
+    async def csp_scroll_to(self, page: BrowserPage, x: int, y: int) -> Dict[str, Any]:
         """
         Performs a CSP-compliant scroll operation and returns the result status.
 
@@ -2989,7 +3070,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
             )
             return {"success": False, "error": str(e)}
 
-    async def get_page_dimensions(self, page: Page):
+    async def get_page_dimensions(self, page: BrowserPage):
         """
         Get the dimensions of the page.
 
@@ -3008,7 +3089,7 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
         """
         )
 
-    async def page_need_scroll(self, page: Page) -> bool:
+    async def page_need_scroll(self, page: BrowserPage) -> bool:
         """
         Determine whether the page need to scroll
 
@@ -3133,15 +3214,10 @@ class AsyncHTTPCrawlerStrategy(AsyncCrawlerStrategy):
         self.chunk_size = chunk_size
         self._session: Optional[aiohttp.ClientSession] = None
         
-        self.hooks = {
-            k: partial(self._execute_hook, k) 
-            for k in ('before_request', 'after_request', 'on_error')
+        self.hooks: dict[str, Callable[..., Awaitable[object]]] = {
+            name: partial(self._execute_hook, lambda *args, **kwargs: None)
+            for name in ('before_request', 'after_request', 'on_error')
         }
-
-        # Set default hooks
-        self.set_hook('before_request', lambda *args, **kwargs: None)
-        self.set_hook('after_request', lambda *args, **kwargs: None)
-        self.set_hook('on_error', lambda *args, **kwargs: None)
                       
 
     async def __aenter__(self) -> AsyncHTTPCrawlerStrategy:
@@ -3152,27 +3228,21 @@ class AsyncHTTPCrawlerStrategy(AsyncCrawlerStrategy):
         await self.close()
 
     @contextlib.asynccontextmanager
-    async def _session_context(self):
-        try:
-            if not self._session:
-                await self.start()
-            yield self._session
-        finally:
-            pass
+    async def _session_context(self) -> AsyncGenerator[aiohttp.ClientSession, None]:
+        if self._session is None:
+            await self.start()
+        session = self._session
+        if session is None:
+            raise RuntimeError("HTTP crawler did not start a client session")
+        yield session
 
-    def set_hook(self, hook_type: str, hook_func: Callable) -> None:
+    def set_hook(self, hook_type: str, hook_func: BrowserHook) -> None:
         if hook_type in self.hooks:
-            self.hooks[hook_type] = partial(self._execute_hook, hook_type, hook_func)
+            self.hooks[hook_type] = partial(self._execute_hook, hook_func)
         else:
             raise ValueError(f"Invalid hook type: {hook_type}")
 
-    async def _execute_hook(
-        self, 
-        hook_type: str, 
-        hook_func: Callable,
-        *args: Any, 
-        **kwargs: Any
-    ) -> Any:
+    async def _execute_hook(self, hook_func: BrowserHook, *args: object, **kwargs: object) -> object:
         if asyncio.iscoroutinefunction(hook_func):
             return await hook_func(*args, **kwargs)
         return hook_func(*args, **kwargs)
@@ -3223,7 +3293,7 @@ class AsyncHTTPCrawlerStrategy(AsyncCrawlerStrategy):
             status_code=200
         )
 
-    async def _handle_raw(self, content: str, base_url: str = None) -> AsyncCrawlResponse:
+    async def _handle_raw(self, content: str, base_url: str | None = None) -> AsyncCrawlResponse:
         return AsyncCrawlResponse(
             html=content,
             response_headers={},
@@ -3233,7 +3303,7 @@ class AsyncHTTPCrawlerStrategy(AsyncCrawlerStrategy):
         )
 
 
-    def _format_proxy_url(self, proxy_config) -> str:
+    def _format_proxy_url(self, proxy_config: ProxyConfig | None) -> str | None:
         """Format ProxyConfig into aiohttp-compatible proxy URL."""
         if not proxy_config:
             return None
@@ -3336,10 +3406,11 @@ class AsyncHTTPCrawlerStrategy(AsyncCrawlerStrategy):
             }
 
             # Add proxy support - use config.proxy_config (set by arun() from rotation strategy or direct config)
-            proxy_url = None
-            if config.proxy_config:
-                proxy_url = self._format_proxy_url(config.proxy_config)
-                request_kwargs['proxy'] = proxy_url
+            proxy_config = config.proxy_config
+            if proxy_config:
+                if isinstance(proxy_config, list):
+                    raise AttributeError("HTTP crawling requires a single selected proxy")
+                request_kwargs['proxy'] = self._format_proxy_url(proxy_config)
 
             if self.browser_config.method == "POST":
                 if self.browser_config.data:

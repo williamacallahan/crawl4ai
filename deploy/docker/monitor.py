@@ -5,7 +5,6 @@ import time
 import json
 import asyncio
 from typing import Dict, List, Optional
-from datetime import datetime, timezone
 from collections import deque
 from redis import asyncio as aioredis
 from utils import get_container_memory_percent
@@ -40,7 +39,7 @@ class MonitorStats:
         self.requests_timeline: deque = deque(maxlen=60)
         self.browser_timeline: deque = deque(maxlen=60)
 
-    async def track_request_start(self, request_id: str, endpoint: str, url: str, config: Dict = None):
+    async def track_request_start(self, request_id: str, endpoint: str, url: str, config: Optional[Dict] = None):
         """Track new request start."""
         req_info = {
             "id": request_id,
@@ -78,7 +77,7 @@ class MonitorStats:
             digest.update(signature[offset:offset + 65536].encode("utf-8", errors="replace"))
         return digest.hexdigest()[:16]
 
-    async def track_request_end(self, request_id: str, success: bool, error: str = None,
+    async def track_request_end(self, request_id: str, success: bool, error: str | None = None,
                                pool_hit: bool = True, status_code: int = 200):
         """Track request completion."""
         if request_id not in self.active_requests:

@@ -5,10 +5,11 @@ import logging
 import sys
 import time
 from base64 import b64encode
+from collections.abc import Awaitable, Sequence
 from contextlib import aclosing, asynccontextmanager, nullcontext, suppress
 from datetime import datetime
 from functools import partial
-from typing import Any, AsyncGenerator, Dict, List, Optional, Tuple, cast
+from typing import Any, AsyncGenerator, Dict, List, Optional, Protocol, Tuple, TypeVar, cast
 from urllib.parse import unquote
 from uuid import uuid4
 
@@ -244,9 +245,11 @@ def _attach_declarative_hooks(crawler, hooks: dict) -> dict:
     return {"status": "success", "attached": list(hooks.keys())}
 
 
-async def _crawler_arun(crawler: AsyncWebCrawler, *args, **kwargs):
+async def _crawler_arun(
+    crawler: AsyncWebCrawler, *args, **kwargs
+) -> CrawlResultContainer[CrawlResult]:
     """Call the instance-decorated arun installed by AsyncWebCrawler.__init__."""
-    return await getattr(crawler, "arun")(*args, **kwargs)
+    return await crawler.arun(*args, **kwargs)
 
 
 def _apply_server_browser_policy(browser_config, config):
@@ -513,7 +516,7 @@ def _project_crawl_result(result, result_fields):
     return {field: result[field] for field in result_fields if field in result}
 
 
-def markdown_capture(result: CrawlResult) -> dict:
+def markdown_capture(result: CrawlResult | CrawlResultContainer[CrawlResult]) -> dict:
     """Observations from the same render, without its headers or internal diagnostics."""
     capture = result.model_dump(include={
         "html", "status_code", "redirected_url", "redirected_status_code",
@@ -532,7 +535,9 @@ def markdown_capture(result: CrawlResult) -> dict:
 class MarkdownFailure(HTTPException):
     """An HTTP failure retaining the available render for the central error handler."""
 
-    def __init__(self, error: HTTPException, result: CrawlResult):
+    def __init__(
+        self, error: HTTPException, result: CrawlResult | CrawlResultContainer[CrawlResult]
+    ):
         super().__init__(status_code=error.status_code, detail=error.detail, headers=error.headers)
         self.code = getattr(error, "code", None)
         self.correlation_id = error.detail.correlation_id if isinstance(error.detail, CorrelatedError) else None
@@ -802,6 +807,26 @@ async def _finish_llm_task(redis, key: str, mapping: dict, config: dict) -> bool
     ))
 
 
+class _CompletionMessage(Protocol):
+    @property
+    def content(self) -> str | None: ...
+
+
+class _CompletionChoice(Protocol):
+    @property
+    def message(self) -> _CompletionMessage: ...
+
+
+class _ChatCompletion(Protocol):
+    @property
+    def choices(self) -> Sequence[_CompletionChoice]: ...
+
+
+def _completion_text(response: object) -> str | None:
+    # Both callers use LiteLLM's non-streaming chat path, whose choices have messages.
+    return cast(_ChatCompletion, response).choices[0].message.content
+
+
 async def handle_llm_qa(
     url: str,
     query: str,
@@ -811,7 +836,7 @@ async def handle_llm_qa(
     base_url: Optional[str] = None,
     *,
     redis=None,
-) -> str:
+) -> str | None:
     """Process QA using LLM with crawled content as context."""
     from crawler_pool import get_crawler, release_crawler
     crawler: Optional[AsyncWebCrawler] = None
@@ -887,7 +912,7 @@ async def handle_llm_qa(
                 exponential_factor=config["llm"].get("backoff_exponential_factor", 2)
             )
 
-        return response.choices[0].message.content
+        return _completion_text(response)
     except (HTTPException, TargetResolutionUnavailable):
         raise
     except LLMProviderNotAllowed as e:
@@ -927,6 +952,7 @@ async def process_llm_extraction(
 ) -> None:
     """Process LLM extraction in background."""
     heartbeat = heartbeat or asyncio.create_task(_heartbeat_llm_task(redis, task_id, config))
+    webhook_service: WebhookDeliveryService | None = None
     try:
         webhook_service = WebhookDeliveryService(config)
         # Recovery may have won while this factory was waiting in the queue.
@@ -1097,7 +1123,9 @@ async def process_llm_extraction(
         }, config):
             return
 
-        # Send webhook notification on failure
+        if webhook_service is None:
+            # Preserve the initialization failure after recording the failed job.
+            raise
         await webhook_service.notify_job_completion(
             task_id=task_id,
             task_type="llm_extraction",
@@ -1121,11 +1149,11 @@ async def handle_markdown_request(
     base_url: Optional[str] = None,
     oversize_policy: Optional[str] = None,
     page_timeout_ms: Optional[int] = None,
-) -> Tuple[Optional[str], CrawlResult]:
+) -> Tuple[Optional[str], CrawlResultContainer[CrawlResult]]:
     """Return selected markdown alongside the render that produced it."""
     config = config or {}
     crawler: Optional[AsyncWebCrawler] = None
-    result: Optional[CrawlResult] = None
+    result: CrawlResultContainer[CrawlResult] | None = None
     llm = None
     try:
         # Validate provider if using LLM filter
@@ -1200,7 +1228,7 @@ async def handle_markdown_request(
 
         _raise_for_crawl_failure(result, url=decoded_url, correlate_error=True)
 
-        if filter_type == FilterType.LLM:
+        if llm is not None:
             prompt = PROMPT_FILTER_CONTENT.replace(
                 "{HTML}",
                 escape_json_string(sanitize_html(result.cleaned_html)),
@@ -1236,7 +1264,7 @@ async def handle_markdown_request(
                 )
             markdown = extract_xml_data(
                 ["content"],
-                response.choices[0].message.content or "",
+                _completion_text(response) or "",
             )["content"]
             if not markdown:
                 empty_err = HTTPException(
@@ -1579,7 +1607,12 @@ async def _stream_before_deadline(
                 await close()
 
 
-async def _await_before_deadline(awaitable, deadline_at: Optional[float]):
+_DeadlineResult = TypeVar("_DeadlineResult")
+
+
+async def _await_before_deadline(
+    awaitable: Awaitable[_DeadlineResult], deadline_at: Optional[float]
+) -> _DeadlineResult:
     if deadline_at is None:
         return await awaitable
     remaining = deadline_at - asyncio.get_running_loop().time()
@@ -2244,6 +2277,8 @@ async def handle_stream_crawl_request(
                             urls=urls, config=effective_config, dispatcher=dispatcher,
                         ), deadline_at,
                     )
+                if isinstance(results, CrawlResultContainer):
+                    raise TypeError("Streaming crawl returned a non-streaming result container")
                 async with aclosing(results):
                     async for result in results:
                         yield result
