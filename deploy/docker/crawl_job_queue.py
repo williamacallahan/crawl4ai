@@ -411,36 +411,30 @@ def _log_job_terminal(
     task_id: str, payload: dict | None, attempt_number: int, status: str, error: str | None = None,
     reason: str | None = None, crash_telemetry: Mapping[str, Any] | None = None,
     correlation_id: str | None = None, failure_telemetry: Mapping[str, Any] | None = None,
+    failed_sites: Mapping[str | None, str] | None = None,
 ) -> None:
-    """One record per finished job, joinable to the caller's trace like md_terminal.
-
-    A job whose durable payload is missing has no queue time or trace to report.
-    """
-    fields = [
-        "event=job_terminal",
-        f"task_id={task_id}",
-        f"status={status}",
-        f"attempt={attempt_number}",
-    ]
-    if status == TaskStatus.FAILED.value:
-        effective_reason = (
-            (failure_telemetry.get("reason") if isinstance(failure_telemetry, Mapping) else None)
-            or reason
-            or failure_reason(error, 500)
-        )
-        fields.append(f"reason={effective_reason}")
+    """A missing payload has no queue time, trace or verified destination."""
+    fields = ["event=job_terminal", f"task_id={task_id}", f"status={status}", f"attempt={attempt_number}"]
+    failed = status == TaskStatus.FAILED.value
+    if failed:
+        reason = (failure_telemetry or {}).get("reason") or reason or failure_reason(error, 500)
+        fields.append(f"reason={reason}")
     if payload is not None:
         queued_at = datetime.fromisoformat(payload["created_at"]).replace(tzinfo=timezone.utc)
-        fields.append(
-            f"duration_ms={(datetime.now(timezone.utc) - queued_at).total_seconds() * 1_000:.3f}"
-        )
+        duration_ms = max(0.0, (datetime.now(timezone.utc) - queued_at).total_seconds() * 1_000)
+        fields.append(f"duration_ms={duration_ms:.3f}")
         if payload.get("trace_id"):
             fields.append(f"trace_id={payload['trace_id']}")
+        if failed and reason:
+            emit_job_terminal_source_failure(task_id, failed_sites, reason=reason,
+                                             duration_ms=duration_ms, trace_id=payload.get("trace_id"))
     if correlation_id:
         fields.append(f"correlation_id={correlation_id}")
     fields.extend(format_renderer_crash_fields(crash_telemetry))
-    if status == TaskStatus.FAILED.value:
+    if failed:
         fields.extend(format_failure_telemetry_fields(failure_telemetry, include_reason=False))
+        if payload is not None and reason:
+            fields.append("source_event=web_source_failure")
     logger.info(" ".join(fields))
 
 
@@ -668,6 +662,7 @@ class CrawlJobQueue(CrawlJobOutbox):
         correlation_id: str | None = None,
         failure_telemetry: Mapping[str, Any] | None = None) -> tuple[str, dict | None, str | None]:
         """Commit the bounded result and webhook together, under the attempt fence."""
+        failed_sites = getattr(result, "failed_sites", None) if error is not None else None
         try:
             encoded = await asyncio.to_thread(encode_task_result, result, ResultEncoding.ZLIB,
                 max_serialized_bytes=self.settings.max_serialized_result_bytes,
@@ -696,8 +691,8 @@ class CrawlJobQueue(CrawlJobOutbox):
         _log_job_terminal(
             entry.task_id, payload, attempt.number, status, error, reason,
             crash_telemetry=crash_telemetry, correlation_id=effective_cid, failure_telemetry=terminal_ft,
+            failed_sites=failed_sites,
         )
-        emit_job_terminal_source_failure(payload, status, error, reason, terminal_ft)
         return status, result, error
 
     async def discard_missing_payload(self, entry: CrawlJobEntry, consumer: str) -> None:

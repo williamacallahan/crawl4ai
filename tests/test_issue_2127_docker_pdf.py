@@ -32,7 +32,7 @@ async def test_server_rejects_pdf_scraping_before_crawler_admission(monkeypatch,
     utils = importlib.import_module("utils")
     get_crawler = AsyncMock()
     monkeypatch.setattr(crawler_pool, "get_crawler", get_crawler)
-    monkeypatch.setattr(api, "_normalize_and_validate_seeds", AsyncMock(side_effect=lambda urls: urls))
+    monkeypatch.setattr("socket.getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("93.184.216.34", port))])
     monkeypatch.setattr(api, "_track_request_start", AsyncMock(return_value="pdf-rejection"))
     monkeypatch.setattr(api, "_close_aborted_request", AsyncMock())
 

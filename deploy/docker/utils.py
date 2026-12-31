@@ -1495,8 +1495,49 @@ _BLOCKED_HOSTNAMES = {
 ALLOW_INTERNAL_URLS = os.environ.get("CRAWL4AI_ALLOW_INTERNAL_URLS", "false").lower() == "true"
 
 
-def validate_url_destination(url: str) -> None:
-    """Block crawl URLs targeting internal/private networks (SSRF protection).
+def verified_failure_host(
+    public_seeds: Mapping[str, str], result: Mapping[str, object], telemetry: Mapping[str, object] | None,
+    failure: Mapping[str, object], message: str | None,
+) -> str | None:
+    """A seed check does not authorize naming an unverified redirect or subrequest."""
+    if failure.get("reason") == DESTINATION_REFUSED or failure.get("hop") == "egress_policy":
+        return None
+    seed = result.get("url")
+    host = public_seeds.get(seed) if isinstance(seed, str) else None
+    if not host or len(host) > 253 or not re.fullmatch(
+        r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9-]{1,58}[a-z0-9])", host
+    ):
+        return None
+    if telemetry and telemetry.get("document_host", host) != host:
+        return None
+    # The HTTP proxy's own policy refusal is indistinguishable from a site's 403.
+    forbidden = 403 in (result.get("status_code"), result.get("redirected_status_code"),
+                        (telemetry or {}).get("status_code"))
+    if forbidden and isinstance(seed, str) and seed.startswith("http:"):
+        return None
+    redirected = result.get("redirected_url")
+    failed_url = (telemetry or {}).get("failed_request_url")
+    if (telemetry or {}).get("redirect_hops") and not (redirected or failed_url):
+        return None
+    navigation = _NAVIGATION_ERROR_CODE.search(message) if isinstance(message, str) else None
+    for hop in (redirected, failed_url, navigation.group(2) if navigation else None):
+        if not hop:
+            continue
+        if not isinstance(hop, str):
+            return None
+        try:
+            parsed = urlparse(hop)
+        except ValueError:
+            return None
+        if parsed.scheme == "http" and forbidden:
+            return None
+        if parsed.scheme not in ("http", "https") or (parsed.hostname or "").rstrip(".") != host:
+            return None
+    return host
+
+
+def validate_url_destination(url: str) -> str | None:
+    """Block internal networks and return the hostname only on strict validation.
     Skipped when CRAWL4AI_ALLOW_INTERNAL_URLS=true.
     Skipped for raw: URLs (inline HTML, no network fetch)."""
     if ALLOW_INTERNAL_URLS:
@@ -1504,7 +1545,7 @@ def validate_url_destination(url: str) -> None:
     if str(url).startswith(("raw:", "raw://")):
         return
     try:
-        validate_webhook_url(url)
+        return validate_webhook_url(url)
     except DestinationRefused as e:
         raise DestinationRefusedError(f"URL blocked (SSRF protection): {e}") from e
     except ValueError as e:
@@ -1527,7 +1568,7 @@ def _expand_ip_candidates(ip):
     return candidates
 
 
-def validate_webhook_url(url: str) -> None:
+def validate_webhook_url(url: str) -> str | None:
     """Reject webhook/crawl URLs targeting non-global networks (SSRF protection).
 
     Delegates to the single egress rule (egress_broker: reject any resolved IP
@@ -1535,12 +1576,13 @@ def validate_webhook_url(url: str) -> None:
     forms). The raised message is intentionally opaque - it never echoes the
     resolved IP or hostname, so this is not a DNS/oracle leak.
     """
-    from egress_broker import EgressBlocked, TargetResolutionUnavailable, is_policy_refusal, resolve_and_pin
+    from egress_broker import ALLOW_INTERNAL, EgressBlocked, is_policy_refusal, resolve_and_pin
     parsed = urlparse(str(url))
     if not parsed.hostname:
         raise ValueError("URL must have a valid hostname")
     try:
-        resolve_and_pin(url)
+        target = resolve_and_pin(url)
+        return None if ALLOW_INTERNAL else target.host.rstrip(".")
     except TargetResolutionUnavailable:
         raise
     except EgressBlocked as error:

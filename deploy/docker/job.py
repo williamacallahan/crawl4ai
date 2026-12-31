@@ -34,11 +34,6 @@ def _principal_dep(request: Request) -> dict | None:
     return get_principal(request)
 
 
-def _current_request(request: Request) -> Request:
-    """Expose the current FastAPI request as an optional trailing dependency."""
-    return request
-
-
 def _owner_of(principal: dict | None) -> str | None:
     return principal.get("sub") if principal else None
 
@@ -139,10 +134,7 @@ async def crawl_job_enqueue(
         background_tasks: BackgroundTasks,
         _td: Annotated[dict | None, Depends(_principal_dep)],
         traceparent: Annotated[str | None, Header()] = None,
-        request: Annotated[Request | None, Depends(_current_request)] = None,
 ):
-    if request is not None and payload.urls:
-        request.scope.setdefault("state", {})["source_target_url"] = str(payload.urls[0])
     webhook_config = (
         payload.webhook_config.model_dump(mode="json")
         if payload.webhook_config else None

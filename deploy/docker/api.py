@@ -51,6 +51,7 @@ from utils import (
     validate_llm_provider,
     validate_url_destination,
     validate_webhook_url,
+    verified_failure_host,
 )
 from webhook import WebhookDeliveryService
 from archive_transport import acquire_crawler, collect_results, grouped_results, prefetch_archive
@@ -556,8 +557,10 @@ class CrawlResponse(dict):
         correlation_id: Optional[str] = None,
         robots_refusal: Optional[CrawlResult] = None,
         failure_telemetry: Optional[Dict[str, Any]] = None,
+        failed_sites: dict[str | None, str] | None = None,
     ):
         super().__init__(data)
+        self.failed_sites = failed_sites
         self.crash_telemetry = crash_telemetry
         self.correlation_id = correlation_id
         self.robots_refusal = robots_refusal
@@ -1764,14 +1767,17 @@ async def stream_results(
             await _dispose_crawler(crawler)
 
 
-async def _normalize_and_validate_seeds(urls: List[str]) -> List[str]:
+async def _normalize_and_validate_seeds(urls: List[str]) -> tuple[list[str], dict[str, str]]:
     """Prefix bare hosts with https:// and SSRF-validate every seed URL's
     destination. Shared by the streaming and non-streaming crawl handlers so a
     new entry point cannot silently skip the destination check."""
     urls = [('https://' + url) if not url.startswith(('http://', 'https://')) and not url.startswith(("raw:", "raw://")) else url for url in urls]
+    public_seeds = {}
     for url in urls:
-        await asyncio.to_thread(validate_url_destination, url)
-    return urls
+        host = await asyncio.to_thread(validate_url_destination, url)
+        if host:
+            public_seeds[url] = host
+    return urls, public_seeds
 
 
 async def handle_crawl_request(
@@ -1800,7 +1806,7 @@ async def handle_crawl_request(
     peak_mem_mb = start_mem_mb
 
     try:
-        urls = await _normalize_and_validate_seeds(urls)
+        urls, public_seeds = await _normalize_and_validate_seeds(urls)
         loaded_browser_config = BrowserConfig.load(
             with_server_browser_defaults(browser_config, config),
             provenance=Provenance.UNTRUSTED,
@@ -1890,6 +1896,7 @@ async def handle_crawl_request(
         first_crash_telemetry = None
         first_crash_correlation_id = None
         first_failure_telemetry = None
+        failed_sites: dict[str | None, str] = {}
         first_failure_correlation_id = None
         robots_refusal = None
         for idx, result in enumerate(results):
@@ -1935,6 +1942,7 @@ async def handle_crawl_request(
 
                 # Sanitize before projection so a caller-requested
                 # error_message field carries the client-safe text.
+                failed = result_dict.get("success") is False
                 raw_error_message = result_dict.get("error_message")
                 if raw_error_message:
                     sanitized_error = public_crawl_error(
@@ -1951,8 +1959,8 @@ async def handle_crawl_request(
                         first_crash_correlation_id = getattr(sanitized_error, "correlation_id", None)
                 elif crash_telemetry and first_crash_telemetry is None:
                     first_crash_telemetry = crash_telemetry
-                if not result_dict.get("success") and first_failure_telemetry is None:
-                    first_failure_telemetry = resolve_failure_telemetry(
+                if failed:
+                    failure = resolve_failure_telemetry(
                         raw_message=raw_error_message or getattr(result, "error_message", None),
                         status_code=result_dict.get("status_code") or 502,
                         url=result_dict.get("url"),
@@ -1960,6 +1968,12 @@ async def handle_crawl_request(
                         failure_telemetry=failure_telemetry,
                         crash_telemetry=crash_telemetry,
                     )
+                    if first_failure_telemetry is None:
+                        first_failure_telemetry = failure
+                    host = verified_failure_host(
+                        public_seeds, result_dict, failure_telemetry, failure, raw_error_message,
+                    )
+                    failed_sites.setdefault(host, failure.get("reason") or "all_urls_failed")
                 # Read the per-URL verdict before projection: result_fields may
                 # omit "success", and the caller-visible aggregate below must
                 # not depend on what the caller asked to see.
@@ -2043,6 +2057,7 @@ async def handle_crawl_request(
                 correlation_id=first_crash_correlation_id or first_failure_correlation_id,
                 robots_refusal=robots_refusal,
                 failure_telemetry=first_failure_telemetry,
+                failed_sites=failed_sites,
             )
         return response
 
@@ -2132,7 +2147,7 @@ async def handle_stream_crawl_request(
         # SSRF guard: validate every seed URL's destination before fetching,
         # mirroring handle_crawl_request. The streaming path previously skipped
         # this, leaving /crawl/stream (and /crawl with stream=true) unguarded.
-        urls = await _await_before_deadline(_normalize_and_validate_seeds(urls), preview_deadline_at)
+        urls, _ = await _await_before_deadline(_normalize_and_validate_seeds(urls), preview_deadline_at)
         loaded_browser_config = BrowserConfig.load(
             with_server_browser_defaults(browser_config, config),
             provenance=Provenance.UNTRUSTED,

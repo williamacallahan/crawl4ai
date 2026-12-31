@@ -41,7 +41,7 @@ def pool_mock(api, monkeypatch):
     pooled.active_requests = 1  # release_crawler decrements this int
     mock = AsyncMock(return_value=pooled)
     monkeypatch.setattr(crawler_pool, "get_crawler", mock)
-    monkeypatch.setattr(api, "_normalize_and_validate_seeds", AsyncMock(side_effect=lambda urls: urls))
+    monkeypatch.setattr("socket.getaddrinfo", lambda host, port, **kw: [(2, 1, 6, "", ("93.184.216.34", port))])
     monkeypatch.setattr(api, "_track_request_start", AsyncMock(return_value="pdf-strategy"))
     monkeypatch.setattr(api, "_close_aborted_request", AsyncMock())
     monkeypatch.setattr(crawler_pool, "release_crawler", AsyncMock())

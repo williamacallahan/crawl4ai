@@ -1045,7 +1045,11 @@ class AsyncPlaywrightCrawlerStrategy(AsyncCrawlerStrategy):
 
         def on_document_commit(frame):
             nonlocal document_response, navigation_response
-            if frame == page.main_frame and navigation_response is not None:
+            if page is None or frame != page.main_frame:
+                return
+            # A readiness failure can precede capture of the final response URL.
+            telemetry["document_host"] = urlparse(frame.url).hostname
+            if navigation_response is not None:
                 # Receiving headers alone does not replace the document (204,
                 # 205 and downloads can leave the previous page in place).
                 if navigation_response.status not in (204, 205) and (

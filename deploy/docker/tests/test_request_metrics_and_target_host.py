@@ -156,32 +156,25 @@ def test_md_and_crawl_routes_expose_closed_prometheus_metrics_without_polluting_
 def test_emit_job_terminal_source_failure_sanitizes_urls_and_skips_completed(caplog):
     from datetime import datetime, timezone
 
-    now_iso = datetime.now(timezone.utc).isoformat()
+    from crawl_job_queue import _log_job_terminal
+
+    payload = {"urls": ["https://Job.Target.example/secret?token=xyz"],
+               "created_at": datetime.now(timezone.utc).isoformat(), "trace_id": "abcdef1234567890"}
+    job_id = "crawl_" + "b" * 32
     with caplog.at_level(logging.WARNING, logger="crawl4ai.source_failure"):
-        request_metrics.emit_job_terminal_source_failure(
-            {"urls": ["https://Job.Target.example/secret?token=xyz"], "created_at": now_iso, "trace_id": "abcdef1234567890"},
-            "completed",
-            None,
-            None,
-            None,
-        )
-        request_metrics.emit_job_terminal_source_failure(
-            {"urls": ["https://Job.Target.example/secret?token=xyz"], "created_at": now_iso, "trace_id": "abcdef1234567890"},
-            "failed",
-            "timeout",
-            "time_limit",
-            {"reason": "time_limit"},
-        )
+        _log_job_terminal(job_id, payload, 1, "completed")
+        _log_job_terminal(job_id, payload, 1, "failed", reason="time_limit")
     logs = [r.message for r in caplog.records if r.name == "crawl4ai.source_failure"]
     assert len(logs) == 1
     assert "operation=crawl_job" in logs[0]
     assert "error_class=time_limit" in logs[0]
-    assert "target_host=job.target.example" in logs[0]
+    assert "target_host=-" in logs[0] and "job.target.example" not in logs[0]
+    assert f"job_id={job_id} target_scope=withheld" in logs[0]
     assert "http_status=504" in logs[0]
     assert "token=xyz" not in logs[0]
 
 
-def test_crawl_job_enqueue_preserves_direct_call_and_records_http_target_host(
+def test_crawl_job_enqueue_preserves_direct_call_and_records_http_success(
     stock_client, monkeypatch
 ):
     import asyncio

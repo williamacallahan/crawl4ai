@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
-from datetime import datetime, timezone
 import logging
 import re
 import time
-from typing import Any
 from urllib.parse import urlsplit
 
 from prometheus_client import Counter, Histogram
-from utils import TaskStatus, failure_reason, trace_id_from_traceparent
+from utils import trace_id_from_traceparent
 
 CRAWL4AI_DURATION_BUCKETS = (
     0.1,
@@ -116,14 +114,14 @@ def emit_crawl4ai_source_failure(
     *,
     operation: str,
     error_class: str,
-    target_url: str | None,
+    host: str | None,
     duration_ms: float,
     http_status: int | None = None,
     trace_id: str | None = None,
+    job_id: str | None = None,
 ) -> None:
-    """Emit one hostname-only source failure log line for Loki aggregation (no path/query/userinfo)."""
-    host = sanitized_target_host(target_url)
-    if host is None:
+    """Only fenced job completions carry worker-verified destination evidence."""
+    if host is None and job_id is None:
         return
     op = _normalize_token(operation, "crawl")
     err = _normalize_token(error_class, "crawl_failed")
@@ -134,12 +132,14 @@ def emit_crawl4ai_source_failure(
         f"operation={op}",
         "placement=home_swarm",
         f"error_class={err}",
-        f"target_host={host}",
+        f"target_host={host or '-'}",
         f"http_status={status_val}",
         f"duration_ms={max(0.0, float(duration_ms)):.3f}",
     ]
     if isinstance(trace_id, str) and _SAFE_TRACE_ID_RE.fullmatch(trace_id.strip()):
         fields.append(f"trace_id={trace_id.strip()}")
+    if job_id is not None:
+        fields.extend((f"job_id={job_id}", "target_scope=public" if host else "target_scope=withheld"))
     failure_logger.warning(" ".join(fields))
 
 
@@ -173,7 +173,7 @@ def observe_crawl4ai_request(
         emit_crawl4ai_source_failure(
             operation=_ENDPOINT_OPERATIONS[endpoint],
             error_class=safe_err,
-            target_url=target_url,
+            host=sanitized_target_host(target_url),
             duration_ms=bounded_elapsed * 1_000.0,
             http_status=http_status,
             trace_id=trace_id,
@@ -181,34 +181,16 @@ def observe_crawl4ai_request(
 
 
 def emit_job_terminal_source_failure(
-    payload: Mapping[str, Any],
-    status: str,
-    error: str | None,
-    reason: str | None,
-    terminal_ft: Mapping[str, Any] | None,
+    job_id: str, failed_sites: Mapping[str | None, str] | None, *,
+    reason: str, duration_ms: float, trace_id: str | None,
 ) -> None:
-    """Emit sanitized crawl_job failure telemetry after terminal completion without inflating crawl_job_queue LOC."""
-    if status != TaskStatus.FAILED.value:
-        return
-    urls = payload.get("urls") or []
-    created_raw = payload.get("created_at")
-    duration_ms = 0.0
-    if isinstance(created_raw, str):
-        queued_at = datetime.fromisoformat(created_raw).replace(tzinfo=timezone.utc)
-        duration_ms = max(0.0, (datetime.now(timezone.utc) - queued_at).total_seconds() * 1_000.0)
-    effective_reason = (
-        (terminal_ft.get("reason") if isinstance(terminal_ft, Mapping) else None)
-        or reason
-        or failure_reason(error, 500)
-    )
-    emit_crawl4ai_source_failure(
-        operation="crawl_job",
-        error_class=effective_reason,
-        target_url=urls[0] if urls else None,
-        duration_ms=duration_ms,
-        http_status=504 if effective_reason == "time_limit" else 502,
-        trace_id=payload.get("trace_id"),
-    )
+    """One observation per failed site per job, even when several URLs share a host."""
+    for host, error_class in (failed_sites or {None: reason}).items():
+        emit_crawl4ai_source_failure(
+            operation="crawl_job", job_id=job_id, host=host, error_class=error_class,
+            duration_ms=duration_ms, http_status=504 if error_class == "time_limit" else 502,
+            trace_id=trace_id,
+        )
 
 
 def _header_trace_id(scope: dict) -> str | None:
