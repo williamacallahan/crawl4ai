@@ -19,7 +19,7 @@ from egress_broker import TargetResolutionUnavailable
 from crawl_job_outbox import APPEND_OUTBOX_LUA, CrawlJobOutbox
 from schemas import CrawlRequest
 from utils import (
-    DEFAULT_CONFIG, ResultEncoding, ResultTooLarge, TaskStatus, encode_task_result,
+    DEFAULT_CONFIG, ResultEncoding, ResultTooLarge, TaskStatus, encode_page_result,
     MAX_SERIALIZED_RESULT_BYTES, MAX_STORED_RESULT_BYTES, failure_reason,
     format_failure_telemetry_fields, format_renderer_crash_fields, get_redis_task_ttl,
     resolve_complete_telemetry, validate_url_destination,
@@ -664,9 +664,11 @@ class CrawlJobQueue(CrawlJobOutbox):
         """Commit the bounded result and webhook together, under the attempt fence."""
         failed_sites = getattr(result, "failed_sites", None) if error is not None else None
         try:
-            encoded = await asyncio.to_thread(encode_task_result, result, ResultEncoding.ZLIB,
+            encoded, trimmed = ("", None) if result is None else await asyncio.to_thread(encode_page_result, result,
                 max_serialized_bytes=self.settings.max_serialized_result_bytes,
-                max_stored_bytes=self.settings.max_stored_result_bytes) if result is not None else ""
+                max_stored_bytes=self.settings.max_stored_result_bytes)
+            if trimmed is not None:
+                logger.info(f"event=job_result_inline_payloads_omitted task_id={entry.task_id} kept_bytes={len(encoded)} {trimmed.log_fields()}")
         except ResultTooLarge as oversized:
             logger.info(f"event=job_result_rejected task_id={entry.task_id} page_count={len(payload['urls'])} {oversized.log_fields()}")
             result, encoded, error, reason = None, "", f"result_too_large: {oversized}", "result_too_large"

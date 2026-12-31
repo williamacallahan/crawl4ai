@@ -113,6 +113,52 @@ def encode_task_result(
     return stored
 
 
+# A pasted-in file worth dropping from an oversized result; smaller icons stay.
+MIN_OMITTED_INLINE_PAYLOAD_CHARS = 4096
+# Percent escapes count only where they spell a base64 character, so encoded markup is never taken.
+# Possessive repeats never give characters back, so one pass reads a payload of any size.
+_INLINE_PAYLOAD = re.compile(
+    r"(?<![\w.+-])((?i:data:[\w.+/-]{0,100}(?:;[\w.+=-]{1,100}){0,4};base64,))"
+    r"((?:[A-Za-z0-9+/=_-]++|%2[BbFf]|%3[Dd])++)"
+)
+
+
+def _without_large_payload(match: re.Match[str]) -> str:
+    return match[1] if len(match[2]) >= MIN_OMITTED_INLINE_PAYLOAD_CHARS else match[0]
+
+
+def omit_inline_payloads(value: Any) -> Any:
+    """Copy a result without the large base64 files that pages paste into their own markup.
+
+    The `data:` prefix stays, so a reader still sees that an image or font was there.
+    """
+    match value:
+        case str():
+            return _INLINE_PAYLOAD.sub(_without_large_payload, value)
+        case dict():
+            return {key: omit_inline_payloads(item) for key, item in value.items()}
+        case list() | tuple():
+            return [omit_inline_payloads(item) for item in value]
+        case _:
+            return value
+
+
+def encode_page_result(result: Any, **limits: int) -> tuple[str | bytes, ResultTooLarge | None]:
+    """Encode a job result; one over budget is kept without its pasted-in files when that fits.
+
+    Returns the budget error it worked around, or raises it when the page itself is too large.
+    """
+    try:
+        return encode_task_result(result, ResultEncoding.ZLIB, **limits), None
+    except ResultTooLarge as oversized:
+        # The traceback's frames hold both oversized copies; release them before encoding again.
+        oversized.__traceback__ = None
+        reduced = omit_inline_payloads(result)
+        if reduced == result:
+            raise
+        return encode_task_result(reduced, ResultEncoding.ZLIB, **limits), oversized
+
+
 def decode_task_result(
     task: dict,
     task_id: str,

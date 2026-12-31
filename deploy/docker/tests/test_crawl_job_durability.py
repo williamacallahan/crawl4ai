@@ -188,6 +188,23 @@ def test_oversized_result_terminalizes_releases_quota_and_delivers_failure(
     asyncio.run(exercise())
 
 
+def test_page_oversized_by_a_pasted_in_file_completes_with_its_text(redis_url, local_webhook):
+    async def exercise():
+        with receiver() as (url, requests):
+            async with isolated_queue(redis_url) as (client, queue, enqueue, _owner):
+                task_id = await enqueue({"webhook_url": url, "webhook_data_in_payload": True})
+                picture = base64.b64encode(os.urandom(5 * 1024 * 1024)).decode("ascii")
+
+                async def crawl(_payload):
+                    return {"success": True, "html": f'<img src="data:image/png;base64,{picture}">Our team'}
+
+                worker = CrawlJobWorker(queue, queue.config, "producer", crawl=crawl)
+                await worker.process((await queue.read_new("producer"))[0])
+                assert await client.hget(queue.task_key(task_id), "status") == b"completed"
+                assert requests[0]["data"] == {"success": True, "html": '<img src="data:image/png;base64,">Our team'}
+    asyncio.run(exercise())
+
+
 # A real process owns the attempt and is SIGKILLed by the parent. It has no
 # browser or webhook stubs: complete mode stops at the real commit boundary.
 CHILD = """
