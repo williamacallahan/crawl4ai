@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
-from archive_budget import ArchiveBudgetSpent
+from archive_budget import ArchiveBudgetSpent, ArchiveRedirectLimit
 from fastapi import HTTPException
 from redis import asyncio as aioredis
 from crawl4ai.models import CrawlResult
@@ -149,6 +149,13 @@ def test_async_crawl_job_worker_logs_actual_url_reason_hop_phase_keeping_public_
             "prefetch",
         ),
         (
+            ArchiveRedirectLimit,
+            2,
+            "archive_redirect_limit",
+            "archive_cache",
+            "prefetch",
+        ),
+        (
             lambda: HTTPException(status_code=504, detail="Page timeout after 30s"),
             1,
             "retry_budget_exhausted",
@@ -195,8 +202,10 @@ def test_async_crawl_job_worker_exception_logs_reason_hop_and_phase(
 
     caplog.set_level(logging.INFO, logger="crawl_job_queue")
     caplog.clear()
-    status, _result, _error = asyncio.run(run_job())
+    status, _result, error = asyncio.run(run_job())
     assert status == "failed"
+    if expected_reason == "archive_redirect_limit":
+        assert error == "archive redirect exceeded max_redirect_hops"
 
     logs = _job_terminal_logs(caplog)
     assert len(logs) == 1

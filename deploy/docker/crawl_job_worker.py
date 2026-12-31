@@ -10,7 +10,7 @@ import socket
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from archive_budget import ArchiveBudgetSpent
+from archive_budget import ArchiveBudgetSpent, ArchiveRedirectLimit
 from crawl4ai import CacheMode
 from crawl_job_consumers import reap_idle_consumers
 from crawl_job_queue import (
@@ -364,6 +364,9 @@ class CrawlJobWorker:
                 f"archive_budget_spent: {error.detail}; retry after {error.retry_after}s"
             )
             return await self.queue.complete(entry, payload, attempt, error=error_message)
+        except ArchiveRedirectLimit as error:
+            # Terminal too: a retry follows the same redirects and spends the budget again.
+            return await self.queue.complete(entry, payload, attempt, error=str(error.detail))
         except (HTTPException, TargetResolutionUnavailable, OSError, RuntimeError, TypeError, ValueError) as error:
             # This worker is a separate process: the API's central 500 handler
             # never sees these, so nothing else genericizes them before they

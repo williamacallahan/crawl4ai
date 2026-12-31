@@ -244,7 +244,7 @@ async def test_fetch_redirect_off_archive_is_502(redis_client, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_fetch_redirect_hop_limit_is_502(redis_client, monkeypatch):
+async def test_fetch_redirect_hop_limit_is_502(redis_client, monkeypatch, caplog):
     monkeypatch.setenv("CRAWL4AI_NODE", "fetch-hop-limit")
     cfg = budget_config()
     calls = []
@@ -253,10 +253,11 @@ async def test_fetch_redirect_hop_limit_is_502(redis_client, monkeypatch):
         calls.append(url)
         return 302, {"Location": "https://web.archive.org/web/next/"}, b""
 
-    with pytest.raises(HTTPException) as exc_info:
+    caplog.set_level("INFO", logger="archive_budget")
+    # The back-end's archive reader matches this exact text.
+    with pytest.raises(archive_budget.ArchiveRedirectLimit, match="^502: archive redirect exceeded max_redirect_hops$"):
         await archive_budget.fetch(redis_client, cfg, ARCHIVE_URL, opener=opener)
-    assert exc_info.value.status_code == 502
-    assert len(calls) == cfg["archive"]["max_redirect_hops"]
+    assert len(calls) == cfg["archive"]["max_redirect_hops"] and "address_repeated=true" in caplog.text
 
 
 @pytest.mark.asyncio

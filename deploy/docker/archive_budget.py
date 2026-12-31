@@ -29,6 +29,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import errno
+import logging
 import math
 import os
 from urllib.parse import urljoin, urlparse
@@ -36,6 +37,8 @@ from urllib.parse import urljoin, urlparse
 from redis_config import run_lua_script
 
 from fastapi import HTTPException, status
+
+logger = logging.getLogger(__name__)
 
 FETCH_USER_AGENT = "aVentureBot/1.0 (+https://aventure.vc) crawl4ai"
 FETCH_TIMEOUT_SECONDS = 60.0
@@ -98,6 +101,21 @@ class ArchiveBudgetSpent(HTTPException):
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail="archive.org budget for this node is spent",
             headers={"Retry-After": str(seconds)},
+        )
+
+
+class ArchiveRedirectLimit(HTTPException):
+    """The address redirected more than ``archive.max_redirect_hops`` times.
+
+    It redirects the same way on every try, and each try reserves that many
+    budget slots, so the durable crawl-job worker records it terminally. The
+    back-end's archive reader matches this 502 and its detail.
+    """
+
+    def __init__(self):
+        super().__init__(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="archive redirect exceeded max_redirect_hops",
         )
 
 
@@ -229,8 +247,8 @@ async def fetch(
     """Reserve a budget slot, GET an archive.org URL, and return its body.
 
     Redirects are followed manually — one reservation per hop, at most
-    ``archive.max_redirect_hops`` hops — and a Location that leaves the archive
-    hosts stops the fetch with 502. The body is capped at
+    ``archive.max_redirect_hops`` hops, then ArchiveRedirectLimit — and a Location that leaves the
+    archive hosts stops the fetch with 502. The body is capped at
     ``limits.max_body_bytes`` (0 = unbounded) and must be text (text/*, JSON,
     or XML); violations answer 502 and 415. With ``binary`` the media-type gate
     is skipped and the exact bytes return base64-encoded as ``bodyBase64``
@@ -257,6 +275,8 @@ async def fetch(
     open_url = opener or _default_opener
     current = str(url)
     initial_status = None
+    visited = {current}
+    repeated = False
     for _hop in range(int(config["archive"]["max_redirect_hops"])):
         wait = await reserve(redis, config)
         if wait > 0:
@@ -285,14 +305,17 @@ async def fetch(
                     status_code=status.HTTP_502_BAD_GATEWAY,
                     detail="archive redirect left archive.org",
                 )
+            repeated = repeated or target in visited
+            visited.add(target)
             current = target
             continue
         break
     else:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="archive redirect exceeded max_redirect_hops",
+        logger.info(
+            "event=archive_redirect_limit hops=%d address_repeated=%s",
+            config["archive"]["max_redirect_hops"], str(repeated).lower(),
         )
+        raise ArchiveRedirectLimit()
     if 0 < max_body < len(body):
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
