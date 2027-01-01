@@ -1,0 +1,41 @@
+name: Authenticate container registry
+description: Configure job-private Docker credential helper and log in to IMAGE_REGISTRY
+inputs:
+  registry:
+    required: true
+  username:
+    required: true
+  password:
+    required: true
+runs:
+  using: composite
+  steps:
+    # A job-private Docker config whose credsStore answers from the step
+    # environment (.github/bin/docker-credential-envcreds), so the Nexus
+    # password never lands in config.json. The runner's CLI plugins and
+    # buildx builders stay reachable through symlinks.
+    - name: Use environment-backed registry credentials
+      shell: bash
+      run: |
+        config_dir="$RUNNER_TEMP/docker-config"
+        mkdir -p "$config_dir"
+        for shared in cli-plugins buildx contexts; do
+          if [ -e "${DOCKER_CONFIG:-$HOME/.docker}/$shared" ]; then
+            ln -sfn "${DOCKER_CONFIG:-$HOME/.docker}/$shared" "$config_dir/$shared"
+          fi
+        done
+        printf '{"credsStore":"envcreds"}\n' > "$config_dir/config.json"
+        echo "DOCKER_CONFIG=$config_dir" >> "$GITHUB_ENV"
+        echo "$GITHUB_WORKSPACE/.github/bin" >> "$GITHUB_PATH"
+
+    # Secrets arrive via env, never interpolated into the shell line, so they
+    # cannot land in the command string or a trace.
+    - name: Registry login
+      shell: bash
+      env:
+        IMAGE_REGISTRY: ${{ inputs.registry }}
+        REGISTRY_USER: ${{ inputs.username }}
+        REGISTRY_PASS: ${{ inputs.password }}
+      run: |
+        : "${IMAGE_REGISTRY:?set the IMAGE_REGISTRY secret}"
+        printf '%s' "$REGISTRY_PASS" | docker login "$IMAGE_REGISTRY" -u "$REGISTRY_USER" --password-stdin
