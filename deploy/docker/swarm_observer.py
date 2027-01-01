@@ -174,6 +174,7 @@ def _run_bounded_parallel(
         executor.shutdown(wait=not timed_out, cancel_futures=timed_out)
 
 
+def _probe_error_detail(error: Exception) -> str: return f" curl_exit={error.curl_exit}" if isinstance(error, rollout_http.CurlError) else ""
 def _probe_public_route(
     route_item: tuple[int, str], direct_instance: dict[str, str], deadline: float
 ) -> set[str]:
@@ -191,7 +192,7 @@ def _probe_public_route(
         except Exception as error:
             probe_errors += 1
             consecutive_errors += 1
-            logger.warning("crawl4ai public health probe failed: route=%s attempt=%s reason=%s", route_index, attempts_made, type(error).__name__)
+            logger.warning("crawl4ai public health probe failed: route=%s attempt=%s reason=%s%s", route_index, attempts_made, type(error).__name__, _probe_error_detail(error))
             if probe_errors > _MAX_TRANSIENT_PROBE_ERRORS or consecutive_errors >= _MAX_TRANSIENT_PROBE_ERRORS:
                 break
             continue
@@ -406,8 +407,7 @@ def _probe_task(
     except TimeoutError:
         raise
     except Exception as error:
-        extra = f" curl_exit={error.curl_exit}" if isinstance(error, rollout_http.CurlError) else ""
-        logger.warning("crawl4ai direct health probe failed: slot=%s reason=%s%s", slot, type(error).__name__, extra)
+        logger.warning("crawl4ai direct health probe failed: slot=%s reason=%s%s", slot, type(error).__name__, _probe_error_detail(error))
         return task_id, runtime, None
 
 

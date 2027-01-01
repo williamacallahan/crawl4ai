@@ -1,3 +1,4 @@
+import logging
 import subprocess
 from dataclasses import fields
 
@@ -271,6 +272,15 @@ def test_probe_public_route_tolerates_single_transient_error(monkeypatch, caplog
     assert not any("public coverage incomplete" in rec.getMessage() for rec in caplog.records)
 
 
+class _CapturedMessages(logging.Handler):
+    def __init__(self) -> None:
+        super().__init__(logging.WARNING)
+        self.messages: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+
+
 @pytest.mark.parametrize(
     ("sequence", "expected_attempts", "expected_errors", "expected_seen"),
     [
@@ -316,13 +326,21 @@ def test_probe_public_route_stops_on_consecutive_or_excessive_errors(
     monkeypatch.setattr(observer.rollout_http, "_request_json", fake_request)
     monkeypatch.setattr(rollout_policy, "PUBLIC_PROOF_ATTEMPTS", 8)
 
-    with caplog.at_level("WARNING", logger="swarm_observer"):
-        seen = observer._probe_public_route(
-            (1, "https://crawler-alt.example/health"), direct, observer.time.monotonic() + 10
-        )
+    captured = _CapturedMessages()
+    observer_logger = logging.getLogger("swarm_observer")
+    observer_logger.addHandler(captured)
+    try:
+        with caplog.at_level("WARNING", logger="swarm_observer"):
+            seen = observer._probe_public_route(
+                (1, "https://crawler-alt.example/health"), direct, observer.time.monotonic() + 10
+            )
+    finally:
+        observer_logger.removeHandler(captured)
 
     assert seen == expected_seen
     assert calls == expected_attempts
+    assert sum(1 for msg in captured.messages if "public health probe failed" in msg and "curl_exit=" in msg) == expected_errors
+    assert any("public health probe failed" in msg and "curl_exit=56" in msg for msg in captured.messages)
     warnings = [rec.getMessage() for rec in caplog.records if "public coverage incomplete" in rec.getMessage()]
     assert len(warnings) == 1
     assert f"route=1 seen={len(expected_seen)}/2 attempts={expected_attempts}" in warnings[0]
