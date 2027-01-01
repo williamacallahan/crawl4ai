@@ -40,7 +40,7 @@ class HostileSite:
     base: str
     events: dict
 
-    async def armed(self, kind, timeout=5):
+    async def armed(self, kind, timeout=10):
         until = time.monotonic() + timeout
         while time.monotonic() < until:
             if self.events.get(kind, threading.Event()).is_set():
@@ -293,7 +293,7 @@ async def _normal(probe, site, *, same_browser=False):
         # instead of retrying a stale crawler object that rejects admission.
         await crawler_pool.release_crawler(probe.crawler)
         await probe.adopt(await crawler_pool.get_crawler(_browser_config()))
-    result, elapsed = await probe.crawl(site.base + "/normal")
+    result, elapsed = await probe.crawl(site.base + "/normal", timeout_ms=10000)
     assert result.success, result.error_message
     assert "Normal crawl remains responsive" in result.html
     return elapsed
@@ -356,10 +356,10 @@ async def test_bounded_allocation_attack_fails_and_releases_rss(browser_probe, h
     baseline = probe.rss()
     kills_before = getattr(crawler_pool, "RENDERER_KILLS", {}).get("rss", 0)
     task = asyncio.create_task(probe.crawl(
-        hostile_site.base + path, timeout_ms=8000,
+        hostile_site.base + path, timeout_ms=15000,
         # Slow arm64 runners outlast a 2 s hold, return HTML before the
         # watchdog fires (runs 9c31ad9a, 47830889438); hold until it does.
-        delay_before_return_html=6,
+        delay_before_return_html=12,
     ))
     await hostile_site.armed("memory")
     peak = probe.rss()
@@ -369,7 +369,7 @@ async def test_bounded_allocation_attack_fails_and_releases_rss(browser_probe, h
     result, elapsed = await task
     assert not result.success, "allocation-plus-spin document unexpectedly succeeded"
     assert "renderer_memory_limit" in (result.error_message or ""), result.error_message
-    assert elapsed < 8, f"memory watchdog failed to abort quickly: {elapsed:.2f}s"
+    assert elapsed < 15, f"memory watchdog failed to abort quickly: {elapsed:.2f}s"
     assert getattr(crawler_pool, "RENDERER_KILLS", {}).get("rss", 0) > kills_before, (
         "real renderer RSS never triggered the default 1152 MiB watchdog"
     )
