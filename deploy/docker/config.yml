@@ -169,6 +169,7 @@ crawler:
                                           # your longest crawl or the janitor may force-close it mid-flight.
     watchdog:
       interval_seconds: 1.0
+      renderer_cpu_sample_seconds: 5.0  # Evaluate sustained CPU over 5 s strides while RSS polls every 1 s
       renderer_cpu_cores: 0.9     # CPU use, or the busiest thread's on-CPU plus run-queue time, so host load cannot hide a spinner
       renderer_cpu_seconds: 65.0  # page_timeout (60 s) + termination (5 s): only renderers termination missed
       renderer_rss_mb: 1152

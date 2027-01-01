@@ -1163,31 +1163,36 @@ def _watch_renderers(crawler: AsyncWebCrawler, now: float) -> set[tuple[int, flo
             )
             identity = (process.pid, process.create_time())
             seen.add(identity)
-            cpu_times = process.cpu_times()
-            cpu_seconds = cpu_times.user + cpu_times.system
-            runnable_ns_by_tid = _runnable_ns_by_tid(process.pid)
             previous = _RENDERER_SAMPLES.get(identity)
             over_cpu_since = None
-            if previous is not None and now > previous.sampled_at:
-                elapsed_seconds = now - previous.sampled_at
-                cores = max(
-                    (cpu_seconds - previous.cpu_seconds) / elapsed_seconds,
-                    _busiest_thread_cores(
-                        previous.runnable_ns_by_tid, runnable_ns_by_tid, elapsed_seconds
-                    ),
-                )
-                if cores > WATCHDOG.renderer_cpu_cores:
-                    over_cpu_since = (
-                        previous.over_cpu_since
-                        if previous.over_cpu_since is not None
-                        else previous.sampled_at
+            cores: Optional[float] = None
+            # Keep RSS polling at interval_seconds (1 s) while evaluating CPU
+            # across renderer_cpu_sample_seconds (5 s) strides so a brief dip
+            # inside one 1 s tick does not restart the sustained-CPU countdown.
+            if previous is None or now - previous.sampled_at >= WATCHDOG.renderer_cpu_sample_seconds:
+                cpu_times = process.cpu_times()
+                cpu_seconds = cpu_times.user + cpu_times.system
+                runnable_ns_by_tid = _runnable_ns_by_tid(process.pid)
+                if previous is not None and now > previous.sampled_at:
+                    elapsed_seconds = now - previous.sampled_at
+                    cores = max(
+                        (cpu_seconds - previous.cpu_seconds) / elapsed_seconds,
+                        _busiest_thread_cores(
+                            previous.runnable_ns_by_tid, runnable_ns_by_tid, elapsed_seconds
+                        ),
                     )
-            _RENDERER_SAMPLES[identity] = _RendererSample(
-                cpu_seconds=cpu_seconds,
-                runnable_ns_by_tid=runnable_ns_by_tid,
-                sampled_at=now,
-                over_cpu_since=over_cpu_since,
-            )
+                    if cores > WATCHDOG.renderer_cpu_cores:
+                        over_cpu_since = (
+                            previous.over_cpu_since
+                            if previous.over_cpu_since is not None
+                            else previous.sampled_at
+                        )
+                _RENDERER_SAMPLES[identity] = _RendererSample(
+                    cpu_seconds=cpu_seconds,
+                    runnable_ns_by_tid=runnable_ns_by_tid,
+                    sampled_at=now,
+                    over_cpu_since=over_cpu_since,
+                )
             reason = None
             rss_limit_bytes = WATCHDOG.renderer_rss_mb * 1024 * 1024
             if rss_bytes > rss_limit_bytes:

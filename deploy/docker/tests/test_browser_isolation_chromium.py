@@ -11,6 +11,7 @@ import json
 import threading
 import time
 from dataclasses import dataclass
+from typing import cast
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
@@ -444,10 +445,7 @@ async def test_sustained_cpu_watchdog_kills_renderer_before_long_page_deadline(
     # Production waits 65 s (page_timeout plus termination) so it only catches
     # renderers script termination missed; the mechanism is the same with a
     # 20 s window, which keeps this test inside its 35 s bound.
-    monkeypatch.setattr(
-        crawler_pool, "WATCHDOG",
-        dataclasses.replace(crawler_pool.WATCHDOG, renderer_cpu_seconds=20.0),
-    )
+    monkeypatch.setattr(crawler_pool, "WATCHDOG", dataclasses.replace(crawler_pool.WATCHDOG, renderer_cpu_seconds=20.0))
     probe = browser_probe
     kills_before = getattr(crawler_pool, "RENDERER_KILLS", {}).get("cpu", 0)
     attack = asyncio.create_task(probe.crawl(hostile_site.base + "/spin", timeout_ms=60000))
@@ -456,13 +454,15 @@ async def test_sustained_cpu_watchdog_kills_renderer_before_long_page_deadline(
         # >0.9 cores sustained for the 20 s window, sampled every 5 seconds:
         # the kill must precede the 60 s deadline.
         done, _ = await asyncio.wait({attack}, timeout=35)
-        assert done, "sustained-CPU renderer survived 35s without watchdog intervention"
+        assert done, (
+            f"sustained-CPU renderer survived 35s; kills={getattr(crawler_pool, 'RENDERER_KILLS', {})} "
+            f"manager_kills={getattr(getattr(getattr(getattr(cast(object, probe), 'crawler', None), 'crawler_strategy', None), 'browser_manager', None), 'renderer_kills', ())} "
+            f"samples={[(k[0], round(v.cpu_seconds, 2), round(v.sampled_at, 2), None if v.over_cpu_since is None else round(v.over_cpu_since, 2)) for k, v in getattr(crawler_pool, '_RENDERER_SAMPLES', {}).items()]}"
+        )
         result, elapsed = attack.result()
         assert not result.success, "infinite-JS document unexpectedly succeeded"
         assert elapsed < 35
-        assert getattr(crawler_pool, "RENDERER_KILLS", {}).get("cpu", 0) > kills_before, (
-            "real CPU consumption never triggered the sustained-CPU watchdog"
-        )
+        assert getattr(crawler_pool, "RENDERER_KILLS", {}).get("cpu", 0) > kills_before, "real CPU consumption never triggered the sustained-CPU watchdog"
         await _normal(probe, hostile_site)
     finally:
         if not attack.done():

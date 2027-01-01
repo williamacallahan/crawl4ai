@@ -350,6 +350,7 @@ class PoolAdmissionSettings:
 @dataclass(frozen=True)
 class BrowserWatchdogSettings:
     interval_seconds: float = 1.0
+    renderer_cpu_sample_seconds: float = 5.0
     renderer_cpu_cores: float = 0.9
     renderer_cpu_seconds: float = 65.0
     renderer_rss_mb: int = 1152
@@ -362,7 +363,7 @@ class BrowserWatchdogSettings:
     @classmethod
     def from_config(cls, config: dict) -> "BrowserWatchdogSettings":
         configured = config.get("crawler", {}).get("pool", {}).get("watchdog", {})
-        values = {}
+        values: dict[str, int | float] = {}
         for field in fields(cls):
             value = configured.get(field.name, field.default)
             expected = int if field.type is int else (int, float)
@@ -377,7 +378,18 @@ class BrowserWatchdogSettings:
                     f"crawler.pool.watchdog.{field.name} must be a positive {kind}"
                 )
             values[field.name] = value
-        return cls(**values)
+        return cls(
+            interval_seconds=float(values["interval_seconds"]),
+            renderer_cpu_sample_seconds=float(values["renderer_cpu_sample_seconds"]),
+            renderer_cpu_cores=float(values["renderer_cpu_cores"]),
+            renderer_cpu_seconds=float(values["renderer_cpu_seconds"]),
+            renderer_rss_mb=int(values["renderer_rss_mb"]),
+            browser_rss_mb=int(values["browser_rss_mb"]),
+            browser_rss_kill_mb=int(values["browser_rss_kill_mb"]),
+            browser_probe_timeout_seconds=float(values["browser_probe_timeout_seconds"]),
+            consecutive_failure_limit=int(values["consecutive_failure_limit"]),
+            renderer_crash_limit=int(values["renderer_crash_limit"]),
+        )
 
 
 @dataclass(frozen=True)
