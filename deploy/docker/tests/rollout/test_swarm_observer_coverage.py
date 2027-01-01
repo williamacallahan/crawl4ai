@@ -1,6 +1,9 @@
 import logging
 import subprocess
+import threading
+from contextlib import ExitStack
 from dataclasses import fields
+from unittest.mock import patch
 
 import pytest
 
@@ -387,3 +390,98 @@ def test_probe_public_route_logs_rejected_reasons_and_short_missing_ids(monkeypa
         "rejected_reasons=component_not_ready:1,invalid_payload:1,revision_mismatch:1,unknown_instance:1"
         in message
     )
+
+
+def test_public_coverage_probes_routes_sequentially_over_round_robin_vip() -> None:
+    instances = [f"task-{index}" for index in range(6)]
+    runtimes: dict[str, dict[str, str | set[str] | dict[str, str]]] = {
+        instance: {
+            "container": instance,
+            "addresses": {f"10.0.1.{index + 10}"},
+            "labels": {"otel.service.version": REVISION},
+        }
+        for index, instance in enumerate(instances)
+    }
+    rows = [
+        {
+            "ID": instance,
+            "Node": f"node-{index}",
+            "DesiredState": "Running",
+            "CurrentState": "Running 1m",
+        }
+        for index, instance in enumerate(instances)
+    ]
+    next_index = 0
+    lock = threading.Lock()
+    active_routes: set[str] = set()
+    overlapped = False
+    route_order: list[str] = []
+
+    def service_spec(_service: str) -> dict[str, dict[str, dict[str, int]]]:
+        return {"Mode": {"Replicated": {"Replicas": 6}}}
+
+    def ingress_host() -> int:
+        return 4321
+
+    def ingress_namespace(_pid: int) -> None:
+        return None
+
+    def service_tasks(_service: str) -> list[dict[str, str]]:
+        return rows
+
+    def overlay_network(_service: str) -> dict[str, object]:
+        return {"Id": "network", "Services": {"crawl4ai": {"Tasks": []}}}
+
+    def task_runtime(
+        task_id: str, _network_id: str
+    ) -> dict[str, str | set[str] | dict[str, str]]:
+        return runtimes[task_id]
+
+    def direct_health(
+        url: str, _ingress_pid: int
+    ) -> dict[str, str | dict[str, str]]:
+        matched = next(
+            instance
+            for instance, runtime in runtimes.items()
+            if isinstance(runtime["addresses"], set)
+            and next(iter(runtime["addresses"])) in url
+        )
+        return health(matched, revision=REVISION)
+
+    def public_health(url: str) -> dict[str, str | dict[str, str]]:
+        nonlocal next_index, overlapped
+        route = url.split("/health", 1)[0]
+        with lock:
+            if active_routes and route not in active_routes:
+                overlapped = True
+            active_routes.add(route)
+            if not route_order or route_order[-1] != route:
+                route_order.append(route)
+            instance = instances[next_index % len(instances)]
+            next_index += 1
+        try:
+            # Yield briefly so concurrent route workers overlap and phase-lock.
+            observer.time.sleep(0.005)
+            return health(instance, revision=REVISION)
+        finally:
+            with lock:
+                active_routes.discard(route)
+
+    with ExitStack() as stack:
+        for target, name, replacement in (
+            (observer, "_service_spec", service_spec),
+            (observer, "_verify_ingress_host", ingress_host),
+            (observer, "_verify_ingress_namespace", ingress_namespace),
+            (observer, "_service_tasks", service_tasks),
+            (observer, "_service_overlay_network", overlay_network),
+            (observer, "_task_runtime", task_runtime),
+            (observer, "_request_ingress_health", direct_health),
+            (observer.rollout_http, "_request_json", public_health),
+            (rollout_policy, "PUBLIC_PROOF_ATTEMPTS", 48),
+        ):
+            stack.enter_context(patch.object(target, name, replacement))
+        snapshot, _comparison = observer.sample("crawl4ai")
+
+    assert snapshot == observer.CoverageSnapshot(6, 6, 6, 6)
+    assert not overlapped
+    assert len(route_order) == 2

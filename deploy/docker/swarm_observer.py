@@ -221,10 +221,11 @@ def _public_coverage(direct_instance: dict[str, str], deadline: float) -> int:
     if not direct_instance:
         return 0
     urls = list(enumerate(rollout_policy.health_urls()))
+    # Probe routes sequentially so concurrent requests cannot phase-lock on VIP round-robin.
     observed = _run_bounded_parallel(
         lambda item: _probe_public_route(item, direct_instance, deadline),
         urls,
-        max_workers=len(urls),
+        max_workers=1,
         deadline=deadline,
     )
     return len(set.intersection(*observed))
