@@ -7,19 +7,18 @@ own Chromium tree and fails, so cleanup cannot make a missing deadline pass.
 """
 
 import asyncio
-import json
 import threading
 import time
 from dataclasses import dataclass
-from typing import cast
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import cast
 from urllib.parse import parse_qs, urlsplit
 
 import psutil
 import pytest
 import pytest_asyncio
-
 from crawl4ai import BrowserConfig, CacheMode, CrawlerRunConfig
+from crawl4ai.config import PAGE_TIMEOUT as CRAWL_PAGE_TIMEOUT_MS
 
 pytestmark = pytest.mark.browser
 MIB = 1024 * 1024
@@ -38,12 +37,12 @@ def _document(script="", body=None):
 @dataclass
 class HostileSite:
     base: str
-    events: dict
+    armed_at: dict[str, float]
 
-    async def armed(self, kind, timeout=10):
+    async def armed(self, kind: str, timeout: float = 10) -> None:
         until = time.monotonic() + timeout
         while time.monotonic() < until:
-            if self.events.get(kind, threading.Event()).is_set():
+            if kind in self.armed_at:
                 return
             await asyncio.sleep(0.02)
         pytest.fail(f"hostile document never armed: {kind}")
@@ -51,7 +50,7 @@ class HostileSite:
 
 @pytest.fixture
 def hostile_site():
-    events = {}
+    armed_at: dict[str, float] = {}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -61,7 +60,7 @@ def hostile_site():
             parsed = urlsplit(self.path)
             query = parse_qs(parsed.query)
             if parsed.path == "/armed":
-                events.setdefault(query["kind"][0], threading.Event()).set()
+                armed_at.setdefault(query["kind"][0], time.monotonic())
                 payload = "armed"
             elif parsed.path == "/popups":
                 payload = _document("""
@@ -74,7 +73,7 @@ def hostile_site():
                         document.body.dataset.opened = String(opened);
                     });
                 """)
-            elif parsed.path in ("/spin", "/memory", "/history"):
+            elif parsed.path in ("/spin", "/history"):
                 kind = parsed.path[1:]
                 loop = (
                     "for (let i = 0; ; i++) history.pushState({}, '', '#p' + i);"
@@ -85,28 +84,23 @@ def hostile_site():
                         fetch('/armed?kind={kind}').then(() => {{ {loop} }});
                     }});
                 """)
-                if kind == "memory":
-                    # ?heap=1 grows V8's own heap (32 MiB of doubles per chunk, copied
-                    # from one array so it grows as fast as the buffers), which its
-                    # --max-old-space-size cap governs; buffers live outside it.
-                    chunk = (
-                        "(window.t ||= Array.from({length: 4 * 1024 * 1024}, (_, i) => i + 0.5)).slice()"
-                        if query.get("heap") else "new Uint8Array(new ArrayBuffer(32 * 1024 * 1024))"
-                    )
-                    payload = _document("""
-                        addEventListener('load', () => {
-                            window.buffers = [];
-                            function grow() {
-                                const b = """ + chunk + """;
-                                for (let j = 0; j < b.length; j += 4096) b[j] = 1;
-                                window.buffers.push(b);
-                                if (window.buffers.length === 4) fetch('/armed?kind=memory');
-                                if (window.buffers.length < """ + ("36" if query.get("heap") else "40") + """) setTimeout(grow, 20);
-                                else for (;;) {}
-                            }
-                            grow();
-                        });
-                    """)
+            elif parsed.path == "/memory":
+                # V8's heap cap governs the double arrays but not the buffers.
+                chunk = (
+                    "(window.t ||= Array.from({length: 4 * 1024 * 1024}, (_, i) => i + 0.5)).slice()"
+                    if query.get("heap") else "new Uint8Array(new ArrayBuffer(32 * 1024 * 1024))"
+                )
+                chunks = 36 if query.get("heap") else 40
+                payload = _document("""
+                    window.buffers = [];
+                    window.growAllocation = function grow() {
+                        const b = """ + chunk + """;
+                        for (let j = 0; j < b.length; j += 4096) b[j] = 1;
+                        window.buffers.push(b);
+                        if (window.buffers.length < """ + str(chunks) + """) setTimeout(grow, 20);
+                        else for (;;) {}
+                    };
+                """)
             elif parsed.path == "/frames":
                 frames = "".join(f'<iframe src="/normal?frame={i}"></iframe>' for i in range(200))
                 payload = _document(body=NORMAL_TEXT + frames)
@@ -142,7 +136,7 @@ def hostile_site():
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        yield HostileSite(f"http://127.0.0.1:{server.server_port}", events)
+        yield HostileSite(f"http://127.0.0.1:{server.server_port}", armed_at)
     finally:
         server.shutdown()
         server.server_close()
@@ -285,7 +279,7 @@ async def browser_probe(monkeypatch):
             closing.cancel()
 
 
-async def _normal(probe, site, *, same_browser=False):
+async def _normal(probe, site, *, same_browser=False, timeout_ms: int = 10000):
     import crawler_pool
 
     if not same_browser and not crawler_pool._is_live(probe.crawler):
@@ -293,7 +287,7 @@ async def _normal(probe, site, *, same_browser=False):
         # instead of retrying a stale crawler object that rejects admission.
         await crawler_pool.release_crawler(probe.crawler)
         await probe.adopt(await crawler_pool.get_crawler(_browser_config()))
-    result, elapsed = await probe.crawl(site.base + "/normal", timeout_ms=10000)
+    result, elapsed = await probe.crawl(site.base + "/normal", timeout_ms=timeout_ms)
     assert result.success, result.error_message
     assert "Normal crawl remains responsive" in result.html
     return elapsed
@@ -348,39 +342,33 @@ async def test_infinite_javascript_fails_by_deadline_and_renderer_stops(browser_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/memory", "/memory?heap=1"])
-async def test_bounded_allocation_attack_fails_and_releases_rss(browser_probe, hostile_site, path):
-    probe = browser_probe
-    await _normal(probe, hostile_site)
+async def test_bounded_allocation_attack_fails_and_releases_rss(
+    browser_probe, hostile_site: HostileSite, path: str,
+):
     import crawler_pool
 
+    probe = browser_probe
+    await _normal(probe, hostile_site, timeout_ms=CRAWL_PAGE_TIMEOUT_MS)
     baseline = probe.rss()
-    kills_before = getattr(crawler_pool, "RENDERER_KILLS", {}).get("rss", 0)
-    task = asyncio.create_task(probe.crawl(
-        hostile_site.base + path, timeout_ms=15000,
-        # Slow arm64 runners outlast a 2 s hold, return HTML before the
-        # watchdog fires (runs 9c31ad9a, 47830889438); hold until it does.
-        delay_before_return_html=12,
-    ))
-    await hostile_site.armed("memory")
-    peak = probe.rss()
-    while not task.done():
-        peak = max(peak, probe.rss())
-        await asyncio.sleep(0.02)
-    result, elapsed = await task
+    kills_before = crawler_pool.RENDERER_KILLS["rss"]
+    # Arm the payload after navigation, then leave the crawl waiting on the renderer.
+    result = (await probe.crawl(
+        hostile_site.base + path, timeout_ms=CRAWL_PAGE_TIMEOUT_MS,
+        wait_for="js:async () => { await fetch('/armed?kind=memory'); window.growAllocation(); "
+                 "return new Promise(() => {}); }",
+    ))[0]
+    elapsed_at_return = time.monotonic()
     assert not result.success, "allocation-plus-spin document unexpectedly succeeded"
     assert "renderer_memory_limit" in (result.error_message or ""), result.error_message
-    assert elapsed < 15, f"memory watchdog failed to abort quickly: {elapsed:.2f}s"
-    assert getattr(crawler_pool, "RENDERER_KILLS", {}).get("rss", 0) > kills_before, (
-        "real renderer RSS never triggered the default 1152 MiB watchdog"
-    )
+    attack_started = hostile_site.armed_at.get("memory")
+    assert attack_started is not None, "allocation page never reported readiness"
+    elapsed = elapsed_at_return - attack_started
+    assert elapsed < 8, f"memory watchdog failed to abort quickly: {elapsed:.2f}s"
+    assert crawler_pool.RENDERER_KILLS["rss"] > kills_before, "real renderer RSS never triggered the watchdog"
     await asyncio.sleep(5)
     recovered = probe.rss()
-    assert recovered <= baseline + 100 * MIB, json.dumps({
-        "baseline_mib": baseline / MIB,
-        "peak_mib": peak / MIB,
-        "recovered_mib": recovered / MIB,
-    })
-    await _normal(probe, hostile_site)
+    assert recovered <= baseline + 100 * MIB, f"baseline={baseline / MIB:.1f} MiB, recovered={recovered / MIB:.1f} MiB"
+    await _normal(probe, hostile_site, timeout_ms=CRAWL_PAGE_TIMEOUT_MS)
 
 
 @pytest.mark.asyncio
