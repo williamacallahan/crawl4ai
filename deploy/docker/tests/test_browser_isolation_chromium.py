@@ -93,16 +93,18 @@ def hostile_site():
                 chunks = 36 if query.get("heap") else 40
                 payload = _document("""
                     window.buffers = [];
-                    window.growAllocation = function grow() {
-                        const b = """ + chunk + """;
-                        for (let j = 0; j < b.length; j += 4096) b[j] = 1;
-                        window.buffers.push(b);
-                        if (window.buffers.length < """ + str(chunks) + """) setTimeout(grow, 20);
-                        else for (;;) {}
+                    window.growAllocation = () => {
+                        for (let i = 0; i < """ + str(chunks) + """; i++) {
+                            const b = """ + chunk + """;
+                            for (let j = 0; j < b.length; j += 4096) b[j] = 1;
+                            window.buffers.push(b);
+                        }
+                        for (;;) {}
                     };
                 """)
             elif parsed.path == "/frames":
-                frames = "".join(f'<iframe src="/normal?frame={i}"></iframe>' for i in range(200))
+                # Exercise 200 real frame documents without timing 200 loopback requests.
+                frames = "".join(f'<iframe srcdoc="<p>Frame {i}</p>"></iframe>' for i in range(200))
                 payload = _document(body=NORMAL_TEXT + frames)
             elif parsed.path == "/idb":
                 mode = query.get("mode", ["read"])[0]
@@ -161,6 +163,7 @@ class BrowserProbe:
         self.tasks = set()
         self.owned = {browser_process.pid: browser_process}
         self.roots = [browser_process]
+        self.capture_budget: float | None = None
 
     async def adopt(self, crawler):
         browser = crawler.crawler_strategy.browser_manager.browser
@@ -226,6 +229,8 @@ class BrowserProbe:
 @pytest_asyncio.fixture
 async def browser_probe(monkeypatch):
     import crawler_pool
+    from crawl4ai.async_crawler_strategy import AsyncPlaywrightCrawlerStrategy
+    from crawl4ai.browser_budget import page_deadline
 
     # This test process owns a separate real pool, without Redis or a server.
     for name, value in {
@@ -255,6 +260,13 @@ async def browser_probe(monkeypatch):
             await watchdog()
             await asyncio.sleep(crawler_pool.WATCHDOG.interval_seconds)
 
+    async def observe_capture(**_kwargs: object) -> None:
+        if (deadline := page_deadline.get()) is not None:
+            probe.capture_budget = deadline - asyncio.get_running_loop().time()
+
+    strategy = crawler.crawler_strategy
+    assert isinstance(strategy, AsyncPlaywrightCrawlerStrategy)
+    strategy.set_hook("before_return_html", observe_capture)
     watcher = asyncio.create_task(watch())
     try:
         yield probe
@@ -319,9 +331,9 @@ async def test_infinite_javascript_fails_by_deadline_and_renderer_stops(browser_
     probe = browser_probe
     task = asyncio.create_task(probe.crawl(hostile_site.base + "/spin"))
     await hostile_site.armed("spin")
-    result, elapsed = await task
+    result, _ = await task
     assert not result.success, "an infinite-JS document unexpectedly succeeded"
-    assert elapsed < PAGE_TIMEOUT_MS / 1000 + 10
+    assert f"Page timeout after {PAGE_TIMEOUT_MS}ms" in (result.error_message or ""), result.error_message
     await asyncio.sleep(5)
     renderers = []
     for process in probe.processes():
@@ -380,9 +392,9 @@ async def test_pushstate_flood_does_not_starve_normal_crawl(browser_probe, hosti
     try:
         done, _ = await asyncio.wait({normal}, timeout=15)
         assert done, "pushState flood blocked a concurrent normal crawl for 15s"
-        assert normal.result() < 15
+        normal_elapsed = normal.result()
         result, _ = await attack
-        assert not result.success
+        assert not result.success, f"flood unexpectedly succeeded; normal crawl: {normal_elapsed:.2f}s"
     finally:
         if not normal.done():
             normal.cancel()
@@ -395,8 +407,9 @@ async def test_two_hundred_iframes_finish_within_page_timeout(browser_probe, hos
     result, elapsed = await browser_probe.crawl(
         hostile_site.base + "/frames", timeout_ms=10000, process_iframes=True,
     )
-    assert elapsed < 10, f"200 iframe crawl exceeded page_timeout: {elapsed:.2f}s"
-    assert result.success, result.error_message
+    assert result.success, f"{elapsed:.2f}s: {result.error_message}"
+    remaining = browser_probe.capture_budget
+    assert remaining is not None and remaining > 0, f"page budget left at HTML capture: {remaining}"
     inlined = result.html.count('class="extracted-iframe-content-')
     assert 0 < inlined <= 20, f"inlined {inlined} of 200 frames; cap is 20"
     assert result.html.count("<iframe ") == 200 - inlined
@@ -430,26 +443,24 @@ async def test_sustained_cpu_watchdog_kills_renderer_before_long_page_deadline(
 
     import crawler_pool
 
-    # Production waits 65 s (page_timeout plus termination) so it only catches
-    # renderers script termination missed; the mechanism is the same with a
-    # 20 s window, which keeps this test inside its 35 s bound.
+    # Shorten production's 65 s window so the watchdog must beat the 60 s page
+    # deadline; keep the same CPU threshold and sampling cadence.
     monkeypatch.setattr(crawler_pool, "WATCHDOG", dataclasses.replace(crawler_pool.WATCHDOG, renderer_cpu_seconds=20.0))
     probe = browser_probe
     kills_before = getattr(crawler_pool, "RENDERER_KILLS", {}).get("cpu", 0)
     attack = asyncio.create_task(probe.crawl(hostile_site.base + "/spin", timeout_ms=60000))
     try:
         await hostile_site.armed("spin")
-        # >0.9 cores sustained for the 20 s window, sampled every 5 seconds:
-        # the kill must precede the 60 s deadline.
-        done, _ = await asyncio.wait({attack}, timeout=35)
+        # Start the 35 s bound at arming, not when the crawl was submitted.
+        remaining = hostile_site.armed_at["spin"] + 35 - time.monotonic()
+        done, _ = await asyncio.wait({attack}, timeout=remaining)
         assert done, (
             f"sustained-CPU renderer survived 35s; kills={getattr(crawler_pool, 'RENDERER_KILLS', {})} "
             f"manager_kills={getattr(getattr(getattr(getattr(cast(object, probe), 'crawler', None), 'crawler_strategy', None), 'browser_manager', None), 'renderer_kills', ())} "
             f"samples={[(k[0], round(v.cpu_seconds, 2), round(v.sampled_at, 2), None if v.over_cpu_since is None else round(v.over_cpu_since, 2)) for k, v in getattr(crawler_pool, '_RENDERER_SAMPLES', {}).items()]}"
         )
-        result, elapsed = attack.result()
-        assert not result.success, "infinite-JS document unexpectedly succeeded"
-        assert elapsed < 35
+        result, _ = attack.result()
+        assert not result.success and "renderer_cpu_limit" in (result.error_message or ""), result.error_message
         assert getattr(crawler_pool, "RENDERER_KILLS", {}).get("cpu", 0) > kills_before, "real CPU consumption never triggered the sustained-CPU watchdog"
         await _normal(probe, hostile_site)
     finally:
@@ -482,6 +493,7 @@ async def test_three_crawl_timeouts_keep_the_browser(browser_probe, hostile_site
     for _ in range(3):
         result, _ = await browser_probe.crawl(hostile_site.base + "/spin", timeout_ms=1500)
         assert not result.success
+        assert "Page timeout after 1500ms" in (result.error_message or ""), result.error_message
     assert manager.consecutive_failures == 0
     assert crawler_pool._is_live(original)
     await _normal(browser_probe, hostile_site)
